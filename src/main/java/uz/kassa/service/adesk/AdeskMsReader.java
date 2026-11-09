@@ -245,63 +245,113 @@ public class AdeskMsReader {
     public List<MsMoneyDoc> moneyDocs(LocalDate from, LocalDate to, LocalDateTime updatedFrom, Map<String, String> currencies) {
         List<MsMoneyDoc> out = new ArrayList<>();
         String base = currencies.getOrDefault("BASE", "");
-        for (String e : MONEY_ENTITIES) {
-            for (JsonNode r : ms.listAll("entity/" + e + "?limit=1000&filter=" + enc(period(from, to, updatedFrom)), 400)) {
-                String org = ms.idOf(r.path("organization"));
-                String acc = r.path("organizationAccount").isMissingNode() ? "" : ms.idOf(r.path("organizationAccount"));
-                String cur = ms.idOf(r.path("rate").path("currency"));
-                double rate = r.path("rate").path("value").asDouble(0);
-                long orig = Math.round(r.path("sum").asDouble(0));
-                boolean foreign = !cur.isEmpty() && !base.isEmpty() && !cur.equals(base);
-                long sum = foreign && rate > 0 ? Math.round(orig * rate) : orig;
-                LocalDateTime m = ms.dtOf(r, "moment");
-                out.add(new MsMoneyDoc(r.path("id").asText(), e, r.path("name").asText(""),
-                        m == null ? from : m.toLocalDate(), ms.dtOf(r, "updated"), sum, orig,
-                        foreign ? currencies.getOrDefault(cur, "") : "", foreign ? rate : 1,
-                        org, org + ":" + (acc.isEmpty() ? CASH : acc),
-                        ms.idOf(r.path("agent")), r.path("agent").path("meta").path("type").asText(""),
-                        r.path("expenseItem").isMissingNode() ? "" : ms.idOf(r.path("expenseItem")),
-                        r.path("description").asText("").trim(), r.path("paymentPurpose").asText("").trim(),
-                        r.path("applicable").asBoolean(true)));
-            }
+        for (String e : MONEY_ENTITIES)
+            for (JsonNode r : ms.listAll("entity/" + e + "?limit=1000&filter=" + enc(period(from, to, updatedFrom)), 400))
+                out.add(toMoney(r, e, currencies, base, from));
+        return out;
+    }
+
+    private MsMoneyDoc toMoney(JsonNode r, String e, Map<String, String> currencies, String base, LocalDate fallback) {
+        String org = ms.idOf(r.path("organization"));
+        String acc = r.path("organizationAccount").isMissingNode() ? "" : ms.idOf(r.path("organizationAccount"));
+        String cur = ms.idOf(r.path("rate").path("currency"));
+        double rate = r.path("rate").path("value").asDouble(0);
+        long orig = Math.round(r.path("sum").asDouble(0));
+        boolean foreign = !cur.isEmpty() && !base.isEmpty() && !cur.equals(base);
+        long sum = foreign && rate > 0 ? Math.round(orig * rate) : orig;
+        LocalDateTime m = ms.dtOf(r, "moment");
+        return new MsMoneyDoc(r.path("id").asText(), e, r.path("name").asText(""),
+                m == null ? fallback : m.toLocalDate(), ms.dtOf(r, "updated"), sum, orig,
+                foreign ? currencies.getOrDefault(cur, "") : "", foreign ? rate : 1,
+                org, org + ":" + (acc.isEmpty() ? CASH : acc),
+                ms.idOf(r.path("agent")), r.path("agent").path("meta").path("type").asText(""),
+                r.path("expenseItem").isMissingNode() ? "" : ms.idOf(r.path("expenseItem")),
+                r.path("description").asText("").trim(), r.path("paymentPurpose").asText("").trim(),
+                r.path("applicable").asBoolean(true) && !r.has("deleted"));
+    }
+
+    /**
+     * 🤖 Bitta pul hujjati id bo'yicha (korzinadagi ham: «deleted» bo'lsa applicable=false). Topilmasa — bo'sh.
+     * Ro'yxat bilan bir xil o'girish (toMoney) — natija moneyDocs dagidek.
+     */
+    public Optional<MsMoneyDoc> moneyDoc(String entity, String id) {
+        JsonNode r = fetchOne("entity/" + entity + "/" + id);
+        if (r == null) return Optional.empty();
+        Map<String, String> cur = currencies();
+        return Optional.of(toMoney(r, entity, cur, cur.getOrDefault("BASE", ""), null));
+    }
+
+    /** 🤖 Bitta tovar hujjati (pozitsiyalari bilan) id bo'yicha; korzinadagi — applicable=false. */
+    public Optional<MsGoodsDoc> goodsDoc(String entity, String id) {
+        JsonNode r = fetchOne("entity/" + entity + "/" + id + "?expand=positions,state");
+        return r == null ? Optional.empty() : Optional.of(toGoods(r, entity, null, null));
+    }
+
+    /** Hujjat havolasi: raqam bo'yicha qidiruvda (raqam takrorlanishi mumkin: 14729, FK-1-321, 16044 2025/2026). */
+    public record MsDocRef(String entity, String id, String number, LocalDate date) {}
+
+    /** 🤖 Raqam bo'yicha hujjatlar (korzinadagilar ro'yxatda bo'lmaydi). */
+    public List<MsDocRef> findByNumber(String entity, String number) {
+        List<MsDocRef> out = new ArrayList<>();
+        for (JsonNode r : ms.listAll("entity/" + entity + "?filter=" + enc("name=" + number) + "&limit=20", 1)) {
+            LocalDateTime m = ms.dtOf(r, "moment");
+            out.add(new MsDocRef(entity, r.path("id").asText(), r.path("name").asText(""), m == null ? null : m.toLocalDate()));
         }
         return out;
+    }
+
+    /** id bo'yicha bitta hujjat; 404 yoki ruxsat yo'q — null. */
+    private JsonNode fetchOne(String path) {
+        try {
+            JsonNode r = ms.fetchJson(path);
+            return r == null || !r.has("id") ? null : r;
+        } catch (Exception e) {
+            if (String.valueOf(e.getMessage()).contains("404")) return null;
+            throw e;
+        }
     }
 
     /** Tovar hujjatlari (pozitsiyalari bilan): supply / demand / salesreturn / purchasereturn. */
     public List<MsGoodsDoc> goodsDocs(String entity, LocalDate from, LocalDate to, LocalDateTime updatedFrom) {
         List<MsGoodsDoc> out = new ArrayList<>();
-        Map<String, String> currencies = null;
-        for (JsonNode r : ms.listAll("entity/" + entity + "?limit=100&expand=positions,state&filter=" + enc(period(from, to, updatedFrom)), 2000)) {
-            // valyuta: pul hujjatlaridagidek hujjatning o'z kursi bilan asosiy valyutaga (so'm) o'giriladi
-            String cur = ms.idOf(r.path("rate").path("currency"));
-            double rate = r.path("rate").path("value").asDouble(0);
-            if (currencies == null && !cur.isEmpty()) currencies = currencies();
-            String base = currencies == null ? "" : currencies.getOrDefault("BASE", "");
-            boolean foreign = !cur.isEmpty() && !base.isEmpty() && !cur.equals(base);
-            // kurs kiritilmagan (MoySklad'da deyarli bo'lmaydi) — butun sinxron to'xtamaydi: o'girilmaydi, izohda «kurs yo'q»
-            double k = foreign && rate > 0 ? rate : 1;
-            String iso = !foreign ? "" : currencies.getOrDefault(cur, "?") + (rate > 0 ? "" : " (kurs yo'q)");
-            JsonNode pos = r.path("positions");
-            List<JsonNode> rows = new ArrayList<>();
-            pos.path("rows").forEach(rows::add);
-            if (pos.path("meta").path("size").asInt(rows.size()) > rows.size())   // 1000+ pozitsiya — alohida o'qiladi
-                rows = ms.listAll("entity/" + entity + "/" + r.path("id").asText() + "/positions?limit=1000", 20);
-            List<MsPos> ps = new ArrayList<>();
-            for (JsonNode p : rows) {
-                double disc = p.path("discount").asDouble(0);
-                long price = Math.round(p.path("price").asDouble(0) * (1 - disc / 100.0) * k);
-                ps.add(new MsPos(ms.idOf(p.path("assortment")), p.path("assortment").path("meta").path("type").asText(""),
-                        p.path("quantity").asDouble(0), price));
-            }
-            LocalDateTime m = ms.dtOf(r, "moment");
-            long orig = Math.round(r.path("sum").asDouble(0));
-            out.add(new MsGoodsDoc(r.path("id").asText(), entity, r.path("name").asText(""), m == null ? from : m.toLocalDate(),
-                    Math.round(orig * k), ms.idOf(r.path("organization")), ms.idOf(r.path("agent")),
-                    r.path("agent").path("meta").path("type").asText(""), r.path("description").asText("").trim(),
-                    r.path("applicable").asBoolean(true), ps, r.path("state").path("name").asText("").trim(), iso, k, orig));
-        }
+        Map<String, String>[] cache = new Map[1];
+        for (JsonNode r : ms.listAll("entity/" + entity + "?limit=100&expand=positions,state&filter=" + enc(period(from, to, updatedFrom)), 2000))
+            out.add(toGoods(r, entity, from, cache));
         return out;
+    }
+
+    /** Tovar hujjati JSON → MsGoodsDoc. cache — valyutalar (bir marta o'qiladi); null — shu chaqiruvning o'zida o'qiladi. */
+    @SuppressWarnings("unchecked")
+    private MsGoodsDoc toGoods(JsonNode r, String entity, LocalDate fallback, Map<String, String>[] cache) {
+        if (cache == null) cache = new Map[1];
+        // valyuta: pul hujjatlaridagidek hujjatning o'z kursi bilan asosiy valyutaga (so'm) o'giriladi
+        String cur = ms.idOf(r.path("rate").path("currency"));
+        double rate = r.path("rate").path("value").asDouble(0);
+        if (cache[0] == null && !cur.isEmpty()) cache[0] = currencies();
+        Map<String, String> currencies = cache[0];
+        String base = currencies == null ? "" : currencies.getOrDefault("BASE", "");
+        boolean foreign = !cur.isEmpty() && !base.isEmpty() && !cur.equals(base);
+        // kurs kiritilmagan (MoySklad'da deyarli bo'lmaydi) — butun sinxron to'xtamaydi: o'girilmaydi, izohda «kurs yo'q»
+        double k = foreign && rate > 0 ? rate : 1;
+        String iso = !foreign ? "" : currencies.getOrDefault(cur, "?") + (rate > 0 ? "" : " (kurs yo'q)");
+        JsonNode pos = r.path("positions");
+        List<JsonNode> rows = new ArrayList<>();
+        pos.path("rows").forEach(rows::add);
+        if (pos.path("meta").path("size").asInt(rows.size()) > rows.size())   // 1000+ pozitsiya — alohida o'qiladi
+            rows = ms.listAll("entity/" + entity + "/" + r.path("id").asText() + "/positions?limit=1000", 20);
+        List<MsPos> ps = new ArrayList<>();
+        for (JsonNode p : rows) {
+            double disc = p.path("discount").asDouble(0);
+            long price = Math.round(p.path("price").asDouble(0) * (1 - disc / 100.0) * k);
+            ps.add(new MsPos(ms.idOf(p.path("assortment")), p.path("assortment").path("meta").path("type").asText(""),
+                    p.path("quantity").asDouble(0), price));
+        }
+        LocalDateTime m = ms.dtOf(r, "moment");
+        long orig = Math.round(r.path("sum").asDouble(0));
+        return new MsGoodsDoc(r.path("id").asText(), entity, r.path("name").asText(""), m == null ? fallback : m.toLocalDate(),
+                Math.round(orig * k), ms.idOf(r.path("organization")), ms.idOf(r.path("agent")),
+                r.path("agent").path("meta").path("type").asText(""), r.path("description").asText("").trim(),
+                r.path("applicable").asBoolean(true) && !r.has("deleted"), ps, r.path("state").path("name").asText("").trim(), iso, k, orig);
     }
 
     /** Davrdagi o'tkazilgan hujjatlar soni (solishtirish va Adesk'ka o'tmaydigan списание/оприходование uchun). */

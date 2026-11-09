@@ -1,0 +1,113 @@
+package uz.kassa.service.adesk;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import uz.kassa.service.moysklad.MoySkladClient;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+/** MoySklad audit tarixi (kim, qachon, qayerdan) va bitta hujjatni o'qish (07.11 hodisasi asosida). */
+class MsAuditReaderTest {
+
+    static final ObjectMapper OM = new ObjectMapper();
+    static final DateTimeFormatter F = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+    MoySkladClient ms;
+
+    @BeforeEach
+    void setUp() {
+        ms = mock(MoySkladClient.class);
+        // haqiqiy dtOf: Moskva → Toshkent (+2); bu yerda shu qoida bilan
+        when(ms.dtOf(any(), anyString())).thenAnswer(inv -> {
+            String v = inv.<JsonNode>getArgument(0).path(inv.<String>getArgument(1)).asText("");
+            return v.isBlank() ? null : LocalDateTime.parse(v, F).plusHours(2);
+        });
+        when(ms.idOf(any())).thenAnswer(inv -> {
+            String h = inv.<JsonNode>getArgument(0).path("meta").path("href").asText("");
+            return h.substring(h.lastIndexOf('/') + 1);
+        });
+    }
+
+    @Test
+    void parsesTrashRestoreAndBotSource() throws Exception {
+        when(ms.fetchJson("entity/paymentout/fae4/audit?limit=100")).thenReturn(OM.readTree("""
+                {"rows":[
+                 {"moment":"2026-11-07 14:43:46.226","uid":"jaxongir@newstarbukhara","source":"app","eventType":"restorefromrecyclebin"},
+                 {"moment":"2026-11-07 14:57:30.959","uid":"jaxongir@newstarbukhara","source":"remap-1.2","eventType":"puttorecyclebin"},
+                 {"moment":"2026-11-07 14:35:08.082","uid":"jaxongir@newstarbukhara","source":"remap-1.2","eventType":"update",
+                  "diff":{"applicable":{"oldValue":true,"newValue":false}}}]}"""));
+        List<MsAuditReader.MsAuditEvent> h = new MsAuditReader(ms).history("paymentout", "fae4");
+        assertEquals(3, h.size());
+        assertEquals("puttorecyclebin", h.get(0).event(), "eng yangisi birinchi");
+        assertEquals(LocalDateTime.of(2026, 11, 7, 16, 57, 30, 959_000_000), h.get(0).at());
+        assertTrue(MsAuditReader.botSource(h.get(0)));
+        assertEquals("restorefromrecyclebin", h.get(1).event());
+        assertFalse(MsAuditReader.botSource(h.get(1)));
+        assertEquals("jaxongir@newstarbukhara", h.get(1).user());
+        assertTrue(h.get(2).diff().contains("applicable"));
+    }
+
+    @Test
+    void diffIsShortened() throws Exception {
+        String big = "x".repeat(900);
+        when(ms.fetchJson("entity/demand/d1/audit?limit=100")).thenReturn(OM.readTree(
+                "{\"rows\":[{\"moment\":\"2026-11-09 08:20:40.370\",\"uid\":\"bobomurod@newstarbukhara\",\"source\":\"app\",\"eventType\":\"update\","
+                        + "\"diff\":{\"description\":{\"oldValue\":\"" + big + "\"}}}]}"));
+        assertTrue(new MsAuditReader(ms).history("demand", "d1").get(0).diff().length() <= 200);
+        when(ms.fetchJson("entity/demand/none/audit?limit=100")).thenReturn(null);
+        assertTrue(new MsAuditReader(ms).history("demand", "none").isEmpty());
+    }
+
+    static final String CASHIN = """
+            {"id":"4f26","name":"633","moment":"2026-11-08 10:00:00.000","updated":"2026-11-09 08:20:40.370",
+             "sum":5000000,"applicable":true,"description":"tushum","paymentPurpose":"",
+             "organization":{"meta":{"href":"https://x/entity/organization/org1"}},
+             "agent":{"meta":{"href":"https://x/entity/counterparty/cp1","type":"counterparty"}},
+             "rate":{"currency":{"meta":{"href":"https://x/entity/currency/uzs"}}}}""";
+
+    @Test
+    void moneyDocParsesSameAsListParser() throws Exception {
+        JsonNode r = OM.readTree(CASHIN);
+        when(ms.listAll(startsWith("entity/currency"), anyInt())).thenReturn(List.of(OM.readTree("{\"id\":\"uzs\",\"isoCode\":\"UZS\",\"default\":true}")));
+        when(ms.listAll(startsWith("entity/cashin?"), anyInt())).thenReturn(List.of(r));
+        when(ms.fetchJson("entity/cashin/4f26")).thenReturn(r);
+        AdeskMsReader msr = new AdeskMsReader(ms);
+        Map<String, String> cur = msr.currencies();
+        AdeskMsReader.MsMoneyDoc fromList = msr.moneyDocs(LocalDate.of(2026, 11, 1), null, null, cur).stream()
+                .filter(d -> d.id().equals("4f26")).findFirst().orElseThrow();
+        Optional<AdeskMsReader.MsMoneyDoc> byId = msr.moneyDoc("cashin", "4f26");
+        assertEquals(Optional.of(fromList), byId);
+        assertTrue(byId.get().applicable());
+    }
+
+    @Test
+    void trashedDocIsReadAsNotApplicable() throws Exception {
+        ObjectMapper om = new ObjectMapper();
+        var node = (com.fasterxml.jackson.databind.node.ObjectNode) om.readTree(CASHIN);
+        node.put("deleted", "2026-11-09 08:20:40.370");
+        when(ms.listAll(startsWith("entity/currency"), anyInt())).thenReturn(List.of());
+        when(ms.fetchJson("entity/cashin/4f26")).thenReturn(node);
+        assertFalse(new AdeskMsReader(ms).moneyDoc("cashin", "4f26").orElseThrow().applicable());
+        assertTrue(new AdeskMsReader(ms).moneyDoc("cashin", "yoq").isEmpty());
+    }
+
+    @Test
+    void findByNumberListsAllDocsWithThatNumber() throws Exception {
+        when(ms.listAll(startsWith("entity/demand?filter=name%3D14729"), anyInt())).thenReturn(List.of(
+                OM.readTree("{\"id\":\"a\",\"name\":\"14729\",\"moment\":\"2026-10-07 10:00:00.000\"}"),
+                OM.readTree("{\"id\":\"b\",\"name\":\"14729\",\"moment\":\"2026-10-07 11:00:00.000\"}")));
+        List<AdeskMsReader.MsDocRef> refs = new AdeskMsReader(ms).findByNumber("demand", "14729");
+        assertEquals(List.of("a", "b"), refs.stream().map(AdeskMsReader.MsDocRef::id).toList());
+        assertEquals(LocalDate.of(2026, 10, 7), refs.get(0).date());
+    }
+}
