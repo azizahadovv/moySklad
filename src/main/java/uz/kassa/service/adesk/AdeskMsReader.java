@@ -75,7 +75,13 @@ public class AdeskMsReader {
      */
     public record MsGoodsDoc(String id, String entity, String number, LocalDate date, long sumTiyin, String orgId,
                              String agentId, String agentType, String description, boolean applicable, List<MsPos> positions,
-                             String state, String currencyIso, double rate, long origTiyin) {
+                             String state, String currencyIso, double rate, long origTiyin, LocalDateTime updated) {
+        /** updated — MoySklad'da oxirgi o'zgarish (bot vaqti); 🤖 MCP diagnozi «sinxron navbatda» ni shundan biladi. */
+        public MsGoodsDoc(String id, String entity, String number, LocalDate date, long sumTiyin, String orgId,
+                          String agentId, String agentType, String description, boolean applicable, List<MsPos> positions,
+                          String state, String currencyIso, double rate, long origTiyin) {
+            this(id, entity, number, date, sumTiyin, orgId, agentId, agentType, description, applicable, positions, state, currencyIso, rate, origTiyin, null);
+        }
         public MsGoodsDoc(String id, String entity, String number, LocalDate date, long sumTiyin, String orgId,
                           String agentId, String agentType, String description, boolean applicable, List<MsPos> positions) {
             this(id, entity, number, date, sumTiyin, orgId, agentId, agentType, description, applicable, positions, "");
@@ -351,7 +357,18 @@ public class AdeskMsReader {
         return new MsGoodsDoc(r.path("id").asText(), entity, r.path("name").asText(""), m == null ? fallback : m.toLocalDate(),
                 Math.round(orig * k), ms.idOf(r.path("organization")), ms.idOf(r.path("agent")),
                 r.path("agent").path("meta").path("type").asText(""), r.path("description").asText("").trim(),
-                r.path("applicable").asBoolean(true) && !r.has("deleted"), ps, r.path("state").path("name").asText("").trim(), iso, k, orig);
+                r.path("applicable").asBoolean(true) && !r.has("deleted"), ps, r.path("state").path("name").asText("").trim(), iso, k, orig,
+                ms.dtOf(r, "updated"));
+    }
+
+    /** 🤖 Tovar hujjatlari pozitsiyalarisiz (solishtirish uchun: 1000 tadan, tez). */
+    @SuppressWarnings("unchecked")
+    public List<MsGoodsDoc> goodsDocsLite(String entity, LocalDate from, LocalDate to) {
+        List<MsGoodsDoc> out = new ArrayList<>();
+        Map<String, String>[] cache = new Map[1];
+        for (JsonNode r : ms.listAll("entity/" + entity + "?limit=1000&filter=" + enc(period(from, to, null)), 400))
+            out.add(toGoods(r, entity, from, cache));
+        return out;
     }
 
     /** Davrdagi o'tkazilgan hujjatlar soni (solishtirish va Adesk'ka o'tmaydigan списание/оприходование uchun). */
