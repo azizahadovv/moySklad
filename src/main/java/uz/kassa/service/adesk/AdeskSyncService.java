@@ -1112,7 +1112,7 @@ public class AdeskSyncService {
         return s.length() > 510 ? s.substring(0, 507) + "…" : s;
     }
 
-    static String ruName(String entity) {
+    public static String ruName(String entity) {
         return switch (entity) {
             case "cashin" -> "Приходный ордер";
             case "cashout" -> "Расходный ордер";
@@ -1573,7 +1573,7 @@ public class AdeskSyncService {
     }
 
     /** Bog'langan va o'chirilmagan (Adesk'da obyekt bor deb hisoblanadi; ERROR — oxirgi yangilash o'tmagan). */
-    static boolean linked(AdeskLink l) {
+    public static boolean linked(AdeskLink l) {
         return l != null && l.getAdeskId() != null && !DELETED.equals(l.getStatus()) && !SKIP.equals(l.getStatus());
     }
 
@@ -1622,7 +1622,7 @@ public class AdeskSyncService {
 
     static BigDecimal som(long tiyin) { return BigDecimal.valueOf(tiyin, 2); }
 
-    static long tiyin(BigDecimal som) {
+    public static long tiyin(BigDecimal som) {
         return som == null ? 0 : som.movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).longValue();
     }
 

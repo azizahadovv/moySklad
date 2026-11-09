@@ -1,0 +1,164 @@
+package uz.kassa.mcp;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import uz.kassa.domain.AdeskLink;
+import uz.kassa.repo.AdeskLinkRepo;
+import uz.kassa.service.adesk.*;
+import uz.kassa.service.adesk.AdeskClient.AdTx;
+import uz.kassa.service.adesk.AdeskDiffService.DiffKind;
+import uz.kassa.service.adesk.AdeskDiffService.DiffReport;
+import uz.kassa.service.adesk.AdeskMsReader.MsDocRef;
+import uz.kassa.service.adesk.AdeskMsReader.MsMoneyDoc;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+/** 🤖 Claude ko'radigan 9 ta Adesk vositasi. */
+class AdeskMcpToolsTest {
+
+    static final ObjectMapper OM = new ObjectMapper();
+    static final McpPrincipal P = new McpPrincipal(5L, "Aziz", 1L);
+
+    AdeskConfig cfg;
+    AdeskRunner runner;
+    AdeskDiffService diff;
+    AdeskFixService fixes;
+    AdeskLinkRepo repo;
+    AdeskMsReader msr;
+    AdeskClient ad;
+    MsAuditReader audit;
+    AdeskMcpTools tools;
+    Map<String, McpTool> byName = new LinkedHashMap<>();
+
+    @BeforeEach
+    void setUp() {
+        cfg = mock(AdeskConfig.class);
+        runner = mock(AdeskRunner.class);
+        diff = mock(AdeskDiffService.class);
+        fixes = mock(AdeskFixService.class);
+        repo = mock(AdeskLinkRepo.class);
+        msr = mock(AdeskMsReader.class);
+        ad = mock(AdeskClient.class);
+        audit = mock(MsAuditReader.class);
+        when(cfg.zone()).thenReturn(ZoneId.of("Asia/Tashkent"));
+        when(cfg.today()).thenReturn(LocalDate.of(2026, 11, 9));
+        when(cfg.start()).thenReturn(LocalDate.of(2026, 9, 1));
+        when(cfg.token()).thenReturn("SECRET-ADESK-TOKEN");
+        when(cfg.get(anyString())).thenReturn(Optional.empty());
+        tools = new AdeskMcpTools(cfg, runner, mock(AdeskCheckService.class), diff, fixes, repo, msr, ad, audit, OM);
+        tools.all().forEach(t -> byName.put(t.name(), t));
+    }
+
+    JsonNode call(String name, String args) throws Exception { return byName.get(name).call(OM.readTree(args), P); }
+
+    @Test
+    void listsExactlyNineToolsWithSchemas() {
+        assertEquals(List.of("adesk_status", "adesk_check", "adesk_find_differences", "adesk_errors", "adesk_document",
+                "adesk_account_balances", "adesk_fix_preview", "adesk_fix_apply", "adesk_fix_status"), new ArrayList<>(byName.keySet()));
+        for (McpTool t : byName.values()) {
+            assertEquals("object", t.inputSchema().path("type").asText(), t.name());
+            assertFalse(t.description().isBlank());
+        }
+        assertTrue(byName.get("adesk_status").annotations().path("readOnlyHint").asBoolean());
+        assertTrue(byName.get("adesk_fix_apply").annotations().path("destructiveHint").asBoolean());
+        assertTrue(byName.get("adesk_fix_apply").description().contains("Telegram"));
+        assertEquals(List.of("action", "target"), OM.convertValue(byName.get("adesk_fix_preview").inputSchema().path("required"), List.class));
+    }
+
+    @Test
+    void findDifferencesPassesPeriodAndKind() throws Exception {
+        LocalDate from = LocalDate.of(2026, 11, 1), to = LocalDate.of(2026, 11, 9);
+        var t = OM.createObjectNode();
+        t.withArray("transactions").add(147821715L);
+        when(diff.cachedOrRefresh(from, to, true)).thenReturn(new DiffReport(from, to, Instant.now(), 1115, 1115, List.of(
+                new AdeskDiffService.Diff(DiffKind.ADESK_ONLY, null, null, null, null, null, List.of(147821715L), LocalDate.of(2026, 11, 8), 50_000_00L,
+                        "Касса · 001 NSB", "", "MoySklad'da Приходный ордер 633 korzinaga o'tkazilgan", "bobomurod · 09.11.2026 10:20",
+                        "remove_adesk_record", t),
+                new AdeskDiffService.Diff(DiffKind.MS_ONLY, "cashout", "f1", "02711", LocalDate.of(2026, 11, 9), 1_000_000_00L, List.of(), null, null,
+                        "", "", "yaqinda", "", "wait", OM.createObjectNode())), Map.of(), false));
+        JsonNode r = call("adesk_find_differences", "{\"from\":\"2026-11-01\",\"to\":\"2026-11-09\",\"kind\":\"ADESK_ONLY\",\"refresh\":true}");
+        assertEquals(1, r.path("diffs").size());
+        JsonNode d = r.path("diffs").get(0);
+        assertEquals("ADESK_ONLY", d.path("kind").asText());
+        assertEquals(50000.0, d.path("adeskSom").asDouble());
+        assertEquals("08.11.2026", d.path("adeskDate").asText());
+        assertEquals("remove_adesk_record", d.path("fixAction").asText());
+        assertEquals(147821715L, d.path("fixTarget").path("transactions").get(0).asLong());
+        assertTrue(r.path("summary").asText().contains("2"), r.path("summary").asText());
+        // davrsiz — oxirgi 31 kun
+        when(diff.cachedOrRefresh(any(), any(), anyBoolean())).thenReturn(new DiffReport(from, to, Instant.now(), 0, 0, List.of(), Map.of(), false));
+        call("adesk_find_differences", "{}");
+        verify(diff).cachedOrRefresh(LocalDate.of(2026, 10, 10), LocalDate.of(2026, 11, 9), false);
+    }
+
+    @Test
+    void documentResolvesMsNumberAndAdeskId() throws Exception {
+        MsMoneyDoc d = new MsMoneyDoc("m1", "paymentout", "02974", LocalDate.of(2026, 11, 6), LocalDateTime.now(), 32_000_000_00L, 32_000_000_00L,
+                "", 1, "o", "o:a", "o2", "organization", "", "[Adesk #147759469] Перемещение", "", false);
+        when(msr.findByNumber(anyString(), anyString())).thenReturn(List.of());
+        when(msr.findByNumber("paymentout", "02974")).thenReturn(List.of(new MsDocRef("paymentout", "m1", "02974", LocalDate.of(2026, 11, 6))));
+        when(msr.moneyDoc("paymentout", "m1")).thenReturn(Optional.of(d));
+        AdeskLink l = AdeskLink.builder().kind(AdeskLink.MONEY).msKey("m1").adeskId(147759469L).status(AdeskLink.DELETED).origin(AdeskLink.FROM_AD)
+                .msType("paymentout").build();
+        when(repo.findByKindAndMsKey(AdeskLink.MONEY, "m1")).thenReturn(Optional.of(l));
+        when(ad.transaction(147759469L)).thenReturn(Optional.empty());
+        JsonNode r = call("adesk_document", "{\"ref\":\"Исходящий платёж 02974\"}");
+        JsonNode doc = r.path("documents").get(0);
+        assertEquals("02974", doc.path("number").asText());
+        assertEquals("DELETED", doc.path("link").path("status").asText());
+        assertTrue(doc.path("adesk").isNull() || doc.path("adesk").isMissingNode() || doc.path("adeskMissing").asBoolean());
+        verify(msr, never()).findByNumber(eq("demand"), anyString());   // turi berilgan — faqat shu tur qidiriladi
+
+        when(repo.findByKindAndAdeskId(AdeskLink.MONEY, 147759469L)).thenReturn(List.of(l));
+        JsonNode r2 = call("adesk_document", "{\"ref\":\"147759469\"}");
+        assertEquals("m1", r2.path("documents").get(0).path("msId").asText());
+    }
+
+    @Test
+    void fixApplyReturnsPendingTelegramStatus() throws Exception {
+        when(fixes.requestApply("abc", P)).thenReturn(new AdeskFixService.FixView("abc", "remove_adesk_record", "PENDING", "x", List.of("x"), null, Instant.now()));
+        JsonNode r = call("adesk_fix_apply", "{\"fixId\":\"abc\"}");
+        assertEquals("PENDING", r.path("status").asText());
+        assertTrue(r.path("summary").asText().contains("Telegram"));
+        when(fixes.preview(eq("bad"), any(), any(), eq(P))).thenThrow(new IllegalArgumentException("Noma'lum amal: bad"));
+        McpToolException e = assertThrows(McpToolException.class, () -> call("adesk_fix_preview", "{\"action\":\"bad\",\"target\":{}}"));
+        assertTrue(e.getMessage().contains("Noma'lum amal"));
+    }
+
+    @Test
+    void statusShowsRunningSyncStage() throws Exception {
+        when(cfg.enabled()).thenReturn(true);
+        when(cfg.mcpEnabled()).thenReturn(true);
+        when(runner.status()).thenReturn("⏳ sinxron · pul hujjatlari · 1 daq 5 s");
+        when(repo.findByStatusOrderByUpdatedAtDesc(AdeskLink.ERROR)).thenReturn(List.of(AdeskLink.builder().kind("ADESK").msKey("ad:1").build()));
+        JsonNode r = call("adesk_status", "{}");
+        assertTrue(r.path("running").asText().contains("pul hujjatlari"));
+        assertEquals(1, r.path("errors").asInt());
+        assertTrue(r.path("enabled").asBoolean());
+    }
+
+    @Test
+    void noSecretsInAnyResult() throws Exception {
+        when(runner.status()).thenReturn(null);
+        when(diff.cachedOrRefresh(any(), any(), anyBoolean())).thenReturn(new DiffReport(LocalDate.now(), LocalDate.now(), Instant.now(), 0, 0, List.of(), Map.of(), false));
+        when(repo.findByStatusOrderByUpdatedAtDesc(anyString())).thenReturn(List.of());
+        when(ad.bankAccounts()).thenReturn(List.of());
+        when(msr.balancesTiyin()).thenReturn(Map.of());
+        StringBuilder all = new StringBuilder();
+        for (String n : List.of("adesk_status", "adesk_find_differences", "adesk_errors", "adesk_account_balances"))
+            all.append(call(n, "{}").toString());
+        assertFalse(all.toString().contains("SECRET-ADESK-TOKEN"));
+        assertFalse(all.toString().contains("api_token"));
+    }
+}
