@@ -54,6 +54,7 @@ public class AdeskHandler {
     private final AdeskAccountMapper mapper;
     private final uz.kassa.service.adesk.AdeskReverseService reverseSvc;
     private final uz.kassa.service.AppVersion appVersion;
+    private final uz.kassa.service.adesk.AdeskFixService fixes;
 
     public boolean adminCallback(AppUser u, Session s, String cmd, String arg, long chatId, int msgId) {
         if (u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin uchun."); return true; }
@@ -100,6 +101,8 @@ public class AdeskHandler {
                 menu(s, chatId, msgId);
             }
             case "ade" -> errors(arg, chatId, msgId);
+            // 🤖 MCP tuzatishi: ✅ Tasdiqlash / ❌ Bekor (AdeskFixService.requestApply yuborgan xabar)
+            case "adqy", "adqn" -> fixes.onTelegram(arg, cmd.equals("adqy"), u, chatId, msgId);
             case "ado" -> orgList(chatId, msgId);
             case "ados" -> {
                 List<AdeskMsReader.MsOrg> orgs = msr.orgs();
