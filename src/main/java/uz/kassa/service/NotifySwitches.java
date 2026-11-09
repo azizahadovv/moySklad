@@ -109,6 +109,7 @@ public class NotifySwitches {
     public static final String TEXNIK_OGOH = "TEXNIK_OGOH";
     /** 📒 Adesk: token yaroqsiz / obuna tugagan — sinxron to'xtadi. */
     public static final String ADESK_XATO  = "ADESK_XATO";
+    public static final String ADESK_MCP   = "ADESK_MCP";
     /* ⚖️ jarimalar */
     public static final String JR_XODIM = "JR_XODIM";
     public static final String JR_ADMIN = "JR_ADMIN";
@@ -220,7 +221,9 @@ public class NotifySwitches {
             new Sw(TEXNIK_OGOH, G_TEXNIK, "🚨 Texnik ogohlantirishlar",
                     "job 10 marta yiqildi, MoySklad token huquqi, valyuta kursi yo'q, dublikat otdel, noma'lum Klik statusi", AB),
             new Sw(ADESK_XATO, G_TEXNIK, "📒 Adesk xatosi",
-                    "Adesk token yaroqsiz yoki obuna tugagan — sinxron to'xtadi (kuniga bir marta)", A)
+                    "Adesk token yaroqsiz yoki obuna tugagan — sinxron to'xtadi (kuniga bir marta)", A),
+            new Sw(ADESK_MCP, G_TEXNIK, "🤖 Adesk MCP",
+                    "Claude orqali tuzatish natijasi va yangi Claude ulanishi → SuperAdmin (tasdiq so'rovi doim keladi)", A)
     );
 
     public static List<String> groups() {

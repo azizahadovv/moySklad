@@ -67,6 +67,9 @@ public class AdeskConfig {
     /** Oxirgi solishtirish qisqa natijasi. */
     public static final String LAST_CHECK = "adesk.lastCheck";
 
+    /** 🤖 MCP (Claude orqali farqlarni topish va tuzatish): 1 — yoqiq; standart o'chiq — /mcp va /oauth 404. */
+    public static final String MCP = "adesk.mcp";
+
     public static final String TRANSFER_PURPOSE = "Перемещение собственных средств";
 
     private final SettingsService settings;
@@ -131,6 +134,9 @@ public class AdeskConfig {
     }
 
     /** 🛡 Nusxa himoyasi o'chirilganmi (baza qonuniy tiklanganda; standart yoqiq). */
+    public boolean mcpEnabled() { return "1".equals(settings.get(MCP).orElse("0").trim()); }
+    public void setMcpEnabled(boolean on) { settings.set(MCP, on ? "1" : "0"); }
+
     public boolean fenceOff() { return "1".equals(settings.get(FENCE_OFF).orElse("0").trim()); }
     public void setFenceOff(boolean off) { settings.set(FENCE_OFF, off ? "1" : "0"); }
 
