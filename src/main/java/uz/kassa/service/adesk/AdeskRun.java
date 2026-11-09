@@ -44,6 +44,8 @@ public class AdeskRun {
     public Long projectId;
     /** Adesk'dagi operatsiyalar izoh|hisob|summa|sana → id (dangasa; mavjud operatsiyani qayta bog'lash uchun). */
     public Map<String, Long> existingTx;
+    /** 🤖 MCP «resync»: faqat shu MoySklad hujjatlari (id → entity); null — oddiy yurish. Kursor, restore, reverse tegilmaydi. */
+    public Map<String, String> only;
 
     /* bog'lanishlar keshi: kind → (msKey → link) */
     private final Map<String, Map<String, AdeskLink>> links = new HashMap<>();

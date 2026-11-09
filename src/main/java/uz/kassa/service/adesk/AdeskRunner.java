@@ -160,6 +160,26 @@ public class AdeskRunner {
         return true;
     }
 
+    /**
+     * 🤖 MCP tuzatishi: yagona «adesk» oqimida, sinxron bilan bir vaqtda emas. false — sinxron yoki boshqa ish band
+     * (chaqiruvchi «band» deb javob beradi va keyin qayta urinadi). Xatoni ishning o'zi qayd qiladi.
+     */
+    public boolean requestJob(String stage, java.util.function.Consumer<AdeskRun> job) {
+        if (running() || !queued.compareAndSet(false, true)) return false;
+        exec.execute(() -> {
+            queued.set(false);
+            if (!busy.compareAndSet(false, true)) return;
+            stop.set(false);
+            AdeskRun r = new AdeskRun(false, LocalDateTime.now(cfg.zone()), stop);
+            r.stage = "🤖 " + stage;
+            current = r;
+            try { job.accept(r); }
+            catch (Exception e) { log.warn("Adesk MCP ({}): {}", stage, e.toString()); }
+            finally { current = null; busy.set(false); }
+        });
+        return true;
+    }
+
     public boolean requestStop() {
         if (current == null) return false;
         stop.set(true);

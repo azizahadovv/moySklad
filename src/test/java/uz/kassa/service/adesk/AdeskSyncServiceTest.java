@@ -553,6 +553,107 @@ class AdeskSyncServiceTest {
         assertEquals(AdeskLink.OK, l2.getStatus());
     }
 
+    /* ---- 🤖 MCP: tanlangan hujjatlarni qayta yuborish (resync) ---- */
+
+    AdeskRun only(String id, String entity) {
+        AdeskRun r = run(false);
+        r.only = new LinkedHashMap<>(Map.of(id, entity));
+        return r;
+    }
+
+    @Test
+    void resyncRecreatesMoneyTxMissingInAdesk() {
+        MsMoneyDoc d = doc("1", "cashout", 100_00, "CASH", "organization", ORG, "ei-zp", "", true);
+        AdeskLink l = link(AdeskLink.MONEY, "1", 7001);
+        l.setHash("h");
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(l));
+        when(msr.moneyDoc("cashout", "1")).thenReturn(Optional.of(d));
+        when(ad.transaction(7001)).thenReturn(Optional.empty());
+        when(ad.createTransactions(anyList())).thenReturn(Map.of("ms:1", 7101L));
+        AdeskRun r = only("1", "cashout");
+        svc.money(r);
+        assertEquals(7101L, l.getAdeskId());
+        assertEquals(AdeskLink.OK, l.getStatus());
+        verify(msr, never()).moneyDocs(any(), any(), any(), any());
+    }
+
+    @Test
+    void resyncUpdatesChangedMoneyDoc() {
+        MsMoneyDoc d = doc("1", "cashout", 100_00, "CASH", "organization", ORG, "ei-zp", "", true);
+        AdeskLink l = link(AdeskLink.MONEY, "1", 7001);
+        l.setHash("eski");
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(l));
+        when(msr.moneyDoc("cashout", "1")).thenReturn(Optional.of(d));
+        when(ad.transaction(7001)).thenReturn(Optional.of(new AdTx(7001, 2, new BigDecimal("50.00"), d.date(), 501L, 21L, null, "", false, false, "", "", "", null, "kassa")));
+        AdeskRun r = only("1", "cashout");
+        svc.money(r);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ObjectNode>> cap = ArgumentCaptor.forClass(List.class);
+        verify(ad).updateTransactions(cap.capture());
+        assertEquals(1, cap.getValue().size());
+        assertEquals("100.00", cap.getValue().get(0).path("amount").asText());
+        verify(ad, never()).createTransactions(anyList());
+    }
+
+    @Test
+    void resyncRecreatesCommitment() {
+        when(repo.findByKind(AdeskLink.CONTRACTOR)).thenReturn(List.of(link(AdeskLink.CONTRACTOR, "cp-1", 900)));
+        when(repo.findByKind(AdeskLink.PRODUCT)).thenReturn(List.of(link(AdeskLink.PRODUCT, "p-1", 31)));
+        AdeskLink l = link(AdeskLink.COMMIT, "d-1", 8001);
+        l.setHash("eski");
+        when(repo.findByKind(AdeskLink.COMMIT)).thenReturn(List.of(l));
+        MsGoodsDoc dem = new MsGoodsDoc("d-1", "demand", "00045", LocalDate.of(2026, 9, 7), 3_000_000_00L, ORG, "cp-1", "counterparty", "", true,
+                List.of(new MsPos("p-1", "product", 2, 1_500_000_00L)));
+        when(msr.goodsDoc("demand", "d-1")).thenReturn(Optional.of(dem));
+        when(ad.commitments(any(), any())).thenReturn(List.of());
+        when(ad.createCommitment(anyMap())).thenReturn(8101L);
+        AdeskRun r = only("d-1", "demand");
+        r.orgLe.put(ORG, 1L);
+        svc.commitments(r);
+        assertEquals(8101L, l.getAdeskId());
+        verify(ad).removeCommitment(8001L);
+        verify(msr, never()).goodsDocs(anyString(), any(), any(), any());
+    }
+
+    @Test
+    void resyncOfRestoredAdOriginGoesThroughRestoreFromTrash() {
+        MsMoneyDoc d = new MsMoneyDoc("m1", "paymentout", "02974", D5, LocalDateTime.of(D5, java.time.LocalTime.NOON), 32_000_000_00L,
+                32_000_000_00L, "", 1, ORG, ORG + ":" + ACC, ORG2, "organization", "ei-tr", "[Adesk #147759469] Перемещение", "", true);
+        AdeskLink l = link(AdeskLink.MONEY, "m1", 147759469L);
+        l.setOrigin(AdeskLink.FROM_AD);
+        l.setStatus(AdeskLink.DELETED);
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(l));
+        when(msr.moneyDoc("paymentout", "m1")).thenReturn(Optional.of(d));
+        AdeskRun r = only("m1", "paymentout");
+        svc.money(r);
+        verify(reverse).restoreFromTrash(same(r), any(), eq(List.of(d)));
+    }
+
+    @Test
+    void resyncDoesNotTouchOtherDocsOrCursor() {
+        MsMoneyDoc d = doc("1", "cashin", 100_00, "CASH", "counterparty", "cp-x", "", "", true);
+        when(msr.moneyDoc("cashin", "1")).thenReturn(Optional.of(d));
+        when(ad.createTransactions(anyList())).thenReturn(Map.of("ms:1", 7001L));
+        when(cfg.reverse()).thenReturn(true);
+        AdeskRun r = only("1", "cashin");
+        svc.money(r);
+        svc.commitments(r);
+        verify(cfg, never()).set(startsWith(AdeskConfig.CURSOR), anyString());
+        verify(ad, never()).transactions(any(), any());   // restore va reverseRecent yurmaydi
+        verify(reverse, never()).syncEdits(any(), anyList(), any(), any());
+        verify(msr, never()).goodsDocs(anyString(), any(), any(), any());
+    }
+
+    @Test
+    void resyncSetsOnlyAndRunsTheNormalStages() {
+        AdeskSyncService spy = spy(svc);
+        doNothing().when(spy).run(any());
+        AdeskRun r = run(false);
+        spy.resync(r, List.of(new AdeskSyncService.DocRef("cashout", "1"), new AdeskSyncService.DocRef("demand", "d-1")));
+        verify(spy).run(r);
+        assertEquals(Map.of("1", "cashout", "d-1", "demand"), r.only);
+    }
+
     static MsMoneyDoc trDoc(String id, String entity, String number, LocalDate date, long tiyin, String org, String acc, String agent,
                             String expense, String purpose) {
         return new MsMoneyDoc(id, entity, number, date, LocalDateTime.of(date, java.time.LocalTime.NOON), tiyin, tiyin, "", 1, org,

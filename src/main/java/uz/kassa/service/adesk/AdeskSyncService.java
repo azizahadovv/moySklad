@@ -70,6 +70,21 @@ public class AdeskSyncService {
         r.progress = "";
     }
 
+    /** 🤖 MCP: qayta yuboriladigan MoySklad hujjati. */
+    public record DocRef(String entity, String id) {}
+
+    /**
+     * 🤖 MCP «resync» (spec §7): faqat tanlangan hujjatlar. Oddiy inkremental bosqichlar (hisob, statya, kontragent, tovar —
+     * kursor bilan, arzon) yuradi, pul va tovar hujjatlari esa id bo'yicha o'qiladi va majburan qayta yuboriladi:
+     * Adesk'da yozuvi o'chgan bo'lsa — qayta yaratiladi, bor bo'lsa — yangilanadi (otgruzka — yangisi, keyin eskisi o'chadi).
+     */
+    public void resync(AdeskRun r, List<DocRef> refs) {
+        Map<String, String> only = new LinkedHashMap<>();
+        refs.forEach(x -> only.put(x.id(), x.entity()));
+        r.only = only;
+        run(r);
+    }
+
     private void step(AdeskRun r, String name, Runnable body) {
         if (r.stopped()) return;
         r.stage = name;
@@ -649,9 +664,11 @@ public class AdeskSyncService {
         if (to.isBefore(from)) return;
         Map<String, AdeskLink> L = links(r, MONEY);
         LocalDateTime cur = cursor("money");
-        boolean all = r.full || cur == null || L.isEmpty();
+        boolean only = r.only != null;
+        boolean all = !only && (r.full || cur == null || L.isEmpty());
         List<MsMoneyDoc> docs;
-        if (all) {
+        if (only) docs = forcedMoney(r, L);
+        else if (all) {
             if (r.allMoney == null) r.allMoney = msr.moneyDocs(from, cfg.today(), null, r.currencies);
             docs = r.allMoney.stream().filter(d -> !d.date().isBefore(from) && !d.date().isAfter(to)).toList();
         } else docs = msr.moneyDocs(from, to, cur.minusMinutes(OVERLAP_MIN), r.currencies);
@@ -735,9 +752,29 @@ public class AdeskSyncService {
         createTx(r, create);
         r.progress = "yangilash " + update.size();
         updateTx(r, update);
+        if (only) return;   // MCP resync: kursor, restore va Adesk → MoySklad tegilmaydi
         if (all && !r.stopped()) restore(r, from, to, wants);
         if (!r.stopped() && cfg.reverse()) reverseRecent(r, L, all ? to : null);
         if (!r.stopped()) setCursor("money", r.startedAt);
+    }
+
+    /**
+     * 🤖 resync uchun pul hujjatlari id bo'yicha. Bog'langan (MoySklad'dan kelgan) hujjat majburan qayta yuboriladi: Adesk'da
+     * yozuvi o'chgan bo'lsa bog'lanish id'si olinadi (yaratiladi), aks holda izi tozalanadi (yangilanadi).
+     */
+    private List<MsMoneyDoc> forcedMoney(AdeskRun r, Map<String, AdeskLink> L) {
+        List<MsMoneyDoc> docs = new ArrayList<>();
+        for (var e : r.only.entrySet()) {
+            if (!AdeskMsReader.MONEY_ENTITIES.contains(e.getValue())) continue;
+            msr.moneyDoc(e.getValue(), e.getKey()).ifPresent(d -> {
+                docs.add(d);
+                AdeskLink l = L.get(d.id());
+                if (!linked(l) || FROM_AD.equals(l.getOrigin()) || isTr(l)) return;
+                if (ad.transaction(l.getAdeskId()).isEmpty()) l.setAdeskId(null);
+                else l.setHash(null);
+            });
+        }
+        return docs;
     }
 
     /**
@@ -1281,10 +1318,20 @@ public class AdeskSyncService {
         if (to.isBefore(from)) return;
         Map<String, AdeskLink> L = links(r, COMMIT);
         LocalDateTime cur = cursor("commit");
-        boolean all = r.full || cur == null || L.isEmpty();
+        boolean only = r.only != null;
+        boolean all = !only && (r.full || cur == null || L.isEmpty());
         ProdCtx pc = new ProdCtx();
         List<MsGoodsDoc> docs = new ArrayList<>();
-        for (String e : AdeskMsReader.GOODS_ENTITIES.keySet())
+        if (only) {   // 🤖 MCP resync: id bo'yicha; izi tozalanadi — yangisi yaratiladi, eskisi o'chadi (Adesk'da yo'q bo'lsa ham)
+            for (var e : r.only.entrySet()) {
+                if (!AdeskMsReader.GOODS_ENTITIES.containsKey(e.getValue())) continue;
+                Optional<MsGoodsDoc> g = msr.goodsDoc(e.getValue(), e.getKey());
+                if (g.isEmpty()) continue;
+                docs.add(g.get());
+                AdeskLink gl = L.get(g.get().id());
+                if (linked(gl)) gl.setHash(null);
+            }
+        } else for (String e : AdeskMsReader.GOODS_ENTITIES.keySet())
             docs.addAll(msr.goodsDocs(e, from, to, all ? null : cur.minusMinutes(OVERLAP_MIN)));
         Set<String> seen = new HashSet<>();
         Map<String, Map<String, String>> params = new HashMap<>();
@@ -1357,7 +1404,7 @@ public class AdeskSyncService {
                 catch (AdeskException e) { if (e.fatal) throw e; commitErr(r, d, l, e.getMessage()); }
             }
         }
-        if (!r.stopped()) setCursor("commit", r.startedAt);
+        if (!r.stopped() && !only) setCursor("commit", r.startedAt);
     }
 
     /** Izoh boshi: «MS Отгрузка №14998». Bir xil hujjatni boshqa nusxa yozgan yozuvda ham aniqlash kaliti. */
