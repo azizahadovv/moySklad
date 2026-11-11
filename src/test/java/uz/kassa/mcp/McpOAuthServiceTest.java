@@ -54,6 +54,9 @@ class McpOAuthServiceTest {
         when(clients.findById(anyString())).thenAnswer(i -> Optional.ofNullable(cs.get(i.<String>getArgument(0))));
         when(requests.save(any())).thenAnswer(i -> { McpOAuthRequest r = i.getArgument(0); rs.put(r.getId(), r); return r; });
         when(requests.findById(anyString())).thenAnswer(i -> Optional.ofNullable(rs.get(i.<String>getArgument(0))));
+        when(requests.findByStatus(anyString())).thenAnswer(i -> rs.values().stream().filter(r -> i.getArgument(0).equals(r.getStatus())).toList());
+        when(clients.findAll()).thenAnswer(i -> new ArrayList<>(cs.values()));
+        when(tokens.usedClientIds()).thenReturn(Set.of());
         when(requests.findByCodeHash(anyString())).thenAnswer(i -> rs.values().stream().filter(r -> i.getArgument(0).equals(r.getCodeHash())).findFirst());
         when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(admin));
         when(tokens.issueOAuth(anyLong(), anyString(), anyString())).thenReturn("kno_TOKEN");
@@ -179,5 +182,37 @@ class McpOAuthServiceTest {
         assertEquals("S256", as.path("code_challenge_methods_supported").get(0).asText());
         when(cfg.mcpEnabled()).thenReturn(false);
         assertEquals(404, ctl.protectedResource(req).getStatusCode().value());
+    }
+
+    /** C1: redirect faqat Claude manzillari va localhost; begona https sayt ro'yxatdan o'tmaydi. */
+    @Test
+    void registerAcceptsOnlyClaudeCallbacks() throws Exception {
+        assertThrows(McpOAuthService.OAuthException.class, () -> svc.register(OM.readTree("{\"redirect_uris\":[\"https://evil.example/cb\"]}")));
+        assertThrows(McpOAuthService.OAuthException.class, () -> svc.register(OM.readTree("{\"redirect_uris\":[\"https://claude.ai.evil.example/api/mcp/auth_callback\"]}")));
+        svc.register(OM.readTree("{\"redirect_uris\":[\"https://claude.com/api/mcp/auth_callback\"]}"));
+        svc.register(OM.readTree("{\"redirect_uris\":[\"http://127.0.0.1:33418/callback\"]}"));
+    }
+
+    /** C1: kutayotgan so'rovlar soni cheklangan — SuperAdmin'larni Telegram orqali spam qilib bo'lmaydi. */
+    @Test
+    void pendingRequestsAreCappedAndMessageShowsWhereItGoes() throws Exception {
+        String c = register();
+        for (int i = 0; i < 3; i++) svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s" + i);
+        McpOAuthService.OAuthException e = assertThrows(McpOAuthService.OAuthException.class,
+                () -> svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s4"));
+        assertEquals("temporarily_unavailable", e.error);
+        verify(sender, times(3)).send(eq(77L), contains("claude.ai"), any(ReplyKeyboard.class));
+        verify(sender, times(3)).send(eq(77L), contains("o'zingiz ulanmayotgan"), any(ReplyKeyboard.class));
+        // muddati o'tganlar tozalanadi va joy bo'shaydi
+        rs.values().forEach(r -> r.setExpiresAt(Instant.now().minusSeconds(1)));
+        svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s5");
+        verify(requests, atLeastOnce()).deleteAll(anyList());
+    }
+
+    /** C1: ro'yxat cheksiz o'smaydi — kalitsiz eski mijozlar o'chiriladi. */
+    @Test
+    void unusedClientsArePurgedOverTheCap() throws Exception {
+        for (int i = 0; i < 25; i++) register();
+        verify(clients, atLeastOnce()).deleteAll(anyList());
     }
 }

@@ -150,7 +150,11 @@ public class AdeskMcpTools {
                 + "preparing=true, call again in 2-4 minutes.", s, true, false, (a, p) -> {
             LocalDate to = date(a, "to", cfg.today());
             LocalDate from = date(a, "from", to.minusDays(30));
-            if (from.isAfter(to)) throw new McpToolException("from > to");
+            // sinxron davri bilan chegaralanadi: davrdan tashqaridagi hujjat Adesk'ka ataylab o'tmaydi — «farq» emas
+            if (from.isBefore(cfg.start())) from = cfg.start();
+            LocalDate end = cfg.effectiveEnd();
+            if (end != null && to.isAfter(end)) to = end;
+            if (from.isAfter(to)) throw new McpToolException("Davr sinxron davridan tashqarida (" + fmt(cfg.start()) + " – " + fmt(end) + ")");
             DiffReport rep = diff.cachedOrRefresh(from, to, a.path("refresh").asBoolean(false));
             String kind = a.path("kind").asText("");
             ObjectNode r = om.createObjectNode();

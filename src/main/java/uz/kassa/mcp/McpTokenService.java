@@ -70,6 +70,13 @@ public class McpTokenService {
         return repo.findByRevokedFalseOrderByCreatedAtDesc().stream().filter(t -> t.getExpiresAt().isAfter(now)).toList();
     }
 
+    /** Amaldagi kaliti bor OAuth mijozlari (ro'yxatni tozalashda ular o'chirilmaydi). */
+    public java.util.Set<String> usedClientIds() {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        for (McpToken t : active()) if (t.getClientId() != null) out.add(t.getClientId());
+        return out;
+    }
+
     static String random(int bytes) {
         byte[] b = new byte[bytes];
         RND.nextBytes(b);

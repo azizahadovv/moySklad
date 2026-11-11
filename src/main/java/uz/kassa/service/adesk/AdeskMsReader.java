@@ -273,11 +273,11 @@ public class AdeskMsReader {
                 ms.idOf(r.path("agent")), r.path("agent").path("meta").path("type").asText(""),
                 r.path("expenseItem").isMissingNode() ? "" : ms.idOf(r.path("expenseItem")),
                 r.path("description").asText("").trim(), r.path("paymentPurpose").asText("").trim(),
-                r.path("applicable").asBoolean(true) && !r.has("deleted"));
+                r.path("applicable").asBoolean(true));
     }
 
     /**
-     * 🤖 Bitta pul hujjati id bo'yicha (korzinadagi ham: «deleted» bo'lsa applicable=false). Topilmasa — bo'sh.
+     * 🤖 Bitta pul hujjati id bo'yicha (korzinadagi ham: MoySklad uni applicable=false qiladi). Topilmasa — bo'sh.
      * Ro'yxat bilan bir xil o'girish (toMoney) — natija moneyDocs dagidek.
      */
     public Optional<MsMoneyDoc> moneyDoc(String entity, String id) {
@@ -306,15 +306,20 @@ public class AdeskMsReader {
         return out;
     }
 
-    /** id bo'yicha bitta hujjat; 404 yoki ruxsat yo'q — null. */
+    /**
+     * id bo'yicha bitta hujjat. Faqat haqiqiy 404 — null («hujjat yo'q»). Ruxsat yo'q (401/403 → fetchJson null) yoki boshqa
+     * xato — exception: o'qilmagan hujjat «o'chirilgan» deb hisoblanmasin (aks holda tirik hujjatning Adesk yozuvi o'chirilardi).
+     */
     private JsonNode fetchOne(String path) {
+        JsonNode r;
         try {
-            JsonNode r = ms.fetchJson(path);
-            return r == null || !r.has("id") ? null : r;
+            r = ms.fetchJson(path);
         } catch (Exception e) {
-            if (String.valueOf(e.getMessage()).contains("404")) return null;
+            if (String.valueOf(e.getMessage()).contains("HTTP 404")) return null;
             throw e;
         }
+        if (r == null) throw new IllegalStateException("MoySklad hujjatni o'qishga ruxsat bermadi (" + path + ")");
+        return r.has("id") ? r : null;
     }
 
     /** Tovar hujjatlari (pozitsiyalari bilan): supply / demand / salesreturn / purchasereturn. */
@@ -357,7 +362,7 @@ public class AdeskMsReader {
         return new MsGoodsDoc(r.path("id").asText(), entity, r.path("name").asText(""), m == null ? fallback : m.toLocalDate(),
                 Math.round(orig * k), ms.idOf(r.path("organization")), ms.idOf(r.path("agent")),
                 r.path("agent").path("meta").path("type").asText(""), r.path("description").asText("").trim(),
-                r.path("applicable").asBoolean(true) && !r.has("deleted"), ps, r.path("state").path("name").asText("").trim(), iso, k, orig,
+                r.path("applicable").asBoolean(true), ps, r.path("state").path("name").asText("").trim(), iso, k, orig,
                 ms.dtOf(r, "updated"));
     }
 

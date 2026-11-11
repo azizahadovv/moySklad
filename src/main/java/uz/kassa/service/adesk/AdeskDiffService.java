@@ -55,7 +55,6 @@ public class AdeskDiffService {
                              Map<String, Integer> notTransferredByRule, boolean preparing) {}
 
     static final int MAX_LOOKUPS = 30;
-    static final long LARGE_DAYS = 31;
     static final Duration CACHE_TTL = Duration.ofMinutes(10);
     static final Duration FRESH = Duration.ofMinutes(15);
     private static final JsonNodeFactory JN = JsonNodeFactory.instance;
@@ -95,30 +94,46 @@ public class AdeskDiffService {
 
     /* ==================== kesh ==================== */
 
+    /** HTTP so'rov hisobni shuncha kutadi (ms); ulgurmasa — «tayyorlanmoqda» qaytadi, hisob fonda davom etadi. */
+    volatile long waitMs = 45_000;
+    private LocalDate runFrom, runTo;
+    private volatile String lastError;
+
     /**
-     * 31 kungacha — darhol hisoblanadi (10 daqiqalik kesh). Kattaroq davr HTTP kutishga sig'maydi: fonda hisoblanadi,
-     * shu davrning oldingi natijasi (preparing=true bilan) yoki bo'sh «tayyorlanmoqda» qaytadi.
+     * 10 daqiqalik kesh. Hisob doim bitta fon oqimida (bir vaqtda faqat bitta — mijoz qayta so'rasa ikkinchisi boshlanmaydi);
+     * so'rov uni waitMs kutadi, ulgurmasa preparing=true bilan oldingi natija (shu davr bo'lsa) yoki bo'sh javob qaytadi.
      */
     public DiffReport cachedOrRefresh(LocalDate from, LocalDate to, boolean refresh) {
         DiffReport c = cache;
         boolean same = c != null && c.from().equals(from) && c.to().equals(to);
         if (same && !refresh && Duration.between(c.builtAt(), Instant.now()).compareTo(CACHE_TTL) <= 0) return c;
-        if (ChronoUnit.DAYS.between(from, to) + 1 <= LARGE_DAYS) {
-            DiffReport r = compute(from, to);
-            cache = r;
-            return r;
+        Future<?> f;
+        boolean mine;
+        synchronized (this) {
+            if (running == null || running.isDone()) {
+                runFrom = from;
+                runTo = to;
+                lastError = null;
+                running = bg.submit(() -> {
+                    try { cache = compute(from, to); }
+                    catch (Exception e) { lastError = String.valueOf(e.getMessage()); log.warn("Adesk solishtirish: {}", e.toString()); }
+                });
+            }
+            f = running;
+            mine = from.equals(runFrom) && to.equals(runTo);
         }
-        startBackground(from, to);
-        if (same) return new DiffReport(c.from(), c.to(), c.builtAt(), c.msDocs(), c.matched(), c.diffs(), c.notTransferredByRule(), true);
-        return new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true);
-    }
-
-    private synchronized void startBackground(LocalDate from, LocalDate to) {
-        if (running != null && !running.isDone()) return;
-        running = bg.submit(() -> {
-            try { cache = compute(from, to); }
-            catch (Exception e) { log.warn("Adesk solishtirish (fon): {}", e.toString()); }
-        });
+        try {
+            f.get(waitMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            if (same) return new DiffReport(c.from(), c.to(), c.builtAt(), c.msDocs(), c.matched(), c.diffs(), c.notTransferredByRule(), true);
+            return new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true);
+        } catch (Exception e) {
+            throw new IllegalStateException("Solishtirish to'xtadi: " + e.getMessage());
+        }
+        DiffReport done = cache;
+        if (mine && lastError != null) throw new IllegalStateException("Solishtirish bajarilmadi: " + lastError);
+        if (done != null && done.from().equals(from) && done.to().equals(to)) return done;
+        return new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true);   // boshqa davr hisoblanayotgan edi — qayta so'ralsin
     }
 
     /** Testlar uchun: fon hisobi tugashini kutadi. */
@@ -141,8 +156,11 @@ public class AdeskDiffService {
     public DiffReport compute(LocalDate from, LocalDate to) {
         Map<String, String> cur = msr.currencies();
         List<Doc> docs = new ArrayList<>();
+        Map<String, Integer> rule = new TreeMap<>();
+        Set<String> off = cfg.offAccounts();
         for (MsMoneyDoc d : msr.moneyDocs(from, to, null, cur))
-            docs.add(new Doc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.applicable() && d.sumTiyin() > 0, d.description(),
+            if (off.contains(d.accountKey())) rule.merge("hisob uzilgan", 1, Integer::sum);   // 🚫 uzilgan hisob — sinxron ataylab yubormaydi
+            else docs.add(new Doc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.applicable() && d.sumTiyin() > 0, d.description(),
                     d.agentType(), d.agentId(), d.accountKey(), d.updated(), true));
         for (String e : AdeskMsReader.GOODS_ENTITIES.keySet())
             for (MsGoodsDoc d : msr.goodsDocsLite(e, from, to))
@@ -196,7 +214,6 @@ public class AdeskDiffService {
 
         // natija
         List<Diff> diffs = new ArrayList<>();
-        Map<String, Integer> rule = new TreeMap<>();
         int msDocs = 0, matched = 0;
         for (Doc d : docs) {
             List<Ad> got = pairs.getOrDefault(d.id(), List.of());
@@ -308,10 +325,14 @@ public class AdeskDiffService {
         String[] ref = ref(a);
         String cause, ev = "", action = "remove_adesk_record";
         ObjectNode target = remove;
-        if (l != null && l.getMsType() != null) {
+        if (l != null && l.getMsType() != null && !x.canLookup()) {
+            cause = "MoySklad hujjati tekshirilmadi (bir so'rovda ko'pi bilan " + MAX_LOOKUPS + " ta tekshiruv) — davrni qisqartirib qayta so'rang";
+            action = "manual";
+            target = JN.objectNode();
+        } else if (l != null && l.getMsType() != null) {
             String what = RU.getOrDefault(l.getMsType(), l.getMsType()) + " " + nz(l.getName());
             Optional<?> doc = Optional.empty();
-            boolean applicable = false;
+            boolean applicable = false, unread = false;
             LocalDate date = null;
             try {
                 if (a.commit()) {
@@ -326,9 +347,14 @@ public class AdeskDiffService {
                     date = m.map(MsMoneyDoc::date).orElse(null);
                 }
             } catch (Exception e) {
-                ev = "MoySklad o'qilmadi: " + e.getMessage();
+                ev = String.valueOf(e.getMessage());
+                unread = true;
             }
-            if (doc.isEmpty()) cause = "MoySklad'da " + what + " yo'q (o'chirilgan) — Adesk'da qolgan";
+            if (unread) {
+                cause = "MoySklad'dan " + what + " o'qilmadi — o'chirilgan deb hisoblanmaydi, keyinroq qayta tekshiring";
+                action = "manual";
+                target = JN.objectNode();
+            } else if (doc.isEmpty()) cause = "MoySklad'da " + what + " yo'q (o'chirilgan) — Adesk'da qolgan";
             else if (!applicable) {
                 MsAuditEvent t = x.history(l.getMsType(), l.getMsKey()).stream()
                         .filter(e -> e.event().equals("puttorecyclebin") || e.event().equals("delete")).findFirst().orElse(null);

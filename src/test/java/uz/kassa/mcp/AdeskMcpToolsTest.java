@@ -54,6 +54,7 @@ class AdeskMcpToolsTest {
         when(cfg.zone()).thenReturn(ZoneId.of("Asia/Tashkent"));
         when(cfg.today()).thenReturn(LocalDate.of(2026, 11, 9));
         when(cfg.start()).thenReturn(LocalDate.of(2026, 9, 1));
+        when(cfg.effectiveEnd()).thenReturn(LocalDate.of(2026, 11, 9));
         when(cfg.token()).thenReturn("SECRET-ADESK-TOKEN");
         when(cfg.get(anyString())).thenReturn(Optional.empty());
         tools = new AdeskMcpTools(cfg, runner, mock(AdeskCheckService.class), diff, fixes, repo, msr, ad, audit, OM);
@@ -160,5 +161,13 @@ class AdeskMcpToolsTest {
             all.append(call(n, "{}").toString());
         assertFalse(all.toString().contains("SECRET-ADESK-TOKEN"));
         assertFalse(all.toString().contains("api_token"));
+    }
+
+    /** I7: so'ralgan davr sinxron davriga qisqartiriladi (davrdan oldingi hujjatlar «farq» bo'lib chiqmasin). */
+    @Test
+    void findDifferencesIsClampedToSyncPeriod() throws Exception {
+        when(diff.cachedOrRefresh(any(), any(), anyBoolean())).thenReturn(new DiffReport(LocalDate.now(), LocalDate.now(), Instant.now(), 0, 0, List.of(), Map.of(), false));
+        call("adesk_find_differences", "{\"from\":\"2026-08-01\",\"to\":\"2026-12-31\"}");
+        verify(diff).cachedOrRefresh(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 11, 9), false);
     }
 }

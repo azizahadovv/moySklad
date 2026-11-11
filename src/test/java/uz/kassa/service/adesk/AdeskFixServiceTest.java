@@ -72,6 +72,9 @@ class AdeskFixServiceTest {
         audit = mock(AuditService.class);
         cfg = mock(AdeskConfig.class);
         when(cfg.zone()).thenReturn(ZoneId.of("Asia/Tashkent"));
+        when(cfg.start()).thenReturn(LocalDate.of(2026, 9, 1));
+        when(cfg.effectiveEnd()).thenReturn(LocalDate.of(2026, 11, 30));
+        when(cfg.offAccounts()).thenReturn(Set.of());
         when(fixes.save(any())).thenAnswer(inv -> { McpFix f = inv.getArgument(0); store.put(f.getId(), f); return f; });
         when(fixes.findById(anyString())).thenAnswer(inv -> Optional.ofNullable(store.get(inv.<String>getArgument(0))));
         when(links.findByKind(AdeskLink.MONEY)).thenReturn(money);
@@ -252,5 +255,134 @@ class AdeskFixServiceTest {
         svc.onTelegram(v.fixId(), true, bux, 1L, 5);
         assertEquals(McpFix.PENDING, svc.status(v.fixId()).status());
         verify(ad, never()).removeTransactions(anyCollection());
+    }
+
+    /* ---- yakuniy tekshiruv topilmalari (2026-11-11) ---- */
+
+    static AdTx leg(long id, int type, long paired) {
+        return new AdTx(id, type, new BigDecimal("5000.00"), D8, 501L, null, null, "", true, false, "", "", "", null, "acc", paired);
+    }
+
+    static MsMoneyDoc live(String id, String entity) {
+        return new MsMoneyDoc(id, entity, "N" + id, D8, LocalDateTime.of(2026, 11, 8, 12, 0), 5_000_00, 5_000_00, "", 1, "org", "org:CASH", "ag",
+                "counterparty", "", "", "", true);
+    }
+
+    /** I2: perevodning ikkinchi legi tirik MoySklad hujjatiga bog'langan bo'lsa — butun perevod o'chirilmaydi. */
+    @Test
+    void pairedTransferLegOfLiveDocIsProtected() throws Exception {
+        when(ad.transaction(100L)).thenReturn(Optional.of(leg(100, 2, 101)));
+        when(ad.transaction(101L)).thenReturn(Optional.of(leg(101, 1, 100)));
+        money.add(AdeskLink.builder().kind(AdeskLink.MONEY).msKey("mi").adeskId(101L).msType("cashin").name("700").status(AdeskLink.OK).build());
+        when(msr.moneyDoc("cashin", "mi")).thenReturn(Optional.of(live("mi", "cashin")));
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> svc.preview("remove_adesk_record", json("{\"transactions\":[100]}"), null, P));
+        assertTrue(e.getMessage().contains("#101"), e.getMessage());
+    }
+
+    /** I1: MoySklad o'qilmasa — o'chirishga ruxsat berilmaydi. */
+    @Test
+    void unreadableMoySkladRefusesRemoval() throws Exception {
+        trashed633();
+        when(msr.moneyDoc("cashin", "4f26")).thenThrow(new IllegalStateException("MoySklad ruxsat bermadi"));
+        assertThrows(IllegalStateException.class, () -> svc.preview("remove_adesk_record", json("{\"transactions\":[147821715]}"), null, P));
+    }
+
+    /** I3: hujjat boshqa tirik Adesk yozuviga bog'langan, hisob yoki yo'nalish mos emas, perevod legi — bog'lanmaydi. */
+    @Test
+    void relinkRefusesWhenItWouldOrphanOrMismatch() throws Exception {
+        when(msr.moneyDoc("cashin", "m1")).thenReturn(Optional.of(live("m1", "cashin")));
+        account.add(AdeskLink.builder().kind(AdeskLink.ACCOUNT).msKey("org:CASH").adeskId(501L).status(AdeskLink.OK).build());
+        AdTx same = new AdTx(900, 1, new BigDecimal("5000.00"), D8, 501L, null, null, "", false, false, "", "", "", null, "acc");
+        when(ad.transaction(900L)).thenReturn(Optional.of(same));
+        assertEquals(McpFix.PREVIEW, svc.preview("relink", json("{\"entity\":\"cashin\",\"msId\":\"m1\",\"adeskId\":900}"), null, P).status());
+
+        when(ad.transaction(901L)).thenReturn(Optional.of(new AdTx(901, 2, new BigDecimal("5000.00"), D8, 501L, null, null, "", false, false, "", "", "", null, "acc")));
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("relink", json("{\"entity\":\"cashin\",\"msId\":\"m1\",\"adeskId\":901}"), null, P), "yo'nalish");
+        when(ad.transaction(902L)).thenReturn(Optional.of(new AdTx(902, 1, new BigDecimal("5000.00"), D8, 777L, null, null, "", false, false, "", "", "", null, "boshqa")));
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("relink", json("{\"entity\":\"cashin\",\"msId\":\"m1\",\"adeskId\":902}"), null, P), "hisob");
+        when(ad.transaction(903L)).thenReturn(Optional.of(leg(903, 1, 904)));
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("relink", json("{\"entity\":\"cashin\",\"msId\":\"m1\",\"adeskId\":903}"), null, P), "perevod");
+
+        money.add(AdeskLink.builder().kind(AdeskLink.MONEY).msKey("m1").adeskId(800L).msType("cashin").status(AdeskLink.OK).build());
+        when(ad.transaction(800L)).thenReturn(Optional.of(same));
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> svc.preview("relink", json("{\"entity\":\"cashin\",\"msId\":\"m1\",\"adeskId\":900}"), null, P));
+        assertTrue(e.getMessage().contains("#800"), e.getMessage());
+    }
+
+    /** I4: Telegram xabari ketmasa — tuzatish PENDING bo'lib qolmaydi. */
+    @Test
+    void telegramSendFailureKeepsPreview() throws Exception {
+        trashed633();
+        when(sender.sendId(anyLong(), anyString(), any())).thenReturn(null);
+        FixView v = svc.preview("remove_adesk_record", json("{\"transactions\":[147821715]}"), null, P);
+        assertThrows(IllegalStateException.class, () -> svc.requestApply(v.fixId(), P));
+        assertEquals(McpFix.PREVIEW, svc.status(v.fixId()).status());
+    }
+
+    /** I4: 50 yozuvli preview Telegram chegarasiga (4096) sig'adi. */
+    @Test
+    void longPreviewIsShortenedForTelegram() throws Exception {
+        StringBuilder ids = new StringBuilder();
+        for (long i = 1; i <= 50; i++) {
+            ids.append(i == 1 ? "" : ",").append(5000 + i);
+            when(ad.transaction(5000 + i)).thenReturn(Optional.of(new AdTx(5000 + i, 1, new BigDecimal("123456.00"), D8, 501L, null, null,
+                    "MS Приходный ордер №" + i + " · " + "izoh ".repeat(15), false, false, "", "", "", null, "acc")));
+        }
+        FixView v = svc.preview("remove_adesk_record", json("{\"transactions\":[" + ids + "]}"), null, P);
+        assertEquals(50, v.changes().size());
+        svc.requestApply(v.fixId(), P);
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        verify(sender).sendId(eq(TG), text.capture(), any());
+        assertTrue(text.getValue().length() <= 4000, "uzunlik " + text.getValue().length());
+        assertTrue(text.getValue().contains("50 ta"), "jami son ko'rinadi");
+    }
+
+    /** I8: mavjud (bog'lanmagan) qator qayta ishlatiladi; mavjud bo'lmagan hisob rad etiladi. */
+    @Test
+    void linkAccountReusesExistingRowAndValidates() throws Exception {
+        AdeskLink old = AdeskLink.builder().id(9L).kind(AdeskLink.ACCOUNT).msKey("org:acc").adeskId(null).status(AdeskLink.ERROR).build();
+        account.add(old);
+        when(links.findByKindAndMsKey(AdeskLink.ACCOUNT, "org:acc")).thenReturn(Optional.of(old));
+        when(msr.orgs()).thenReturn(List.of());
+        when(msr.accounts(any())).thenReturn(List.of(new AdeskMsReader.MsAccount("org:acc", "org", "acc", "5344 NBU", "", "", false, false)));
+        when(ad.bankAccounts()).thenReturn(List.of(new AdeskClient.AdAccount(316082L, "5344 NBU", "bank", 1L, BigDecimal.TEN, BigDecimal.ZERO, null, "open", "UZS")));
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("link_account", json("{\"msAccountKey\":\"org:yoq\",\"adeskAccountId\":316082}"), null, P));
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("link_account", json("{\"msAccountKey\":\"org:acc\",\"adeskAccountId\":1}"), null, P));
+        FixView v = svc.preview("link_account", json("{\"msAccountKey\":\"org:acc\",\"adeskAccountId\":316082}"), null, P);
+        assertTrue(v.preview().contains("boshlang'ich qoldig'i"), v.preview());
+        svc.requestApply(v.fixId(), P);
+        svc.onTelegram(v.fixId(), true, admin, TG, 77);
+        assertEquals(McpFix.APPLIED, svc.status(v.fixId()).status());
+        assertEquals(316082L, old.getAdeskId());
+        assertEquals(AdeskLink.OK, old.getStatus());
+        assertEquals(9L, old.getId(), "yangi qator emas — unique (kind, ms_key) buzilmaydi");
+    }
+
+    /** I7: davrdan tashqari yoki uzilgan hisobdagi hujjat qayta yuborilmaydi. */
+    @Test
+    void resyncOutsidePeriodOrOffAccountRefused() throws Exception {
+        when(msr.moneyDoc("cashin", "old")).thenReturn(Optional.of(new MsMoneyDoc("old", "cashin", "1", LocalDate.of(2026, 8, 20), LocalDateTime.now(),
+                100, 100, "", 1, "org", "org:CASH", "ag", "counterparty", "", "", "", true)));
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> svc.preview("resync", json("{\"docs\":[{\"entity\":\"cashin\",\"id\":\"old\"}]}"), null, P));
+        assertTrue(e.getMessage().contains("davr"), e.getMessage());
+        when(msr.moneyDoc("cashin", "off")).thenReturn(Optional.of(live("off", "cashin")));
+        when(cfg.offAccounts()).thenReturn(Set.of("org:CASH"));
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("resync", json("{\"docs\":[{\"entity\":\"cashin\",\"id\":\"off\"}]}"), null, P));
+    }
+
+    /** I9: korzinadagi hujjat uchun preview «o'chiriladi» deydi; hech narsa o'zgarmasa natija shuni aytadi. */
+    @Test
+    void resyncPreviewAndResultTellTheTruth() throws Exception {
+        when(msr.moneyDoc("cashin", "4f26")).thenReturn(Optional.of(new MsMoneyDoc("4f26", "cashin", "633", D8, LocalDateTime.of(2026, 11, 9, 10, 20),
+                50_000_00, 50_000_00, "", 1, "org", "org:CASH", "ag", "counterparty", "", "", "", false)));
+        FixView v = svc.preview("resync", json("{\"docs\":[{\"entity\":\"cashin\",\"id\":\"4f26\"}]}"), null, P);
+        assertTrue(v.preview().contains("o'chiriladi"), v.preview());
+        assertFalse(v.preview().contains("qayta yuboriladi"), v.preview());
+        svc.requestApply(v.fixId(), P);
+        svc.onTelegram(v.fixId(), true, admin, TG, 77);   // sync mock — hech narsa qilmaydi
+        assertTrue(svc.status(v.fixId()).result().contains("O'zgarish bo'lmadi"), svc.status(v.fixId()).result());
     }
 }

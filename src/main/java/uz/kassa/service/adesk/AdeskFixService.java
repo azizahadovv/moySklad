@@ -98,10 +98,11 @@ public class AdeskFixService {
         if (!PREVIEW.equals(f.getStatus())) throw new IllegalArgumentException("Tuzatish #" + fixId + " holati: " + f.getStatus());
         AppUser owner = users.findById(p.userId()).orElseThrow(() -> new IllegalArgumentException("Kalit egasi topilmadi"));
         if (owner.getTelegramId() == null) throw new IllegalArgumentException("Kalit egasining Telegram'i botga ulanmagan — tasdiq yuborib bo'lmaydi");
-        String text = "🤖 <b>Adesk tuzatishi</b> · #" + fixId + "\n" + RULE + "\n" + esc(f.getPreview())
+        String text = "🤖 <b>Adesk tuzatishi</b> · #" + fixId + "\n" + RULE + "\n" + tgPreview(f)
                 + "\n\nSo'radi: " + esc(p.userName()) + " (Claude orqali)\nTasdiqlaysizmi?";
         Integer msg = sender.sendId(owner.getTelegramId(), text,
                 inline(List.of(irow(btn("✅ Tasdiqlash", "a:adqy:" + fixId), btn("❌ Bekor", "a:adqn:" + fixId)))));
+        if (msg == null) throw new IllegalStateException("Telegram'ga tasdiq xabari yuborilmadi — tuzatish kutishga qo'yilmadi, qayta urining");
         f.setStatus(PENDING);
         f.setTgChat(owner.getTelegramId());
         f.setTgMsg(msg);
@@ -195,8 +196,13 @@ public class AdeskFixService {
                 List<AdeskSyncService.DocRef> refs = docRefs(t);
                 sync.resync(r, refs);
                 if (r.fatal != null) throw new IllegalStateException(r.fatal);
-                yield "Adesk'ka qayta yuborildi: " + refs.size() + " ta hujjat (yaratildi " + (r.get("tx.created") + r.get("cm.created"))
-                        + ", yangilandi " + (r.get("tx.updated") + r.get("cm.updated")) + ", xato " + (r.get("tx.error") + r.get("cm.error")) + ")";
+                int created = r.get("tx.created") + r.get("cm.created") + r.get("ad.restored"), updated = r.get("tx.updated") + r.get("cm.updated"),
+                        removed = r.get("tx.removed") + r.get("cm.removed"), errors = r.get("tx.error") + r.get("cm.error");
+                if (created + updated + removed + errors == 0)
+                    yield "O'zgarish bo'lmadi: " + refs.size() + " ta hujjat Adesk'da allaqachon shu holatda yoki sinxron uni yubormaydi "
+                            + "(Adesk'da kiritilgan hujjat, perevod legi) — adesk_document bilan tekshiring";
+                yield "Qayta yuborildi: " + refs.size() + " ta hujjat (yaratildi " + created + ", yangilandi " + updated + ", o'chirildi " + removed
+                        + ", xato " + errors + ")";
             }
             case "relink" -> {
                 AdeskLink l = links.findByKindAndMsKey(MONEY, t.path("msId").asText())
@@ -224,8 +230,10 @@ public class AdeskFixService {
             case "link_account" -> {
                 String key = t.path("msAccountKey").asText();
                 long id = t.path("adeskAccountId").asLong();
-                links.save(AdeskLink.builder().kind(ACCOUNT).msKey(key).adeskId(id).name(t.path("adeskAccountName").asText(null))
-                        .status(OK).updatedAt(Instant.now()).build());
+                AdeskLink l = links.findByKindAndMsKey(ACCOUNT, key).orElse(AdeskLink.builder().kind(ACCOUNT).msKey(key).build());
+                l.setAdeskId(id); l.setAccountKey(key); l.setStatus(OK); l.setError(null); l.setHash(null); l.setUpdatedAt(Instant.now());
+                if (l.getName() == null) l.setName(t.path("adeskAccountName").asText(null));
+                links.save(l);
                 yield "Hisob bog'landi: MoySklad " + key + " ↔ Adesk #" + id + " (keyingi sinxronda qo'llanadi)";
             }
             default -> throw new IllegalArgumentException("Noma'lum amal: " + action);
@@ -248,15 +256,21 @@ public class AdeskFixService {
                 if (tx.isEmpty() && cm.isEmpty()) throw new IllegalArgumentException("target: {\"transactions\":[…]} yoki {\"commitments\":[…]}");
                 limit(tx.size() + cm.size());
                 Set<Long> all = new LinkedHashSet<>(tx);
+                Map<Long, AdTx> got = new LinkedHashMap<>();
                 for (Long id : tx) {
                     AdTx x = ad.transaction(id).orElseThrow(() -> new IllegalArgumentException("Adesk'da operatsiya #" + id + " yo'q"));
-                    if (x.transfer() && x.pairedId() != null && all.add(x.pairedId())) ch.add("perevodning ikkinchi legi #" + x.pairedId() + " ham o'chiriladi");
-                    guardNoLiveMs(MONEY, id);
-                    ch.add(0, "Adesk operatsiya #" + id + " · " + x.date().format(DF) + " · " + fmtTiyin(Math.abs(x.signedTiyin())) + " so'm · «"
-                            + cut(x.description()) + "» — o'chiriladi");
-                    fp.append("|t").append(id).append(':').append(x.amount()).append(':').append(x.date());
+                    got.put(id, x);
+                    if (x.transfer() && x.pairedId() != null) all.add(x.pairedId());   // perevod butunligicha o'chadi
                 }
                 limit(all.size() + cm.size());
+                for (Long id : all) {
+                    AdTx x = got.containsKey(id) ? got.get(id)
+                            : ad.transaction(id).orElseThrow(() -> new IllegalArgumentException("Adesk'da perevodning ikkinchi legi #" + id + " yo'q"));
+                    guardNoLiveMs(MONEY, id);   // ikkinchi leg ham: tirik MoySklad hujjatiga bog'langan bo'lsa perevod o'chirilmaydi
+                    ch.add("Adesk " + (x.transfer() ? "perevod legi" : "operatsiya") + " #" + id + " · " + x.date().format(DF) + " · "
+                            + fmtTiyin(Math.abs(x.signedTiyin())) + " so'm · «" + cut(x.description()) + "» — o'chiriladi");
+                    fp.append("|t").append(id).append(':').append(x.amount()).append(':').append(x.date());
+                }
                 for (Long id : cm) {
                     guardNoLiveMs(COMMIT, id);
                     ch.add("Adesk начисление #" + id + " — o'chiriladi");
@@ -270,13 +284,19 @@ public class AdeskFixService {
                 for (AdeskSyncService.DocRef d : refs) {
                     if (AdeskMsReader.MONEY_ENTITIES.contains(d.entity())) {
                         MsMoneyDoc m = msr.moneyDoc(d.entity(), d.id()).orElseThrow(() -> new IllegalArgumentException("MoySklad'da " + d.entity() + " " + d.id() + " yo'q"));
+                        inScope(m.date(), m.accountKey(), m.number());
+                        boolean alive = m.applicable() && m.sumTiyin() > 0;
                         ch.add("MoySklad " + AdeskSyncService.ruName(m.entity()) + " №" + m.number() + " · " + m.date().format(DF) + " · "
-                                + fmtTiyin(m.sumTiyin()) + " so'm — Adesk'ka qayta yuboriladi");
+                                + fmtTiyin(m.sumTiyin()) + " so'm — " + (alive ? "Adesk'ka qayta yuboriladi"
+                                : "MoySklad'da проведён emas (yoki korzinada): Adesk'dagi yozuvi o'chiriladi"));
                         fp.append('|').append(m.id()).append(':').append(m.updated()).append(':').append(m.applicable());
                     } else if (AdeskMsReader.GOODS_ENTITIES.containsKey(d.entity())) {
                         MsGoodsDoc g = msr.goodsDoc(d.entity(), d.id()).orElseThrow(() -> new IllegalArgumentException("MoySklad'da " + d.entity() + " " + d.id() + " yo'q"));
+                        inScope(g.date(), null, g.number());
+                        boolean alive = g.applicable() && g.sumTiyin() > 0;
                         ch.add("MoySklad " + AdeskSyncService.ruName(g.entity()) + " №" + g.number() + " · " + g.date().format(DF) + " · "
-                                + fmtTiyin(g.sumTiyin()) + " so'm — Adesk'da qayta yaratiladi (eski yozuv o'chiriladi)");
+                                + fmtTiyin(g.sumTiyin()) + " so'm — " + (alive ? "Adesk'da qayta yaratiladi (eski yozuv o'chiriladi)"
+                                : "MoySklad'da проведён emas (yoki korzinada): Adesk'dagi yozuvi o'chiriladi"));
                         fp.append('|').append(g.id()).append(':').append(g.updated()).append(':').append(g.applicable());
                     } else throw new IllegalArgumentException("Noma'lum hujjat turi: " + d.entity());
                 }
@@ -287,10 +307,22 @@ public class AdeskFixService {
                 if (!AdeskMsReader.MONEY_ENTITIES.contains(entity) || adId == 0) throw new IllegalArgumentException("relink faqat pul hujjatlari: {entity, msId, adeskId}");
                 MsMoneyDoc m = msr.moneyDoc(entity, msId).filter(MsMoneyDoc::applicable).orElseThrow(() -> new IllegalArgumentException("MoySklad'da проведён hujjat yo'q"));
                 AdTx x = ad.transaction(adId).orElseThrow(() -> new IllegalArgumentException("Adesk'da operatsiya #" + adId + " yo'q"));
+                if (x.transfer()) throw new IllegalArgumentException("Adesk #" + adId + " — perevod legi, oddiy hujjatga bog'lanmaydi");
+                if (x.income() != m.income()) throw new IllegalArgumentException("Yo'nalish mos emas (kirim/chiqim) — bog'lab bo'lmaydi");
                 if (Math.abs(x.signedTiyin()) != m.sumTiyin() || !x.date().equals(m.date()))
                     throw new IllegalArgumentException("Summa yoki sana mos emas — bog'lab bo'lmaydi (resync yoki remove_adesk_record ishlating)");
+                Long wantAcc = links.findByKind(ACCOUNT).stream().filter(a -> AdeskSyncService.linked(a) && a.getMsKey().equals(m.accountKey()))
+                        .map(AdeskLink::getAdeskId).findFirst().orElse(null);
+                if (wantAcc == null || !wantAcc.equals(x.accountId())) throw new IllegalArgumentException("Hisob mos emas — bog'lab bo'lmaydi");
                 if (links.findByKindAndAdeskId(MONEY, adId).stream().anyMatch(l -> AdeskSyncService.linked(l) && !l.getMsKey().equals(msId)))
                     throw new IllegalArgumentException("Adesk #" + adId + " boshqa MoySklad hujjatiga bog'langan");
+                for (AdeskLink cur : links.findByKind(MONEY)) {
+                    if (!cur.getMsKey().equals(msId) || !AdeskSyncService.linked(cur) || Objects.equals(cur.getAdeskId(), adId)) continue;
+                    if (FROM_AD.equals(cur.getOrigin())) throw new IllegalArgumentException("Hujjat Adesk'da kiritilgan (Adesk #" + cur.getAdeskId() + ") — qayta bog'lanmaydi");
+                    if (ad.transaction(cur.getAdeskId()).isPresent())
+                        throw new IllegalArgumentException("Hujjat allaqachon Adesk #" + cur.getAdeskId() + " ga bog'langan va u mavjud — "
+                                + "qayta bog'lansa u yetim qolardi; ortiqchasini remove_adesk_record bilan o'chiring");
+                }
                 ch.add("MoySklad " + AdeskSyncService.ruName(entity) + " №" + m.number() + " ↔ Adesk #" + adId + " bog'lanadi");
                 fp.append('|').append(m.updated()).append(':').append(x.amount()).append(':').append(x.date());
             }
@@ -319,8 +351,12 @@ public class AdeskFixService {
                             + "», Adesk #" + l.getAdeskId() + ") — qayta bog'lash faqat botda: ⚙️ Sozlamalar → 🔗 Hisoblarni bog'lash");
                     if (Objects.equals(l.getAdeskId(), id)) throw new IllegalArgumentException("Adesk hisobi #" + id + " allaqachon bog'langan (" + l.getMsKey() + ")");
                 }
-                ch.add("Adesk hisobi «" + t.path("adeskAccountName").asText("#" + id) + "» ↔ MoySklad hisobi " + key
-                        + " bog'lanadi; keyingi sinxronda Adesk hisobi MoySklad nomini oladi va o'z firmasiga o'tadi");
+                var adAcc = ad.bankAccounts().stream().filter(a -> a.id() == id).findFirst()
+                        .orElseThrow(() -> new IllegalArgumentException("Adesk'da hisob #" + id + " yo'q"));
+                var msAcc = msr.accounts(msr.orgs()).stream().filter(a -> a.key().equals(key)).findFirst()
+                        .orElseThrow(() -> new IllegalArgumentException("MoySklad'da hisob " + key + " yo'q (adesk_account_balances dagi msAccountKey ni bering)"));
+                ch.add("Adesk hisobi «" + adAcc.name() + "» ↔ MoySklad hisobi «" + msAcc.rawName() + "» bog'lanadi; keyingi to'liq sinxronda Adesk hisobi "
+                        + "MoySklad nomini oladi, o'z firmasiga o'tadi va boshlang'ich qoldig'i MoySklad bo'yicha qayta yoziladi");
                 fp.append('|').append(key).append(':').append(id);
             }
             case "run_sync" -> {
@@ -366,6 +402,16 @@ public class AdeskFixService {
     }
 
     /* ==================== yordamchilar ==================== */
+
+    /** Sinxron davri va 🚫 uzilgan hisoblar: ulardan tashqaridagi hujjat Adesk'ka yuborilmaydi (keyingi to'liq sinxron o'chirardi). */
+    private void inScope(LocalDate date, String accountKey, String number) {
+        LocalDate from = cfg.start(), to = cfg.effectiveEnd();
+        if (date.isBefore(from) || (to != null && date.isAfter(to)))
+            throw new IllegalArgumentException("№" + number + " (" + date.format(DF) + ") sinxron davridan tashqarida (" + from.format(DF) + " – "
+                    + (to == null ? "…" : to.format(DF)) + ") — Adesk'ka yuborilmaydi");
+        if (accountKey != null && cfg.offAccounts().contains(accountKey))
+            throw new IllegalArgumentException("№" + number + " hisobi 🚫 uzilgan (📒 Adesk → 🔗 Hisoblarni bog'lash) — Adesk'ka yuborilmaydi");
+    }
 
     private void limit(int n) {
         if (n > MAX) throw new IllegalArgumentException("Bitta tuzatishda ko'pi bilan " + MAX + " ta yozuv (" + n + " ta berildi). Ko'p yozuvni "
@@ -417,7 +463,24 @@ public class AdeskFixService {
     }
 
     private void edit(long chatId, int msgId, McpFix f, String line) {
-        sender.edit(chatId, msgId, "🤖 <b>Adesk tuzatishi</b> · #" + f.getId() + "\n" + RULE + "\n" + esc(nz(f.getPreview())) + "\n\n" + esc(line), null);
+        String l = line.length() > 600 ? line.substring(0, 599) + "…" : line;
+        sender.edit(chatId, msgId, "🤖 <b>Adesk tuzatishi</b> · #" + f.getId() + "\n" + RULE + "\n" + tgPreview(f) + "\n\n" + esc(l), null);
+    }
+
+    /** Telegram uchun preview (4096 belgi chegarasi): sig'maganida birinchi qatorlar va jami son. */
+    private static String tgPreview(McpFix f) {
+        String[] lines = nz(f.getPreview()).split("\n");
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (String s : lines) {
+            String e = esc(s);
+            if (sb.length() + e.length() > 2600) break;
+            sb.append(e).append("\n");
+            shown++;
+        }
+        if (shown < lines.length) sb.append("… yana ").append(lines.length - shown).append(" ta qator\n");
+        if (lines.length > 1) sb.append("Jami: ").append(lines.length).append(" ta o'zgarish");
+        return sb.toString().trim();
     }
 
     private void notifyOthers(AppUser approver, String text) {

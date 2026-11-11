@@ -90,15 +90,28 @@ class MsAuditReaderTest {
         assertTrue(byId.get().applicable());
     }
 
+    /** I1: MoySklad o'qilmasa (401/403 → null) hujjat «yo'q» deb hisoblanmaydi; faqat haqiqiy 404 — yo'q. */
     @Test
-    void trashedDocIsReadAsNotApplicable() throws Exception {
-        ObjectMapper om = new ObjectMapper();
-        var node = (com.fasterxml.jackson.databind.node.ObjectNode) om.readTree(CASHIN);
-        node.put("deleted", "2026-11-09 08:20:40.370");
+    void unreadableDocIsNotTreatedAsMissing() throws Exception {
+        when(ms.listAll(startsWith("entity/currency"), anyInt())).thenReturn(List.of());
+        when(ms.fetchJson("entity/cashin/ruxsat")).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> new AdeskMsReader(ms).moneyDoc("cashin", "ruxsat"));
+        when(ms.fetchJson("entity/cashin/yoq")).thenThrow(new IllegalStateException("MoySklad HTTP 404: not found"));
+        assertTrue(new AdeskMsReader(ms).moneyDoc("cashin", "yoq").isEmpty());
+        when(ms.fetchJson("entity/cashin/x5")).thenThrow(new IllegalStateException("MoySklad HTTP 500: 4044 ms"));
+        assertThrows(IllegalStateException.class, () -> new AdeskMsReader(ms).moneyDoc("cashin", "x5"));
+    }
+
+    /** I5: «deleted» maydoni tiklangandan keyin ham qolishi mumkin — hisobga faqat applicable olinadi. */
+    @Test
+    void deletedFieldAloneDoesNotChangeApplicable() throws Exception {
+        var node = (com.fasterxml.jackson.databind.node.ObjectNode) OM.readTree(CASHIN);
+        node.put("deleted", "2026-11-07 13:22:10.744");
         when(ms.listAll(startsWith("entity/currency"), anyInt())).thenReturn(List.of());
         when(ms.fetchJson("entity/cashin/4f26")).thenReturn(node);
+        assertTrue(new AdeskMsReader(ms).moneyDoc("cashin", "4f26").orElseThrow().applicable());
+        node.put("applicable", false);
         assertFalse(new AdeskMsReader(ms).moneyDoc("cashin", "4f26").orElseThrow().applicable());
-        assertTrue(new AdeskMsReader(ms).moneyDoc("cashin", "yoq").isEmpty());
     }
 
     @Test

@@ -51,6 +51,7 @@ class AdeskDiffServiceTest {
         repo = mock(AdeskLinkRepo.class);
         audit = mock(MsAuditReader.class);
         when(cfg.zone()).thenReturn(ZoneId.of("Asia/Tashkent"));
+        when(cfg.offAccounts()).thenReturn(Set.of());
         when(msr.currencies()).thenReturn(Map.of());
         when(msr.moneyDocs(any(), any(), isNull(), any())).thenAnswer(inv -> money);
         when(msr.goodsDocsLite(anyString(), any(), any())).thenAnswer(inv -> goods.getOrDefault(inv.<String>getArgument(0), List.of()));
@@ -204,14 +205,54 @@ class AdeskDiffServiceTest {
     @Test
     void largeRefreshReturnsCachedWithAge() throws Exception {
         LocalDate from = LocalDate.of(2026, 9, 1);
+        java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+        when(ad.transactions(from, TO)).thenAnswer(inv -> { gate.await(); return txs; });
+        svc.waitMs = 50;
         DiffReport first = svc.cachedOrRefresh(from, TO, false);
-        assertTrue(first.preparing(), "70 kun, kesh yo'q — fonda tayyorlanadi");
+        assertTrue(first.preparing(), "hisob uzoq — HTTP so'rov kutib qolmaydi");
+        DiffReport again = svc.cachedOrRefresh(from, TO, true);
+        assertTrue(again.preparing());
+        gate.countDown();
         svc.awaitBackground();
         DiffReport second = svc.cachedOrRefresh(from, TO, false);
         assertFalse(second.preparing());
         assertNotNull(second.builtAt());
-        verify(ad, times(1)).transactions(from, TO);
-        DiffReport small = svc.cachedOrRefresh(LocalDate.of(2026, 11, 1), TO, false);
-        assertFalse(small.preparing(), "31 kundan qisqa — darhol");
+        verify(ad, times(1)).transactions(from, TO);   // qayta so'rov ikkinchi parallel hisobni boshlamaydi
+    }
+
+    /** I7: 🚫 uzilgan hisobdagi hujjat farq emas (sinxron uni ataylab yubormaydi). */
+    @Test
+    void offAccountDocsAreNotDiffs() {
+        when(cfg.offAccounts()).thenReturn(Set.of(ORG + ":acc-1"));
+        money.add(md("a", "cashin", "00011", LocalDate.of(2026, 11, 2), 100_00, "counterparty", "tushum"));
+        DiffReport r = svc.compute(FROM, TO);
+        assertEquals(List.of(), r.diffs());
+        assertEquals(1, r.notTransferredByRule().get("hisob uzilgan"));
+    }
+
+    /** I1: MoySklad o'qilmasa «o'chirilgan» deyilmaydi va o'chirish taklif qilinmaydi. */
+    @Test
+    void unreadableMsIsNotReportedAsDeleted() {
+        txs.add(tx(147821715, 1, "50000.00", LocalDate.of(2026, 11, 8), 501, "MS Приходный ордер №633", false));
+        link(AdeskLink.MONEY, "4f26", 147821715L, AdeskLink.OK, AdeskLink.FROM_MS, "cashin");
+        when(msr.moneyDoc("cashin", "4f26")).thenThrow(new IllegalStateException("MoySklad ruxsat bermadi"));
+        Diff x = only(svc.compute(FROM, TO));
+        assertEquals("manual", x.fixAction());
+        assertTrue(x.cause().contains("o'qilmadi"), x.cause());
+    }
+
+    /** I6: ko'p ortiqcha yozuv bo'lsa ham MoySklad'ga so'rovlar soni cheklangan. */
+    @Test
+    void adeskOnlyLookupsAreCapped() {
+        for (int i = 0; i < 45; i++) {
+            txs.add(tx(9000 + i, 1, "10.00", LocalDate.of(2026, 11, 8), 501, "MS Приходный ордер №" + (800 + i), false));
+            link(AdeskLink.MONEY, "k" + i, 9000L + i, AdeskLink.OK, AdeskLink.FROM_MS, "cashin");
+        }
+        when(msr.moneyDoc(eq("cashin"), anyString())).thenReturn(Optional.empty());
+        DiffReport r = svc.compute(FROM, TO);
+        assertEquals(45, r.diffs().size());
+        verify(msr, atMost(30)).moneyDoc(eq("cashin"), anyString());
+        assertTrue(r.diffs().get(44).cause().contains("tekshirilmadi"), r.diffs().get(44).cause());
+        assertEquals("manual", r.diffs().get(44).fixAction());
     }
 }

@@ -8,4 +8,6 @@ import java.util.Optional;
 
 public interface McpOAuthRequestRepo extends JpaRepository<McpOAuthRequest, String> {
     Optional<McpOAuthRequest> findByCodeHash(String codeHash);
+
+    List<McpOAuthRequest> findByStatus(String status);
 }
