@@ -1,0 +1,7 @@
+# Server nginx bilan (80/443 ni nginx egallagan, Caddy ishlatilmaydi): ilova faqat shu serverning o'ziga
+# 127.0.0.1:8090 da ochiladi, tashqariga nginx (deploy/nginx/kassa.nsb.uz.conf) chiqaradi.
+# Ishlatish: docker compose -f docker-compose.yml -f docker-compose.nginx.yml up -d --build app
+services:
+  app:
+    ports:
+      - "127.0.0.1:8090:8080"
