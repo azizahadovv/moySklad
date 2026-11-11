@@ -56,6 +56,7 @@ public class AdeskHandler {
     private final uz.kassa.service.AppVersion appVersion;
     private final uz.kassa.service.adesk.AdeskFixService fixes;
     private final uz.kassa.mcp.McpOAuthService oauth;
+    private final AdeskMcpPanel mcpPanel;
 
     public boolean adminCallback(AppUser u, Session s, String cmd, String arg, long chatId, int msgId) {
         if (u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin uchun."); return true; }
@@ -106,6 +107,7 @@ public class AdeskHandler {
             case "adqy", "adqn" -> fixes.onTelegram(arg, cmd.equals("adqy"), u, chatId, msgId);
             // 🤖 claude.ai ulanish so'rovi: ✅ Ruxsat / ❌ Rad (McpOAuthService.authorize yuborgan xabar)
             case "adqo", "adqx" -> oauth.onTelegram(arg, cmd.equals("adqo"), u, chatId);
+            case "adq", "adqt", "adqk", "adqr" -> mcpPanel.callback(u, cmd, arg, chatId, msgId);
             case "ado" -> orgList(chatId, msgId);
             case "ados" -> {
                 List<AdeskMsReader.MsOrg> orgs = msr.orgs();
@@ -211,7 +213,7 @@ public class AdeskHandler {
         List<List<InlineKeyboardButton>> rows = new ArrayList<>();
         rows.add(irow(btn(cfg.enabled() ? "⏸ O'chirish" : "▶️ Yoqish", "a:adg"), btn("🔁 To'liq sinxron", "a:adf")));
         rows.add(irow(btn("🧮 Solishtirish", "a:adc"), btn("⚠️ Xatolar", "a:ade:0")));
-        rows.add(irow(btn("🧹 Ortiqcha yozuvlar", "a:adcl")));
+        rows.add(irow(btn("🧹 Ortiqcha yozuvlar", "a:adcl"), btn("🤖 MCP", "a:adq")));
         boolean needMap = !cfg.accountsConfirmed();
         if (needMap) rows.add(0, irow(btn("🔗 Hisoblarni bog'lash", "a:adm:0")));
         rows.add(irow(btn("⚙️ Sozlamalar", "a:adt"), btn(st != null ? "⏹ To'xtatish" : "🔃 Yangilash", st != null ? "a:ads" : "a:ad")));
