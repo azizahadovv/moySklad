@@ -55,6 +55,7 @@ public class AdeskHandler {
     private final uz.kassa.service.adesk.AdeskReverseService reverseSvc;
     private final uz.kassa.service.AppVersion appVersion;
     private final uz.kassa.service.adesk.AdeskFixService fixes;
+    private final uz.kassa.mcp.McpOAuthService oauth;
 
     public boolean adminCallback(AppUser u, Session s, String cmd, String arg, long chatId, int msgId) {
         if (u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin uchun."); return true; }
@@ -103,6 +104,8 @@ public class AdeskHandler {
             case "ade" -> errors(arg, chatId, msgId);
             // 🤖 MCP tuzatishi: ✅ Tasdiqlash / ❌ Bekor (AdeskFixService.requestApply yuborgan xabar)
             case "adqy", "adqn" -> fixes.onTelegram(arg, cmd.equals("adqy"), u, chatId, msgId);
+            // 🤖 claude.ai ulanish so'rovi: ✅ Ruxsat / ❌ Rad (McpOAuthService.authorize yuborgan xabar)
+            case "adqo", "adqx" -> oauth.onTelegram(arg, cmd.equals("adqo"), u, chatId);
             case "ado" -> orgList(chatId, msgId);
             case "ados" -> {
                 List<AdeskMsReader.MsOrg> orgs = msr.orgs();
