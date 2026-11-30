@@ -182,11 +182,29 @@ public class AdeskHandler {
                 menu(s, chatId, msgId);
             }
             // B7: chakana savdo → Adesk majburiyatlari (o'chirilsa avval o'tganlari Adesk'da qoladi)
-            // xaridor qaytarishi Adesk'da manfiy otgruzka (Выручка'dan ayiriladi)
+            // xaridor qaytarishi Adesk'da manfiy otgruzka (Выручка'dan ayiriladi): adrn — ekran, adrn:price|sum|off — rejim
             case "adrn" -> {
-                cfg.setReturnsNegative(!cfg.returnsNegative());
-                audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "returnsNegative=" + (cfg.returnsNegative() ? 1 : 0));
-                menu(s, chatId, msgId);
+                String m = arg == null ? "" : arg.trim();
+                if (List.of(AdeskConfig.RET_OFF, AdeskConfig.RET_PRICE, AdeskConfig.RET_SUM).contains(m)) {
+                    cfg.setReturnsMode(m);
+                    audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "returnsNegative=" + m);
+                }
+                returnsScreen(chatId, msgId);
+            }
+            // 🧪 Bitta vozvratni sinash: adrx — so'nggi qaytarishlar, adrx:<msId> — variantlar ketma-ket (yurish navbatida)
+            case "adrx" -> {
+                if (!cfg.hasToken()) { sender.send(chatId, "❗️ Adesk tokeni kiritilmagan."); return true; }
+                if (arg == null || arg.isBlank()) { returnPick(chatId, msgId); return true; }
+                String id = arg.trim();
+                boolean started = runner.requestJob("vozvrat sinovi", r -> {
+                    String t;
+                    try { t = sync.testReturnVariants(r, id); }
+                    catch (IllegalArgumentException e) { t = "⚠️ " + esc(e.getMessage()); }
+                    catch (Exception e) { t = "⚠️ Sinov bajarilmadi — " + esc(String.valueOf(e.getMessage())); }
+                    sender.send(chatId, t);
+                });
+                if (!started) sender.send(chatId, "⏳ Sinxron yurmoqda — tugagach qayta bosing.");
+                else audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "vozvrat sinovi: " + id);
             }
             case "adrt" -> {
                 cfg.setRetail(!cfg.retail());
@@ -208,7 +226,7 @@ public class AdeskHandler {
                 r2.add(irow(btn("↩️ Adesk → MoySklad", "a:adrv"), btn("🔁 MS perevodlari", "a:adtc")));
                 r2.add(irow(btn("🛡 Nusxa himoyasi", "a:adfo"), btn("🧊 Muzlatish", "a:adz")));
                 r2.add(irow(btn("🏷 Statyalar jadvali", "a:adk:0"), btn("🛒 Chakana savdo", "a:adrt")));
-                r2.add(irow(btn("↩️ Возврат → Выручка", "a:adrn")));
+                r2.add(irow(btn("↩️ Возврат → Выручка", "a:adrn:"), btn("🧪 Vozvrat sinovi", "a:adrx")));
                 r2.add(irow(btn("⬅️ Orqaga", BACK)));
                 sender.edit(chatId, msgId, "⚙️ <b>Adesk sozlamalari</b>\n\n"
                         + "⏱ Oraliq — MoySklad → Adesk sinxroni: har <b>" + cfg.intervalMin() + "</b> daqiqada\n"
@@ -218,7 +236,7 @@ public class AdeskHandler {
                         + (cfg.trConvert() ? "<b>yoqiq</b>" : "o'chiq (ikki qator «Перемещение»)") + "\n"
                         + "🛡 Nusxa himoyasi — baza Adesk'dan orqada qolsa sinxron to'xtaydi: " + (cfg.fenceOff() ? "⚠️ <b>o'chiq</b>" : "<b>yoqiq</b>") + "\n"
                         + "🛒 Chakana savdo — Розничная продажа / возврат Adesk majburiyatlariga: " + (cfg.retail() ? "<b>yoqiq</b>" : "o'chiq") + "\n"
-                        + "↩️ Возврат → Выручка — xaridor qaytarishi Adesk'da manfiy otgruzka: " + (cfg.returnsNegative() ? "<b>yoqiq</b>" : "o'chiq")
+                        + "↩️ Возврат → Выручка — xaridor qaytarishi Adesk'da manfiy otgruzka: " + returnsLabel(cfg.returnsMode())
                         + "\n\nSozlamani tanlang:", inline(r2));
             }
             case "ads" -> {
@@ -624,6 +642,37 @@ public class AdeskHandler {
                 + "• perevod Adesk'da topilmasa — eski qatorlar o'chirilmaydi, ⚠️ Xatolar'ga yoziladi\n\n"
                 + "O'chirilsa — yangi aylantirish to'xtaydi, aylantirilganlar joyida qoladi.\n\nYoqilsinmi?",
                 inline(List.of(irow(btn("✅ Ha, yoqilsin", "a:adtcy"), btn("❌ Yo'q", BACK)))));
+    }
+
+    /* ==================== ↩️ Возврат → Выручка ==================== */
+
+    private static String returnsLabel(String m) {
+        return AdeskConfig.RET_PRICE.equals(m) ? "<b>narx manfiy</b>" : AdeskConfig.RET_SUM.equals(m) ? "<b>faqat summa</b>" : "o'chiq";
+    }
+
+    private void returnsScreen(long chatId, int msgId) {
+        String m = cfg.returnsMode();
+        List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+        kb.add(irow(btn((AdeskConfig.RET_PRICE.equals(m) ? "✅ " : "") + "Narx manfiy", "a:adrn:" + AdeskConfig.RET_PRICE),
+                btn((AdeskConfig.RET_SUM.equals(m) ? "✅ " : "") + "Faqat summa", "a:adrn:" + AdeskConfig.RET_SUM)));
+        kb.add(irow(btn((AdeskConfig.RET_OFF.equals(m) ? "✅ " : "") + "O'chiq", "a:adrn:" + AdeskConfig.RET_OFF), btn("🧪 Vozvrat sinovi", "a:adrx")));
+        kb.add(irow(btn("⬅️ Orqaga", "a:adt")));
+        sender.edit(chatId, msgId, "↩️ <b>Возврат → Выручка</b>\n\nXaridor qaytarishi Adesk'ka manfiy otgruzka bo'lib yoziladi — Выручка qaytarish "
+                + "oyida kamayadi. Hozir: " + returnsLabel(m) + "\n\n<i>Avval «🧪 Vozvrat sinovi» bilan Adesk qaysi variantni qabul qilishini "
+                + "tekshiring. Rejim tanlangach keyingi 🔁 To'liq sinxron barcha qaytarishlarni almashtiradi.</i>", inline(kb));
+    }
+
+    private void returnPick(long chatId, int msgId) {
+        List<AdeskLink> rs = repo.findByKind(AdeskLink.COMMIT).stream()
+                .filter(l -> AdeskSyncService.linked(l) && AdeskSyncService.customerReturn(l.getMsType()))
+                .sorted(Comparator.comparing(AdeskLink::getDocDate, Comparator.nullsLast(Comparator.reverseOrder()))).limit(10).toList();
+        List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+        for (AdeskLink l : rs)
+            kb.add(irow(btn("№" + cut(l.getName(), 12) + (l.getDocDate() == null ? "" : " · " + l.getDocDate().format(DateTimeFormatter.ofPattern("dd.MM")))
+                    + (l.getSumTiyin() == null ? "" : " · " + fmtTiyin(Math.abs(l.getSumTiyin()))), "a:adrx:" + l.getMsKey())));
+        kb.add(irow(btn("⬅️ Orqaga", "a:adrn:")));
+        sender.edit(chatId, msgId, rs.isEmpty() ? "🧪 Adesk'ka o'tgan xaridor qaytarishi topilmadi."
+                : "🧪 <b>Vozvrat sinovi</b>\n\nBitta qaytarishni tanlang — variantlar ketma-ket sinaladi, sinov yozuvlari darhol o'chiriladi:", inline(kb));
     }
 
     /* ==================== B5: 🏷 Statyalar jadvali ==================== */

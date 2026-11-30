@@ -260,8 +260,14 @@ public class AdeskConfig {
      * yoziladi — qaytarish oyida Выручка kamayadi. Standart o'chiq (Adesk manfiy otgruzkani qabul qilishi real tokenda sinalmagan).
      */
     public static final String RETURNS_NEGATIVE = "adesk.returnsNegative";
-    public boolean returnsNegative() { return "1".equals(settings.get(RETURNS_NEGATIVE).orElse("0").trim()); }
-    public void setReturnsNegative(boolean on) { settings.set(RETURNS_NEGATIVE, on ? "1" : "0"); }
+    /** Rejimlar: off; price — son musbat, narx manfiy; sum — pozitsiyasiz, faqat manfiy summa. Eski «1» (manfiy son) Adesk rad etdi — off. */
+    public static final String RET_OFF = "off", RET_PRICE = "price", RET_SUM = "sum";
+    public String returnsMode() {
+        String v = settings.get(RETURNS_NEGATIVE).orElse("").trim();
+        return RET_PRICE.equals(v) || RET_SUM.equals(v) ? v : RET_OFF;
+    }
+    public boolean returnsNegative() { return !RET_OFF.equals(returnsMode()); }
+    public void setReturnsMode(String mode) { settings.set(RETURNS_NEGATIVE, mode); }
 
     public boolean retail() { return "1".equals(settings.get(RETAIL).orElse("0").trim()); }
     public void setRetail(boolean on) { settings.set(RETAIL, on ? "1" : "0"); }

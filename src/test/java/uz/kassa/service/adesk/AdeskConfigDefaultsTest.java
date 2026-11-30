@@ -32,4 +32,17 @@ class AdeskConfigDefaultsTest {
     void mcpIsOffByDefault() {
         assertFalse(cfg(null).mcpEnabled());
     }
+
+    /** Eski «1» (manfiy son) — Adesk rad etdi: o'chiq hisoblanadi (83 xato har yurishda takrorlanmasin). */
+    @Test
+    void returnsModeLegacyValueIsOff() {
+        SettingsService s = mock(SettingsService.class);
+        when(s.get(anyString())).thenReturn(Optional.empty());
+        AdeskConfig c = new AdeskConfig(s, mock(AppProps.class));
+        assertEquals(AdeskConfig.RET_OFF, c.returnsMode());
+        for (String v : new String[]{"price", "sum", "1", "0"}) {
+            when(s.get(AdeskConfig.RETURNS_NEGATIVE)).thenReturn(Optional.of(v));
+            assertEquals(v.equals("price") || v.equals("sum") ? v : AdeskConfig.RET_OFF, c.returnsMode(), v);
+        }
+    }
 }

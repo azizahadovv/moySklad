@@ -47,6 +47,7 @@ class AdeskCustomerReturnTest {
         when(cfg.today()).thenReturn(LocalDate.of(2026, 11, 29));
         when(cfg.currency()).thenReturn("UZS");
         when(cfg.get(anyString())).thenReturn(Optional.empty());
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_OFF);
         db = new LinkedHashMap<>();
         db.put("p-1", AdeskLink.builder().kind(AdeskLink.PRODUCT).msKey("p-1").adeskId(31L).status(AdeskLink.OK).build());
         db.put("cp-1", AdeskLink.builder().kind(AdeskLink.CONTRACTOR).msKey("cp-1").adeskId(900L).status(AdeskLink.OK).build());
@@ -84,22 +85,75 @@ class AdeskCustomerReturnTest {
         assertEquals("2", p.get("product-0-quantity"));
     }
 
+    /** Adesk manfiy sonni rad etdi (83 xato) — «price»: son musbat, narx manfiy. */
     @Test
-    void onReturnIsANegativeShipment() {
-        when(cfg.returnsNegative()).thenReturn(true);
+    void priceModeKeepsQuantityPositiveAndPriceNegative() {
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_PRICE);
         svc.commitments(run());
         Map<String, String> p = sent();
         assertEquals("out", p.get("type"));
         assertEquals("-500.00", p.get("amount"));
-        assertEquals("-2", p.get("product-0-quantity"));
-        assertEquals("250.00", p.get("product-0-price"));
+        assertEquals("2", p.get("product-0-quantity"));
+        assertEquals("-250.00", p.get("product-0-price"));
         assertEquals("967986", p.get("project"), "Выручка proyektida kamaysin");
+    }
+
+    /** «sum»: pozitsiyasiz, faqat manfiy summa. */
+    @Test
+    void sumModeHasNoPositions() {
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_SUM);
+        svc.commitments(run());
+        Map<String, String> p = sent();
+        assertEquals("out", p.get("type"));
+        assertEquals("-500.00", p.get("amount"));
+        assertTrue(p.keySet().stream().noneMatch(k -> k.startsWith("product-")), p.toString());
+    }
+
+    /* ---------- 🧪 Bitta vozvratni sinash: variantlar ketma-ket, sinov yozuvi darhol o'chiriladi, bog'lanishga tegilmaydi ---------- */
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void returnTestTriesEachVariantAndCleansUp() {
+        db.put("sr-1", AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("sr-1").msType("salesreturn").adeskId(4000L).hash("eski-in")
+                .status(AdeskLink.OK).build());
+        when(msr.goodsDoc("salesreturn", "sr-1")).thenReturn(Optional.of(new MsGoodsDoc("sr-1", "salesreturn", "00007", DAY, 500_00, ORG, "cp-1",
+                "counterparty", "", true, List.of(new MsPos("p-1", "product", 2, 250_00)))));
+        when(msr.orgs()).thenReturn(List.of(new MsOrg(ORG, "001 NSB", "", "", "001 NSB")));
+        db.put("ORG|" + ORG, AdeskLink.builder().kind(AdeskLink.ORG).msKey(ORG).adeskId(1L).status(AdeskLink.OK).build());
+        when(ad.createCommitment(anyMap())).thenAnswer(inv -> {
+            Map<String, String> p = inv.getArgument(0);
+            if (p.containsKey("product-0-price") && p.get("product-0-price").startsWith("-"))
+                throw new AdeskHttp.AdeskException(400, 0, "product-0-price: Число должно быть больше нуля", false);
+            return 4300L;
+        });
+        when(ad.commitments(any(), any())).thenReturn(List.of(new AdCommit(4300, 2, new BigDecimal("-500.00"), DAY, 900L, "🧪 SINOV · MS Возврат покупателя №00007", true, 967986L)));
+        AdeskRun r = new AdeskRun(false, LocalDateTime.of(2026, 11, 30, 12, 0), new AtomicBoolean(false));
+        String text = svc.testReturnVariants(r, "sr-1");
+        ArgumentCaptor<Map<String, String>> cap = ArgumentCaptor.forClass(Map.class);
+        verify(ad, times(2)).createCommitment(cap.capture());
+        assertTrue(cap.getAllValues().stream().allMatch(p -> p.get("description").startsWith("🧪 SINOV · ")), "sinov yozuvi bot bog'lanishiga tushmasin");
+        verify(ad).removeCommitment(4300L);
+        verify(ad, never()).removeCommitment(4000L);
+        assertEquals(4000L, db.get("sr-1").getAdeskId(), "bog'lanish o'zgarmadi");
+        assertTrue(text.contains("№00007"), text);
+        assertTrue(text.contains("❌") && text.contains("Число должно быть больше нуля"), text);
+        assertTrue(text.contains("✅") && text.contains("−500") && text.contains("o'chirildi"), text);
+    }
+
+    @Test
+    void returnTestRefusesOtherDocuments() {
+        when(msr.goodsDoc("demand", "d-1")).thenReturn(Optional.of(new MsGoodsDoc("d-1", "demand", "1", DAY, 100, ORG, "cp-1", "counterparty", "",
+                true, List.of())));
+        db.put("d-1", AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("d-1").msType("demand").adeskId(1L).status(AdeskLink.OK).build());
+        AdeskRun r = new AdeskRun(false, LocalDateTime.now(), new AtomicBoolean(false));
+        assertThrows(IllegalArgumentException.class, () -> svc.testReturnVariants(r, "d-1"));
+        verify(ad, never()).createCommitment(anyMap());
     }
 
     /** Yoqilganda eski «in» yozuv qayta yaratiladi: avval yangisi, keyin eskisi o'chadi (Adesk rad etsa — eskisi qoladi). */
     @Test
     void existingIncomingReturnIsReplaced() {
-        when(cfg.returnsNegative()).thenReturn(true);
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_PRICE);
         db.put("sr-1", AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("sr-1").msType("salesreturn").adeskId(4000L).hash("eski-in")
                 .status(AdeskLink.OK).updatedAt(Instant.now().minusSeconds(3600)).build());
         svc.commitments(run());
@@ -109,7 +163,7 @@ class AdeskCustomerReturnTest {
 
     @Test
     void rejectedNegativeKeepsTheOldRecord() {
-        when(cfg.returnsNegative()).thenReturn(true);
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_PRICE);
         db.put("sr-1", AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("sr-1").msType("salesreturn").adeskId(4000L).hash("eski-in")
                 .status(AdeskLink.OK).updatedAt(Instant.now().minusSeconds(3600)).build());
         when(ad.createCommitment(anyMap())).thenThrow(new AdeskHttp.AdeskException(400, 0, "amount должен быть больше нуля", false));
@@ -120,7 +174,7 @@ class AdeskCustomerReturnTest {
     /** Lost-response qayta urinishda manfiy yozuv bog'lanadi — ikkinchi nusxa yaratilmaydi. */
     @Test
     void negativeReturnIsAdoptedNotDuplicated() {
-        when(cfg.returnsNegative()).thenReturn(true);
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_PRICE);
         when(ad.commitments(any(), any())).thenReturn(List.of(new AdCommit(4200, 2, new BigDecimal("-500.00"), DAY, 900L,
                 "MS Возврат покупателя №00007", true, 967986L)));
         svc.commitments(run());

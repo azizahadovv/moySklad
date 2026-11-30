@@ -2013,7 +2013,7 @@ public class AdeskSyncService {
                 continue;
             }
             try {
-                Map<String, String> p = commitParams(r, pc, d);
+                Map<String, String> p = commitParams(r, pc, d, cfg.returnsMode());
                 params.put(d.id(), p);
                 String hash = sha(p.toString());
                 if (linked(l) && hash.equals(l.getHash()) && !ERROR.equals(l.getStatus())) continue;
@@ -2155,8 +2155,56 @@ public class AdeskSyncService {
      * Shu hujjatning bog'lanmagan yozuvi: proyekti ham kutilgandek bo'lishi shart. Proyektsiz eski yetim yozuvga bog'lansa,
      * hujjat Adesk Выручка'sidan tushib qolardi. Har yozuv bir marta beriladi (bir xil raqamli ikki hujjat).
      */
+    /**
+     * «🧪 Bitta vozvratni sinash»: bitta xaridor qaytarishi uchun manfiy otgruzka variantlari ketma-ket — yaratiladi (izoh «🧪 SINOV · …»,
+     * bot bog'lanishi va 🧹 unga tegmaydi), qayta o'qiladi va darhol o'chiriladi. Bog'lanish va boshqa hujjatlar o'zgarmaydi.
+     */
+    public String testReturnVariants(AdeskRun r, String msId) {
+        AdeskLink l = links(r, COMMIT).get(msId);
+        String entity = l == null || l.getMsType() == null ? "salesreturn" : l.getMsType();
+        if (!customerReturn(entity)) throw new IllegalArgumentException("Faqat xaridor qaytarishi sinaladi (" + ruName(entity) + ")");
+        MsGoodsDoc d = msr.goodsDoc(entity, msId).orElseThrow(() -> new IllegalArgumentException("MoySklad'da hujjat topilmadi"));
+        if (!d.applicable() || d.sumTiyin() <= 0) throw new IllegalArgumentException("Hujjat o'tkazilmagan yoki bo'sh");
+        r.orgs = msr.orgs();
+        for (AdeskLink o : links(r, ORG).values()) if (linked(o)) r.orgLe.put(o.getMsKey(), o.getAdeskId());
+        r.projectId = resolveProject(r);
+        ProdCtx pc = new ProdCtx();
+        StringBuilder sb = new StringBuilder("🧪 <b>Vozvrat sinovi</b> · ").append(uz.kassa.bot.TextUtil.esc(ruName(d.entity()))).append(" №")
+                .append(uz.kassa.bot.TextUtil.esc(d.number())).append(" · ").append(d.date().format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy")))
+                .append(" · <b>").append(uz.kassa.bot.TextUtil.fmtTiyin(d.sumTiyin())).append("</b> so'm\n\n");
+        for (String mode : List.of(AdeskConfig.RET_PRICE, AdeskConfig.RET_SUM)) {
+            String label = AdeskConfig.RET_PRICE.equals(mode) ? "Narx manfiy, son musbat" : "Pozitsiyasiz, faqat summa";
+            Map<String, String> p;
+            try { p = commitParams(r, pc, d, mode); }
+            catch (AdeskException e) { if (e.fatal) throw e; sb.append("❌ ").append(label).append(" — tayyorlanmadi: ").append(uz.kassa.bot.TextUtil.esc(e.getMessage())).append("\n"); continue; }
+            catch (RuntimeException e) { sb.append("❌ ").append(label).append(" — tayyorlanmadi: ").append(uz.kassa.bot.TextUtil.esc(String.valueOf(e.getMessage()))).append("\n"); continue; }
+            p.put("description", AdeskClient.cut("🧪 SINOV · " + p.get("description"), 510));
+            long id;
+            try { id = ad.createCommitment(p); }
+            catch (AdeskException e) {
+                if (e.fatal) throw e;
+                sb.append("❌ ").append(label).append(" — Adesk rad etdi: ").append(uz.kassa.bot.TextUtil.esc(e.getMessage())).append("\n");
+                continue;
+            }
+            AdCommit back = null;
+            try { back = ad.commitments(d.date(), d.date()).stream().filter(c -> c.id() == id).findFirst().orElse(null); }
+            catch (AdeskException e) { if (e.fatal) throw e; }
+            String clean;
+            try { ad.removeCommitment(id); clean = "sinov yozuvi o'chirildi"; }
+            catch (AdeskException e) { if (e.fatal) throw e; clean = "⚠️ sinov yozuvi #" + id + " o'chmadi — Adesk'da qo'lda o'chiring"; }
+            sb.append("✅ ").append(label).append(" — qabul qilindi: Adesk #").append(id);
+            if (back != null) {
+                long t = tiyin(back.amount());
+                sb.append(" · ").append(back.type() == 2 ? "out" : "in").append(" · ").append(t < 0 ? "−" : "").append(uz.kassa.bot.TextUtil.fmtTiyin(Math.abs(t)));
+            } else sb.append(" · ro'yxatda ko'rinmadi");
+            sb.append(" · ").append(clean).append("\n");
+            r.inc("ret.test");
+        }
+        return sb.append("\n<i>Ommaviy hech narsa o'zgarmadi. Ishlagan variantni «↩️ Возврат → Выручка» da tanlang va Adesk P&L'da Выручка kamayganini tekshiring.</i>").toString();
+    }
+
     /** Xaridor qaytarishi (oddiy va chakana). */
-    static boolean customerReturn(String entity) { return "salesreturn".equals(entity) || "retailsalesreturn".equals(entity); }
+    public static boolean customerReturn(String entity) { return "salesreturn".equals(entity) || "retailsalesreturn".equals(entity); }
 
     private static AdCommit takeFree(Map<String, Deque<AdCommit>> free, MsGoodsDoc d, Map<String, String> params) {
         long signed = params.containsKey("amount") ? tiyin(new BigDecimal(params.get("amount"))) : d.sumTiyin();   // manfiy qaytarish ham
@@ -2178,15 +2226,17 @@ public class AdeskSyncService {
         return docs.stream().map(MsGoodsDoc::date).filter(Objects::nonNull).max(Comparator.naturalOrder()).orElse(fallback);
     }
 
-    private Map<String, String> commitParams(AdeskRun r, ProdCtx pc, MsGoodsDoc d) {
+    private Map<String, String> commitParams(AdeskRun r, ProdCtx pc, MsGoodsDoc d, String returnsMode) {
         Long le = r.orgLe.get(d.orgId());
         if (le == null) throw new IllegalStateException("yuridik shaxs Adesk'da yo'q");
         Long ctr = AdeskMsReader.RETAIL_ENTITIES.containsKey(d.entity()) ? retailBuyer(r)   // B7: bitta umumiy kontragent
                 : contractorFor(r, d.agentType(), d.agentId(), d.orgId(), true);
         if (ctr == null) throw new IllegalStateException("kontragent sifatida tashkilotning o'zi turibdi — MoySklad'da xaridor/yetkazuvchini tanlang");
         Map<String, String> p = new LinkedHashMap<>();
-        // xaridor qaytarishi (sozlama bilan) — manfiy «out»: Adesk P&L Выручка'si qaytarish oyida kamayadi, ombor/qarzga ta'siri o'sha
-        boolean neg = cfg.returnsNegative() && customerReturn(d.entity());
+        // xaridor qaytarishi (sozlama bilan) — manfiy «out»: Adesk P&L Выручка'si qaytarish oyida kamayadi, ombor/qarzga ta'siri o'sha.
+        // Adesk manfiy sonni rad etdi: price — son musbat, narx manfiy; sum — pozitsiyasiz, faqat manfiy summa
+        String mode = customerReturn(d.entity()) && returnsMode != null ? returnsMode : AdeskConfig.RET_OFF;
+        boolean neg = !AdeskConfig.RET_OFF.equals(mode);
         p.put("amount", som(neg ? -d.sumTiyin() : d.sumTiyin()).toPlainString());
         p.put("type", neg ? "out" : AdeskMsReader.ALL_GOODS.get(d.entity()));
         p.put("date", d.date().toString());
@@ -2197,6 +2247,7 @@ public class AdeskSyncService {
         // 2026-11-04: yetkazuvchiga qaytarish tushum emas: proyektli «out» Adesk Выручка'siga kiradi, proyektsizi faqat ombor va kontragent qarzini o'zgartiradi
         if (r.projectId != null && !"purchasereturn".equals(d.entity())) p.put("project", String.valueOf(r.projectId));
         p.put("description", commitDesc(d));
+        if (neg && AdeskConfig.RET_SUM.equals(mode)) return p;
         // Adesk bitta hujjatda bir xil tovarni ikki qatorda qabul qilmaydi («identichnym id») — bir tovar qatorlari birlashtiladi:
         // soni yig'iladi, narx = jami summa / jami son (hujjat summasi o'zgarmaydi)
         Map<String, double[]> merged = new LinkedHashMap<>();   // "type:id" → {son, summa(tiyin)}
@@ -2216,11 +2267,12 @@ public class AdeskSyncService {
             double q = e.getValue()[0];
             long avg = q == 0 ? ps.priceTiyin() : Math.round(e.getValue()[1] / q);
             if (q != 0 && Math.abs(e.getValue()[1] / q - avg) > 0.0001)   // butun tiyinga bo'linmasa — 4 xonagacha aniq narx
-                p.put("product-" + i + "-price", BigDecimal.valueOf(e.getValue()[1] / q / 100).setScale(4, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString());
-            else p.put("product-" + i + "-price", som(avg).toPlainString());
+                p.put("product-" + i + "-price", BigDecimal.valueOf((neg ? -1 : 1) * e.getValue()[1] / q / 100).setScale(4, java.math.RoundingMode.HALF_UP)
+                        .stripTrailingZeros().toPlainString());
+            else p.put("product-" + i + "-price", som(neg ? -avg : avg).toPlainString());
             Long pid = productFor(r, pc, ps.assortmentType(), ps.assortmentId());
             p.put("product-" + i + "-product_id", String.valueOf(pid));
-            p.put("product-" + i + "-quantity", qty(neg ? -q : q));
+            p.put("product-" + i + "-quantity", qty(q));
             i++;
         }
         return p;

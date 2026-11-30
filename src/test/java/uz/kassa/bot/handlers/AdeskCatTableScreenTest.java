@@ -97,14 +97,43 @@ class AdeskCatTableScreenTest {
         verify(audit).log(eq(1L), eq("ADESK_SOZLAMA"), eq("settings"), isNull(), eq("retail=1"));
     }
 
-    /** ⚙️ → «↩️ Возврат → Выручка» — adesk.returnsNegative yoqiladi, audit bilan. */
+    /** ⚙️ → «↩️ Возврат → Выручка»: rejim tanlanadi (price / sum / off), audit bilan. */
     @Test
-    void returnsToggleSwitchesSettingAndAudits() {
-        when(cfg.returnsNegative()).thenReturn(false, true);
-        try { h.adminCallback(admin, new Session(), "adrn", "", 10L, 5); }
-        catch (RuntimeException menuNeedsMoreMocks) { /* keyin menyu chiziladi — bu test mavzusi emas */ }
-        verify(cfg).setReturnsNegative(true);
-        verify(audit).log(eq(1L), eq("ADESK_SOZLAMA"), eq("settings"), isNull(), eq("returnsNegative=1"));
+    void returnsModeIsChosenAndAudited() {
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_OFF);
+        h.adminCallback(admin, new Session(), "adrn", "price", 10L, 5);
+        verify(cfg).setReturnsMode(AdeskConfig.RET_PRICE);
+        verify(audit).log(eq(1L), eq("ADESK_SOZLAMA"), eq("settings"), isNull(), eq("returnsNegative=price"));
+        h.adminCallback(admin, new Session(), "adrn", "bad", 10L, 5);
+        verify(cfg, never()).setReturnsMode("bad");
+    }
+
+    /** 🧪 Bitta vozvratni sinash: so'nggi qaytarishlar ro'yxati, tanlangani yurish navbatida sinaladi. */
+    @Test
+    void returnTestListsReturnsAndRunsTheChosenOne() {
+        AdeskLinkRepo repo = mock(AdeskLinkRepo.class);
+        AdeskRunner runner = mock(AdeskRunner.class);
+        AdeskSyncService sync = mock(AdeskSyncService.class);
+        h = new AdeskHandler(sender, cfg, runner, mock(AdeskHttp.class), mock(AdeskMsReader.class), sync, repo, audit,
+                mock(AdeskAccountMapper.class), mock(AdeskReverseService.class), mock(AppVersion.class), mock(AdeskFixService.class),
+                mock(uz.kassa.mcp.McpOAuthService.class), mock(AdeskMcpPanel.class), mock(AdeskOpeningService.class), table);
+        String sr = "0b1c2d3e-0000-11ee-0a80-0000000000aa";
+        when(repo.findByKind(uz.kassa.domain.AdeskLink.COMMIT)).thenReturn(List.of(
+                uz.kassa.domain.AdeskLink.builder().kind("COMMIT").msKey(sr).msType("salesreturn").adeskId(4000L).name("00007")
+                        .docDate(java.time.LocalDate.of(2026, 10, 9)).sumTiyin(500_00L).status("OK").build(),
+                uz.kassa.domain.AdeskLink.builder().kind("COMMIT").msKey("dm").msType("demand").adeskId(4001L).name("00008").status("OK").build()));
+        h.adminCallback(admin, new Session(), "adrx", "", 10L, 5);
+        assertTrue(buttons().contains("a:adrx:" + sr), buttons().toString());
+        assertTrue(buttons().stream().noneMatch(b -> b.endsWith(":dm")), "otgruzka ro'yxatda yo'q");
+        buttons().forEach(d -> assertTrue(d.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 64, d));
+        when(runner.requestJob(anyString(), any())).thenAnswer(inv -> {
+            inv.<java.util.function.Consumer<AdeskRun>>getArgument(1).accept(new AdeskRun(false, java.time.LocalDateTime.now(),
+                    new java.util.concurrent.atomic.AtomicBoolean(false)));
+            return true;
+        });
+        when(sync.testReturnVariants(any(), eq(sr))).thenReturn("🧪 natija");
+        h.adminCallback(admin, new Session(), "adrx", sr, 10L, 5);
+        verify(sender).send(10L, "🧪 natija");
     }
 
     @Test
