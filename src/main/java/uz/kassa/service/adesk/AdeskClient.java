@@ -21,6 +21,10 @@ import java.util.function.Function;
 @RequiredArgsConstructor
 public class AdeskClient {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AdeskClient.class);
+    /** Oxirgi P&L so'rovi nega to'liq bo'lmagani (null — to'liq): log va kunlik hisobot uchun. */
+    private volatile String pnlNote;
+
     private final AdeskHttp http;
 
     public static final DateTimeFormatter ISO = DateTimeFormatter.ISO_LOCAL_DATE;
@@ -39,6 +43,8 @@ public class AdeskClient {
         }
     }
     public record AdContractor(long id, String name, String phone) {}
+    public String pnlNote() { return pnlNote; }
+
     /** B8: P&L (метод начисления) oyma-oy, tiyinda. materialCost — «Материальные расходы» (shipments); topilmasa null. */
     public record Pnl(List<java.time.YearMonth> periods, List<Long> revenue, List<Long> materialCost) {}
 
@@ -57,25 +63,49 @@ public class AdeskClient {
             j = http.postForm("business-analytics/pnl", f);
         } catch (AdeskHttp.AdeskException e) {
             if (e.fatal) throw e;
+            pnlNote = "HTTP " + e.http + ": " + e.getMessage();
+            log.warn("Adesk P&L (v1 business-analytics/pnl) o'qilmadi — {}", pnlNote);
             return Optional.empty();
         }
         try {
-            if (j == null || !j.path("periods").isArray() || j.path("periods").isEmpty()) return Optional.empty();
+            if (j == null || !j.path("periods").isArray() || j.path("periods").isEmpty()) {
+                pnlNote = "javobda «periods» yo'q: " + excerpt(j);
+                log.warn("Adesk P&L javobi tanish emas — {}", pnlNote);
+                return Optional.empty();
+            }
             List<java.time.YearMonth> periods = new ArrayList<>();
             for (JsonNode p : j.path("periods")) periods.add(java.time.YearMonth.parse(p.asText().trim().substring(0, 7)));
             List<Long> revenue = steps(j.path("directIncomes").path("totalsByStep"), periods.size());
-            if (revenue == null) return Optional.empty();
+            if (revenue == null) {
+                pnlNote = "«directIncomes.totalsByStep» o'qilmadi: " + excerpt(j.path("directIncomes"));
+                log.warn("Adesk P&L javobi tanish emas — {}", pnlNote);
+                return Optional.empty();
+            }
             List<Long> cost = null;
-            for (JsonNode it : j.path("directOutcomes").path("variableCosts").path("items"))
+            List<String> names = new ArrayList<>();
+            for (JsonNode it : j.path("directOutcomes").path("variableCosts").path("items")) {
+                names.add(it.path("name").asText("") + "/" + it.path("rowType").asText(""));
                 if ("Материальные расходы".equals(it.path("name").asText("").trim()) && "shipments".equals(it.path("rowType").asText(""))) {
                     cost = steps(it.path("totalsByStep"), periods.size());
                     if (cost != null) cost = cost.stream().map(Math::abs).toList();
                     break;
                 }
+            }
+            if (cost == null) {
+                pnlNote = "«Материальные расходы» (shipments) topilmadi; variableCosts: " + names;
+                log.info("Adesk P&L: Себестоимость yo'q — {}", pnlNote);
+            } else pnlNote = null;
             return Optional.of(new Pnl(periods, revenue, cost));
         } catch (RuntimeException e) {   // tanish bo'lmagan javob — zaxira yo'l
+            pnlNote = "javob o'qilmadi (" + e + "): " + excerpt(j);
+            log.warn("Adesk P&L javobi tanish emas — {}", pnlNote);
             return Optional.empty();
         }
+    }
+
+    private static String excerpt(JsonNode j) {
+        String s = j == null ? "null" : j.toString();
+        return s.length() > 300 ? s.substring(0, 299) + "…" : s;
     }
 
     /** totalsByStep: satr ("123.45") yoki obyekt ({"amount":"123.45"}) — tiyinga; uzunligi davrlar soniga teng bo'lmasa — null. */

@@ -94,4 +94,47 @@ class AdeskPnlTest {
         String dq = java.net.URLDecoder.decode(q.getValue(), java.nio.charset.StandardCharsets.UTF_8);
         assertTrue(dq.contains("momentFrom=2026-09-30 22:00:00") && dq.contains("momentTo=2026-10-31 22:00:00"), dq);
     }
+
+    /* ---------- deploy'dan keyin: P&L yo'li nega ishlamagani log'da va hisobotda ko'rinsin ---------- */
+
+    @Test
+    void unavailableReasonIsKept() {
+        AdeskHttp http = mock(AdeskHttp.class);
+        when(http.postForm(eq("business-analytics/pnl"), anyMap())).thenThrow(new AdeskHttp.AdeskException(404, 0, "Not Found", false));
+        AdeskClient c = new AdeskClient(http);
+        assertTrue(c.pnl(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 11, 28)).isEmpty());
+        assertTrue(c.pnlNote().contains("404") && c.pnlNote().contains("Not Found"), c.pnlNote());
+    }
+
+    @Test
+    void unknownAnswerIsQuotedInTheReason() throws Exception {
+        AdeskHttp http = mock(AdeskHttp.class);
+        when(http.postForm(eq("business-analytics/pnl"), anyMap())).thenReturn(OM.readTree("{\"success\":true,\"data\":{\"rows\":[]}}"));
+        AdeskClient c = new AdeskClient(http);
+        assertTrue(c.pnl(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 11, 28)).isEmpty());
+        assertTrue(c.pnlNote().contains("periods") && c.pnlNote().contains("\"data\""), c.pnlNote());
+    }
+
+    /** «Себестоимость bo'sh» — qaysi qatorlar kelgani ko'rinsin («Материальные расходы» nomi boshqacha bo'lishi mumkin). */
+    @Test
+    void missingMaterialCostsListsTheRows() throws Exception {
+        AdeskHttp http = mock(AdeskHttp.class);
+        when(http.postForm(eq("business-analytics/pnl"), anyMap())).thenReturn(OM.readTree(
+                "{\"success\":true,\"periods\":[\"2026-10\"],\"directIncomes\":{\"totalsByStep\":[\"100.50\"]},"
+                        + "\"directOutcomes\":{\"variableCosts\":{\"items\":[{\"name\":\"Себестоимость товаров\",\"rowType\":\"shipments\"}]}}}"));
+        AdeskClient c = new AdeskClient(http);
+        assertNull(c.pnl(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 10, 31)).orElseThrow().materialCost());
+        assertTrue(c.pnlNote().contains("Материальные расходы") && c.pnlNote().contains("Себестоимость товаров"), c.pnlNote());
+    }
+
+    @Test
+    void successClearsTheReason() throws Exception {
+        AdeskHttp http = mock(AdeskHttp.class);
+        when(http.postForm(eq("business-analytics/pnl"), anyMap()))
+                .thenThrow(new AdeskHttp.AdeskException(404, 0, "Not Found", false)).thenReturn(OM.readTree(SAMPLE));
+        AdeskClient c = new AdeskClient(http);
+        c.pnl(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 11, 28));
+        c.pnl(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 11, 28));
+        assertNull(c.pnlNote());
+    }
 }

@@ -182,6 +182,12 @@ public class AdeskHandler {
                 menu(s, chatId, msgId);
             }
             // B7: chakana savdo → Adesk majburiyatlari (o'chirilsa avval o'tganlari Adesk'da qoladi)
+            // xaridor qaytarishi Adesk'da manfiy otgruzka (Выручка'dan ayiriladi)
+            case "adrn" -> {
+                cfg.setReturnsNegative(!cfg.returnsNegative());
+                audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "returnsNegative=" + (cfg.returnsNegative() ? 1 : 0));
+                menu(s, chatId, msgId);
+            }
             case "adrt" -> {
                 cfg.setRetail(!cfg.retail());
                 audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "retail=" + (cfg.retail() ? 1 : 0));
@@ -202,6 +208,7 @@ public class AdeskHandler {
                 r2.add(irow(btn("↩️ Adesk → MoySklad", "a:adrv"), btn("🔁 MS perevodlari", "a:adtc")));
                 r2.add(irow(btn("🛡 Nusxa himoyasi", "a:adfo"), btn("🧊 Muzlatish", "a:adz")));
                 r2.add(irow(btn("🏷 Statyalar jadvali", "a:adk:0"), btn("🛒 Chakana savdo", "a:adrt")));
+                r2.add(irow(btn("↩️ Возврат → Выручка", "a:adrn")));
                 r2.add(irow(btn("⬅️ Orqaga", BACK)));
                 sender.edit(chatId, msgId, "⚙️ <b>Adesk sozlamalari</b>\n\n"
                         + "⏱ Oraliq — MoySklad → Adesk sinxroni: har <b>" + cfg.intervalMin() + "</b> daqiqada\n"
@@ -210,7 +217,8 @@ public class AdeskHandler {
                         + "🔁 MS perevodlari — MoySklad'da kiritilgan perevodlar Adesk'da bitta «Перевод»: "
                         + (cfg.trConvert() ? "<b>yoqiq</b>" : "o'chiq (ikki qator «Перемещение»)") + "\n"
                         + "🛡 Nusxa himoyasi — baza Adesk'dan orqada qolsa sinxron to'xtaydi: " + (cfg.fenceOff() ? "⚠️ <b>o'chiq</b>" : "<b>yoqiq</b>") + "\n"
-                        + "🛒 Chakana savdo — Розничная продажа / возврат Adesk majburiyatlariga: " + (cfg.retail() ? "<b>yoqiq</b>" : "o'chiq")
+                        + "🛒 Chakana savdo — Розничная продажа / возврат Adesk majburiyatlariga: " + (cfg.retail() ? "<b>yoqiq</b>" : "o'chiq") + "\n"
+                        + "↩️ Возврат → Выручка — xaridor qaytarishi Adesk'da manfiy otgruzka: " + (cfg.returnsNegative() ? "<b>yoqiq</b>" : "o'chiq")
                         + "\n\nSozlamani tanlang:", inline(r2));
             }
             case "ads" -> {

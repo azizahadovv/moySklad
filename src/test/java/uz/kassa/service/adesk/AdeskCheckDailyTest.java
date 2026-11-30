@@ -381,4 +381,61 @@ class AdeskCheckDailyTest {
         assertTrue(res.html().contains("• 10.2026 · Выручка: MS <b>99 500</b> · Adesk <b>100 000</b> · фарқ −500 — сабаби: возвратлар"), res.html());
         assertFalse(res.equal(), "sababi ma'lum bo'lsa ham farq yashirilmaydi (xavfsiz variant)");
     }
+
+    /* ---------- deploy'dan keyin: Выручка farqi hujjatlar bo'yicha, P&L yo'li sababi ---------- */
+
+    @Test
+    void pnlReasonIsShownInTheReport() {
+        when(ad.pnl(any(), any())).thenReturn(Optional.empty());
+        when(ad.pnlNote()).thenReturn("HTTP 404: Not Found");
+        assertTrue(svc.check().html().contains("HTTP 404: Not Found"));
+    }
+
+    static AdeskMsReader.MsGoodsDoc gd(String id, String entity, String number, LocalDate date, long tiyin) {
+        return new AdeskMsReader.MsGoodsDoc(id, entity, number, date, tiyin, ORG, "cp", "counterparty", "", true, List.of());
+    }
+
+    void commitLink(String msKey, long adeskId, String entity) {
+        links.computeIfAbsent(AdeskLink.COMMIT, k -> new ArrayList<>()).add(AdeskLink.builder().kind(AdeskLink.COMMIT).msKey(msKey).adeskId(adeskId)
+                .msType(entity).status(AdeskLink.OK).name(msKey).build());
+    }
+
+    /**
+     * Sentabr: MS Выручка 800 (otgruzka 1 000 − qaytarish 200), Adesk 1 300 (bog'langan 1 000 + bog'lanmagan 300). Farq 500 =
+     * возвратлар 200 + Adesk'da ortiqcha 300 — hujjatlar bilan.
+     */
+    @Test
+    void revenueDifferenceIsOpenedByDocuments() {
+        LocalDate s = LocalDate.of(2026, 9, 15);
+        when(ad.pnl(any(), any())).thenReturn(Optional.empty());
+        when(ad.commitments(any(), any())).thenReturn(List.of(
+                new AdeskClient.AdCommit(701, 2, new BigDecimal("1000.00"), s, 900L, "MS Отгрузка №10", true, 967986L),
+                new AdeskClient.AdCommit(702, 2, new BigDecimal("300.00"), s, 900L, "MS Отгрузка №11", true, 967986L)));
+        commitLink("dm1", 701, "demand");
+        when(msr.goodsDocsLite(eq("demand"), any(), any())).thenReturn(List.of(gd("dm1", "demand", "10", s, 1000_00)));
+        when(msr.goodsDocsLite(eq("salesreturn"), any(), any())).thenReturn(List.of(gd("sr1", "salesreturn", "5", s, 200_00)));
+        profit(Map.of(java.time.YearMonth.of(2026, 9), new long[]{800_00, 0}));
+        AdeskCheckService.Result res = svc.check();
+        String h = res.html();
+        assertTrue(h.contains("09.2026 тафсилот: возвратлар 200 · Adesk'да ортиқча 1 та 300"), h);
+        var sheet = res.sheets().stream().filter(x -> x.name().equals("Выручка тафсилоти")).findFirst().orElseThrow();
+        assertTrue(sheet.rows().stream().anyMatch(r -> Arrays.asList(r).contains(702L)), sheet.rows().toString());
+        assertTrue(sheet.rows().stream().anyMatch(r -> Arrays.asList(r).contains("5")), "qaytarish №5");
+    }
+
+    /** MS otgruzkasi Adesk'da boshqa oyda (oy chegarasidagi sana) va summa farqi — alohida ko'rinadi. */
+    @Test
+    void shiftedMonthAndAmountDifferenceAreShown() {
+        when(ad.pnl(any(), any())).thenReturn(Optional.empty());
+        when(ad.commitments(any(), any())).thenReturn(List.of(
+                new AdeskClient.AdCommit(711, 2, new BigDecimal("500.00"), LocalDate.of(2026, 10, 1), 900L, "MS Отгрузка №20", true, 967986L),
+                new AdeskClient.AdCommit(712, 2, new BigDecimal("450.00"), LocalDate.of(2026, 9, 10), 900L, "MS Отгрузка №21", true, 967986L)));
+        commitLink("dm20", 711, "demand");
+        commitLink("dm21", 712, "demand");
+        when(msr.goodsDocsLite(eq("demand"), any(), any())).thenReturn(List.of(
+                gd("dm20", "demand", "20", LocalDate.of(2026, 9, 30), 500_00), gd("dm21", "demand", "21", LocalDate.of(2026, 9, 10), 400_00)));
+        profit(Map.of(java.time.YearMonth.of(2026, 9), new long[]{900_00, 0}));
+        String h = svc.check().html();
+        assertTrue(h.contains("09.2026 тафсилот:") && h.contains("бошқа ойда 1 та") && h.contains("сумма фарқи 1 та +50"), h);
+    }
 }

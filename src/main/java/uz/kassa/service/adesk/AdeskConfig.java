@@ -255,6 +255,14 @@ public class AdeskConfig {
     public void setReverse(boolean on) { settings.set(REVERSE, on ? "1" : "0"); }
 
     /** B6.3 (E7): standart yoqiq — MoySklad perevodlari Adesk'da bitta «Перевод» (P&L «вывод»ga tushmaydi). «0» — o'chiq. */
+    /**
+     * Deploy'dan keyin (P&L: Adesk Выручка xaridor qaytarishiga ortiq): «Возврат покупателя» Adesk'ka manfiy «out» otgruzka bo'lib
+     * yoziladi — qaytarish oyida Выручка kamayadi. Standart o'chiq (Adesk manfiy otgruzkani qabul qilishi real tokenda sinalmagan).
+     */
+    public static final String RETURNS_NEGATIVE = "adesk.returnsNegative";
+    public boolean returnsNegative() { return "1".equals(settings.get(RETURNS_NEGATIVE).orElse("0").trim()); }
+    public void setReturnsNegative(boolean on) { settings.set(RETURNS_NEGATIVE, on ? "1" : "0"); }
+
     public boolean retail() { return "1".equals(settings.get(RETAIL).orElse("0").trim()); }
     public void setRetail(boolean on) { settings.set(RETAIL, on ? "1" : "0"); }
 

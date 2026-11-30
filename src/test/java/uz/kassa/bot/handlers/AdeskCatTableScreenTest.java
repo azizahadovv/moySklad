@@ -97,6 +97,16 @@ class AdeskCatTableScreenTest {
         verify(audit).log(eq(1L), eq("ADESK_SOZLAMA"), eq("settings"), isNull(), eq("retail=1"));
     }
 
+    /** ⚙️ → «↩️ Возврат → Выручка» — adesk.returnsNegative yoqiladi, audit bilan. */
+    @Test
+    void returnsToggleSwitchesSettingAndAudits() {
+        when(cfg.returnsNegative()).thenReturn(false, true);
+        try { h.adminCallback(admin, new Session(), "adrn", "", 10L, 5); }
+        catch (RuntimeException menuNeedsMoreMocks) { /* keyin menyu chiziladi — bu test mavzusi emas */ }
+        verify(cfg).setReturnsNegative(true);
+        verify(audit).log(eq(1L), eq("ADESK_SOZLAMA"), eq("settings"), isNull(), eq("returnsNegative=1"));
+    }
+
     @Test
     void notForOthers() {
         AppUser bux = AppUser.builder().id(2L).role(Role.BUXGALTER).build();

@@ -278,4 +278,14 @@ class AdeskDiffServiceTest {
         assertEquals(List.of(), r.diffs());
         assertTrue(r.notTransferredByRule().keySet().stream().anyMatch(k -> k.contains("403")), r.notTransferredByRule().toString());
     }
+
+    /** Qaytarish manfiy otgruzka bo'lib yozilgan — summa moduli bo'yicha teng, farq emas. */
+    @Test
+    void negativeReturnShipmentMatchesTheReturn() {
+        goods.put("salesreturn", List.of(new MsGoodsDoc("sr-1", "salesreturn", "00007", LocalDate.of(2026, 11, 2), 500_00L, ORG, "cp-1",
+                "counterparty", "", true, List.of())));
+        link(AdeskLink.COMMIT, "sr-1", 4200L, AdeskLink.OK, AdeskLink.FROM_MS, "salesreturn");
+        commits.add(new AdCommit(4200, 2, new BigDecimal("-500.00"), LocalDate.of(2026, 11, 2), 900L, "MS Возврат покупателя №00007", true, 967986L));
+        assertEquals(List.of(), svc.compute(FROM, TO).diffs());
+    }
 }

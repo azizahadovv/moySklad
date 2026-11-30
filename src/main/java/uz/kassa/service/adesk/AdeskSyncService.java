@@ -2155,8 +2155,12 @@ public class AdeskSyncService {
      * Shu hujjatning bog'lanmagan yozuvi: proyekti ham kutilgandek bo'lishi shart. Proyektsiz eski yetim yozuvga bog'lansa,
      * hujjat Adesk Выручка'sidan tushib qolardi. Har yozuv bir marta beriladi (bir xil raqamli ikki hujjat).
      */
+    /** Xaridor qaytarishi (oddiy va chakana). */
+    static boolean customerReturn(String entity) { return "salesreturn".equals(entity) || "retailsalesreturn".equals(entity); }
+
     private static AdCommit takeFree(Map<String, Deque<AdCommit>> free, MsGoodsDoc d, Map<String, String> params) {
-        Deque<AdCommit> q = free.get(commitKey(commitHead(d), d.date(), d.sumTiyin()));
+        long signed = params.containsKey("amount") ? tiyin(new BigDecimal(params.get("amount"))) : d.sumTiyin();   // manfiy qaytarish ham
+        Deque<AdCommit> q = free.get(commitKey(commitHead(d), d.date(), signed));
         if (q == null) return null;
         Long project = params.containsKey("project") ? Long.valueOf(params.get("project")) : null;
         for (Iterator<AdCommit> it = q.iterator(); it.hasNext(); ) {
@@ -2181,8 +2185,10 @@ public class AdeskSyncService {
                 : contractorFor(r, d.agentType(), d.agentId(), d.orgId(), true);
         if (ctr == null) throw new IllegalStateException("kontragent sifatida tashkilotning o'zi turibdi — MoySklad'da xaridor/yetkazuvchini tanlang");
         Map<String, String> p = new LinkedHashMap<>();
-        p.put("amount", som(d.sumTiyin()).toPlainString());
-        p.put("type", AdeskMsReader.ALL_GOODS.get(d.entity()));
+        // xaridor qaytarishi (sozlama bilan) — manfiy «out»: Adesk P&L Выручка'si qaytarish oyida kamayadi, ombor/qarzga ta'siri o'sha
+        boolean neg = cfg.returnsNegative() && customerReturn(d.entity());
+        p.put("amount", som(neg ? -d.sumTiyin() : d.sumTiyin()).toPlainString());
+        p.put("type", neg ? "out" : AdeskMsReader.ALL_GOODS.get(d.entity()));
         p.put("date", d.date().toString());
         p.put("contractor", String.valueOf(ctr));
         p.put("legal_entity", String.valueOf(le));
@@ -2214,7 +2220,7 @@ public class AdeskSyncService {
             else p.put("product-" + i + "-price", som(avg).toPlainString());
             Long pid = productFor(r, pc, ps.assortmentType(), ps.assortmentId());
             p.put("product-" + i + "-product_id", String.valueOf(pid));
-            p.put("product-" + i + "-quantity", qty(q));
+            p.put("product-" + i + "-quantity", qty(neg ? -q : q));
             i++;
         }
         return p;

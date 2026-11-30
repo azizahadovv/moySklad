@@ -248,6 +248,7 @@ public class AdeskCheckService {
         long msOutDocs = 0, msInDocs = 0;
         List<String> unread = new ArrayList<>();
         for (var e : ge.entrySet()) {
+            String dir = cfg.returnsNegative() && AdeskSyncService.customerReturn(e.getKey()) ? "out" : e.getValue();   // manfiy otgruzka
             long n;
             try { n = msr.countDocs(e.getKey(), from, to); }
             catch (uz.kassa.service.moysklad.MsAuthException ex) {
@@ -255,7 +256,7 @@ public class AdeskCheckService {
                 unread.add(AdeskSyncService.ruName(e.getKey()));   // 403 — shu tur ko'rsatiladi, hisobot yuboriladi
                 continue;
             }
-            if ("out".equals(e.getValue())) msOutDocs += n; else msInDocs += n;
+            if ("out".equals(dir)) msOutDocs += n; else msInDocs += n;
         }
         // Adesk pul operatsiyasi asosida o'zi yaratgan yozuvlar (isShipment=false) hujjat emas — sanalmaydi
         List<AdCommit> goods = commits.stream().filter(c -> c.shipment() && AdeskSyncService.goodsHead(c.description()) != null).toList();
@@ -263,7 +264,8 @@ public class AdeskCheckService {
         long adInC = goods.stream().filter(c -> c.type() == 1).count();
         // bo'sh hujjatlar (0 so'm, pozitsiyasiz) Adesk'ka o'tmaydi — MoySklad tomonidan ayiriladi; xatolilar alohida ko'rsatiladi
         Set<String> outTypes = new HashSet<>();
-        for (var e : AdeskMsReader.ALL_GOODS.entrySet()) if ("out".equals(e.getValue())) outTypes.add(e.getKey());
+        for (var e : AdeskMsReader.ALL_GOODS.entrySet())
+            if ("out".equals(e.getValue()) || cfg.returnsNegative() && AdeskSyncService.customerReturn(e.getKey())) outTypes.add(e.getKey());
         long emptyOut = 0, emptyIn = 0, errOut = 0, errIn = 0;
         for (AdeskLink l : repo.findByKind(COMMIT)) {
             if (l.getDocDate() == null || l.getDocDate().isBefore(from) || l.getDocDate().isAfter(to)) continue;
@@ -304,10 +306,11 @@ public class AdeskCheckService {
         for (AdCommit c : goods)
             if (commitIds.contains(c.id()) && c.description().startsWith("MS Возврат покупателя")) { retN++; retSum += AdeskSyncService.tiyin(c.amount()); }
         if (retN > 0)
-            sb.append("ℹ️ Возврат покупателя: ").append(retN).append(" та · <b>").append(fmtTiyin(retSum)).append("</b> сўм — MoySklad тушумдан айиради, Adesk айирмайди\n");
+            sb.append("ℹ️ Возврат покупателя: ").append(retN).append(" та · <b>").append(fmtTiyin(Math.abs(retSum))).append("</b> сўм — ")
+              .append(cfg.returnsNegative() ? "Adesk'да манфий отгрузка (Выручка'дан айирилади)\n" : "MoySklad тушумдан айиради, Adesk айирмайди\n");
 
         /* ---------- B8: P&L (метод начисления) — Выручка ва Себестоимость ойма-ой ---------- */
-        List<Object[]> pnlRows = new ArrayList<>();
+        List<Object[]> pnlRows = new ArrayList<>(), revRows = new ArrayList<>();
         List<String> pnlBad = new ArrayList<>(), pnlInfo = new ArrayList<>();
         boolean costCompared = false;
         try {
@@ -323,7 +326,7 @@ public class AdeskCheckService {
                 if (p.materialCost() != null) {
                     adCost = new TreeMap<>();
                     for (int i = 0; i < p.periods().size(); i++) adCost.put(p.periods().get(i), p.materialCost().get(i));
-                }
+                } else pnlInfo.add("ℹ️ Adesk P&L: Себестоимость топилмади" + (ad.pnlNote() == null ? "" : " — " + ad.pnlNote()));
             } else {   // zaxira: Adesk Выручка — «out» majburiyatlar (yetkazuvchiga qaytarish — tushum emas, chiqariladi)
                 for (AdCommit c : goods) {
                     String head = AdeskSyncService.goodsHead(c.description());
@@ -331,11 +334,13 @@ public class AdeskCheckService {
                             && !c.date().isBefore(from) && !c.date().isAfter(to))
                         adRev.merge(java.time.YearMonth.from(c.date()), AdeskSyncService.tiyin(c.amount()), Long::sum);
                 }
-                pnlInfo.add("ℹ️ Adesk P&L ҳисоботи ўқилмади" + (apErr == null ? "" : " (" + apErr + ")")
+                String why = apErr != null ? apErr : ad.pnlNote();
+                pnlInfo.add("ℹ️ Adesk P&L ҳисоботи ўқилмади" + (why == null || why.isBlank() ? "" : " (" + why + ")")
                         + " — Выручка начислениялардан (отгрузка), Себестоимость солиштирилмади");
             }
             List<String> retailParts = new ArrayList<>();
             boolean retailUnread = false, costSkipped = false;
+            Set<java.time.YearMonth> revDiff = new TreeSet<>();
             for (java.time.YearMonth m = java.time.YearMonth.from(from); !m.isAfter(java.time.YearMonth.from(to)); m = m.plusMonths(1)) {
                 LocalDate a = m.atDay(1).isBefore(from) ? from : m.atDay(1), b = m.atEndOfMonth().isAfter(to) ? to : m.atEndOfMonth();
                 long[] mp = msr.profit(a, b);
@@ -367,11 +372,13 @@ public class AdeskCheckService {
                         pnlInfo.add("ℹ️ " + mon + " · Себестоимость фарқи " + sign(diff) + " (0,5% дан кам)");
                     } else { costOk = false; costState = "фарқ"; }
                 }
+                if (!revOk) revDiff.add(m);
                 if (!revOk) pnlBad.add("• " + mon + " · Выручка: MS <b>" + fmtTiyin(msRev) + "</b> · Adesk <b>" + fmtTiyin(adR) + "</b> · фарқ " + sign(msRev - adR) + revWhy);
                 if (!costOk) pnlBad.add("• " + mon + " · Себестоимость: MS <b>" + fmtTiyin(mp[1]) + "</b> · Adesk <b>" + fmtTiyin(adC) + "</b> · фарқ " + sign(mp[1] - adC));
                 pnlRows.add(new Object[]{mon, som(msRev), som(adR), som(mp[1]), adC == null ? "" : som(adC), retail == 0 ? "" : som(retail),
                         revState, costState});
             }
+            if (!revDiff.isEmpty()) pnlInfo.addAll(revenueBreakdown(revDiff, goods, from, to, revRows));
             if (!retailParts.isEmpty()) pnlInfo.add("ℹ️ Чакана (Adesk'ка ўтмайди): " + String.join(" · ", retailParts) + " — MS Выручка'дан айирилди");
             if (costSkipped) pnlInfo.add("ℹ️ Чакана бор ойларда себестоимость солиштирилмади — чакана таннархи ажратилмайди");
             if (retailUnread) pnlInfo.add("⚠️ Чакана ўқилмади (403) — MS Выручка'да чакана қолган бўлиши мумкин");
@@ -484,6 +491,7 @@ public class AdeskCheckService {
                 new SheetDef("ДДС статьялар", new String[]{"Ой", "Статья", "MoySklad", "Adesk", "Фарқ", "Ҳолат"}, catRows),
                 new SheetDef("P&L", new String[]{"Ой", "Выручка MoySklad", "Выручка Adesk", "Себестоимость MoySklad", "Себестоимость Adesk", "Чакана (айирилган)",
                         "Выручка", "Себестоимость"}, pnlRows),
+                new SheetDef("Выручка тафсилоти", new String[]{"Ой", "Сабаб", "Ҳужжат", "№", "MS сана", "MS сумма", "Adesk #", "Adesk сана", "Adesk сумма"}, revRows),
                 new SheetDef("Кунма-кун", new String[]{"Сана", "Кирим MoySklad", "Кирим Adesk", "Чиқим MoySklad", "Чиқим Adesk", "Ҳужжатлар", "Белги"}, dayRows),
                 new SheetDef("Ўтказма фарқи", new String[]{"Ой", "Муаммо", "Сана", "Ҳужжат", "№", "Сумма", "Изоҳ", "Нима қилиш керак", "MoySklad ҳавола"}, trRows),
                 new SheetDef("Ўтмаган ҳужжатлар", new String[]{"Сана", "Ҳужжат", "№", "Сумма", "Сабаб", "MoySklad ҳавола"}, missRows),
@@ -501,6 +509,74 @@ public class AdeskCheckService {
         String verdict = "\n\n" + (equal ? "✅ <b>Интеграция тўғри: ҳамма кўрсаткичлар тенг.</b>" : "⚠️ <b>Фарқлар бор — батафсил Excel'да.</b>");
         String body = fit(sb.toString().stripTrailing() + extra, 4000 - verdict.length());
         return new Result(body + verdict, sheets, equal, shortLine, issues);
+    }
+
+    /**
+     * Deploy'dan keyin (sentabr +38 337 760): Выручка farqi bor oylar uchun hujjatlar bo'yicha tafsilot — xaridor qaytarishlari, Adesk'da
+     * ortiqcha otgruzka (bog'lanmagan yoki MoySklad'da o'tkazilmagan), MoySklad'da bor Adesk'da yo'q, boshqa oyga tushgan, summa farqi.
+     */
+    private List<String> revenueBreakdown(Set<java.time.YearMonth> months, List<AdCommit> goods, LocalDate from, LocalDate to, List<Object[]> rows) {
+        List<String> shipE = new ArrayList<>(List.of("demand")), retE = new ArrayList<>(List.of("salesreturn"));
+        if (cfg.retail()) { shipE.add("retaildemand"); retE.add("retailsalesreturn"); }
+        Map<String, MsGoodsDoc> ship = new LinkedHashMap<>();
+        for (String e : shipE) for (MsGoodsDoc d : msr.goodsDocsLite(e, from, to)) if (d.applicable() && d.sumTiyin() > 0) ship.put(d.id(), d);
+        List<MsGoodsDoc> rets = new ArrayList<>();
+        for (String e : retE) for (MsGoodsDoc d : msr.goodsDocsLite(e, from, to)) if (d.applicable() && d.sumTiyin() > 0) rets.add(d);
+        Map<Long, String> msOf = new HashMap<>();
+        Map<String, Long> adOf = new HashMap<>();
+        for (AdeskLink l : repo.findByKind(COMMIT))
+            if (AdeskSyncService.linked(l)) { msOf.put(l.getAdeskId(), l.getMsKey()); adOf.put(l.getMsKey(), l.getAdeskId()); }
+        Map<Long, AdCommit> byId = new HashMap<>();
+        goods.forEach(c -> byId.put(c.id(), c));
+        List<String> out = new ArrayList<>();
+        for (java.time.YearMonth m : months) {
+            String mon = m.format(MY);
+            long retSum = 0, extraN = 0, extraS = 0, missN = 0, missS = 0, shiftN = 0, shiftS = 0, amtN = 0, amtS = 0;
+            for (MsGoodsDoc d : rets)
+                if (java.time.YearMonth.from(d.date()).equals(m)) {
+                    retSum += d.sumTiyin();
+                    rows.add(new Object[]{mon, "возврат покупателя", ruDoc(d.entity()), d.number(), d.date().format(DF), som(d.sumTiyin()), "", "", ""});
+                }
+            for (AdCommit c : goods) {
+                String head = AdeskSyncService.goodsHead(c.description());
+                if (c.type() != 2 || head == null || c.date() == null || !java.time.YearMonth.from(c.date()).equals(m)) continue;
+                if (head.startsWith("MS Возврат") || head.startsWith("MS Розничный возврат")) continue;   // qaytarishlar yuqorida
+                long av = AdeskSyncService.tiyin(c.amount());
+                String msKey = msOf.get(c.id());
+                MsGoodsDoc d = msKey == null ? null : ship.get(msKey);
+                if (d == null) {
+                    extraN++; extraS += av;
+                    rows.add(new Object[]{mon, msKey == null ? "Adesk'да ортиқча (боғланмаган)" : "Adesk'да ортиқча (MoySklad'да ўтказилмаган/ўчирилган)",
+                            "", head, "", "", c.id(), c.date().format(DF), som(av)});
+                } else if (java.time.YearMonth.from(d.date()).equals(m) && av != d.sumTiyin()) {
+                    amtN++; amtS += av - d.sumTiyin();
+                    rows.add(new Object[]{mon, "сумма фарқи", ruDoc(d.entity()), d.number(), d.date().format(DF), som(d.sumTiyin()), c.id(), c.date().format(DF), som(av)});
+                }
+            }
+            for (MsGoodsDoc d : ship.values()) {
+                if (!java.time.YearMonth.from(d.date()).equals(m)) continue;
+                Long aid = adOf.get(d.id());
+                AdCommit c = aid == null ? null : byId.get(aid);
+                if (c == null) {
+                    missN++; missS += d.sumTiyin();
+                    rows.add(new Object[]{mon, "MoySklad'да бор, Adesk'да йўқ", ruDoc(d.entity()), d.number(), d.date().format(DF), som(d.sumTiyin()),
+                            aid == null ? "" : aid, "", ""});
+                } else if (c.date() != null && !java.time.YearMonth.from(c.date()).equals(m)) {
+                    shiftN++; shiftS += d.sumTiyin();
+                    rows.add(new Object[]{mon, "Adesk'да бошқа ойда", ruDoc(d.entity()), d.number(), d.date().format(DF), som(d.sumTiyin()), c.id(),
+                            c.date().format(DF), som(AdeskSyncService.tiyin(c.amount()))});
+                }
+            }
+            List<String> parts = new ArrayList<>();
+            if (retSum != 0) parts.add("возвратлар " + fmtTiyin(retSum));
+            if (extraN > 0) parts.add("Adesk'да ортиқча " + extraN + " та " + fmtTiyin(extraS));
+            if (missN > 0) parts.add("Adesk'да йўқ " + missN + " та " + fmtTiyin(missS));
+            if (shiftN > 0) parts.add("бошқа ойда " + shiftN + " та " + fmtTiyin(shiftS));
+            if (amtN > 0) parts.add("сумма фарқи " + amtN + " та " + sign(amtS));
+            out.add("ℹ️ " + mon + " тафсилот: " + (parts.isEmpty() ? "ҳужжатлар тенг — farq MS ҳисоботида (Прибыльность) ёки чакана" : String.join(" · ", parts))
+                    + " (Excel «Выручка тафсилоти»)");
+        }
+        return out;
     }
 
     /** Chakana Выручка'si: retaildemand − retailsalesreturn (o'tkazilganlari). */

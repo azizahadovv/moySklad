@@ -180,7 +180,8 @@ public class AdeskDiffService {
             if (!t.planned()) ads.add(new Ad(t.id(), false, t.income(), Math.abs(t.signedTiyin()), t.date(), nz(t.description()), t.accountId(),
                     nz(t.accountName()), t.transfer(), t.pairedId(), true));
         for (AdCommit c : ad.commitments(from, to))
-            if (c.shipment()) ads.add(new Ad(c.id(), true, c.type() == 1, AdeskSyncService.tiyin(c.amount()), c.date(), nz(c.description()), null, "",
+            if (c.shipment()) ads.add(new Ad(c.id(), true, c.type() == 1 || AdeskSyncService.tiyin(c.amount()) < 0,   // manfiy otgruzka — qaytarish
+                    Math.abs(AdeskSyncService.tiyin(c.amount())), c.date(), nz(c.description()), null, "",
                     false, null, true));
 
         Ctx x = new Ctx();
