@@ -16,7 +16,9 @@ public class AdeskLink {
     public static final String ORG = "ORG", ACCOUNT = "ACCOUNT", CATEGORY = "CATEGORY", CONTRACTOR = "CONTRACTOR",
             EMPLOYEE = "EMPLOYEE", ORGC = "ORGC", PRODUCT = "PRODUCT", MONEY = "MONEY", COMMIT = "COMMIT",
             /** Adesk → MoySklad yozilmagan operatsiya (kalit «ad:<Adesk id>») — ⚠️ Xatolar ro'yxatida sababi bilan ko'rinadi. */
-            ADESK = "ADESK";
+            ADESK = "ADESK",
+            /** B4: MoySklad qoldig'idagi farq (korrektirovka) ↔ Adesk «Корректировка остатков» operatsiyasi (kalit «msadj:&lt;hisob&gt;:&lt;sana&gt;»). */
+            ADJUST = "ADJUST";
     public static final String OK = "OK", ERROR = "ERROR", DELETED = "DELETED", SKIP = "SKIP";
     public static final String FROM_MS = "MS", FROM_AD = "AD";
 
@@ -33,6 +35,10 @@ public class AdeskLink {
     @Builder.Default @Column(nullable = false, length = 12) private String status = OK;
     @Column(columnDefinition = "text") private String error;
     @Builder.Default @Column(nullable = false, length = 4) private String origin = FROM_MS;
+    /** B5 (V48): pul hujjatining oxirgi ko'rilgan MoySklad statyasi (expenseItem id) — o'zgarsa faqat hisobotda ko'rsatiladi. */
+    @Column(name = "ms_cat", length = 64) private String msCat;
+    /** B5 (V48): yaratishda (yoki bog'lashda) Adesk operatsiyasiga qo'yilgan statya — Adesk'da qo'lda o'zgartirilganini sanash uchun. */
+    @Column(name = "ad_cat") private Long adCat;
     @Builder.Default @Column(name = "updated_at", nullable = false) private Instant updatedAt = Instant.now();
 
     public boolean ok() { return OK.equals(status) && adeskId != null; }

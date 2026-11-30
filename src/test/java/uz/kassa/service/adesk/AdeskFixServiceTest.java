@@ -19,6 +19,7 @@ import uz.kassa.repo.McpFixRepo;
 import uz.kassa.service.AuditService;
 import uz.kassa.service.NotifySwitches;
 import uz.kassa.service.adesk.AdeskClient.AdTx;
+import uz.kassa.service.adesk.AdeskClient.AdCommit;
 import uz.kassa.service.adesk.AdeskFixService.FixView;
 import uz.kassa.service.adesk.AdeskMsReader.MsMoneyDoc;
 import uz.kassa.service.moysklad.MoySkladClient;
@@ -84,6 +85,7 @@ class AdeskFixServiceTest {
         when(links.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(users.findById(5L)).thenReturn(Optional.of(admin));
         when(sender.sendId(anyLong(), anyString(), any())).thenReturn(77);
+        when(sender.sendDocumentOk(anyLong(), any(), anyString(), anyString())).thenReturn(true);
         when(runner.requestJob(anyString(), any())).thenAnswer(inv -> {
             inv.<Consumer<AdeskRun>>getArgument(1).accept(new AdeskRun(false, LocalDateTime.now(), new java.util.concurrent.atomic.AtomicBoolean(false)));
             return true;
@@ -384,5 +386,97 @@ class AdeskFixServiceTest {
         svc.requestApply(v.fixId(), P);
         svc.onTelegram(v.fixId(), true, admin, TG, 77);   // sync mock — hech narsa qilmaydi
         assertTrue(svc.status(v.fixId()).result().contains("O'zgarish bo'lmadi"), svc.status(v.fixId()).result());
+    }
+
+    /* ---------- B9 (AUDIT 3.10-3/4/5) ---------- */
+
+    /** 3.10-3: Telegram'da ro'yxat kesilsa — to'liq ro'yxat fayl bilan (✅ hammasini bajaradi, egasi hammasini ko'rgan bo'lsin). */
+    @Test
+    void truncatedPreviewSendsTheFullListAsAFile() throws Exception {
+        StringBuilder ids = new StringBuilder();
+        for (long i = 1; i <= 50; i++) {
+            ids.append(i == 1 ? "" : ",").append(5000 + i);
+            when(ad.transaction(5000 + i)).thenReturn(Optional.of(new AdTx(5000 + i, 1, new BigDecimal("123456.00"), D8, 501L, null, null,
+                    "MS Приходный ордер №" + i + " · " + "izoh ".repeat(15), false, false, "", "", "", null, "acc")));
+        }
+        FixView v = svc.preview("remove_adesk_record", json("{\"transactions\":[" + ids + "]}"), null, P);
+        svc.requestApply(v.fixId(), P);
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        verify(sender).sendId(eq(TG), text.capture(), any());
+        assertTrue(text.getValue().contains("faylda"), text.getValue());
+        ArgumentCaptor<byte[]> file = ArgumentCaptor.forClass(byte[].class);
+        verify(sender).sendDocumentOk(eq(TG), file.capture(), argThat((String n) -> n.endsWith(".txt")), anyString());
+        String all = new String(file.getValue(), java.nio.charset.StandardCharsets.UTF_8);
+        for (long i = 1; i <= 50; i++) assertTrue(all.contains("#" + (5000 + i)), "#" + (5000 + i));
+    }
+
+    @Test
+    void shortPreviewSendsNoFile() throws Exception {
+        trashed633();
+        FixView v = svc.preview("remove_adesk_record", json("{\"transactions\":[147821715]}"), null, P);
+        svc.requestApply(v.fixId(), P);
+        verify(sender, never()).sendDocumentOk(anyLong(), any(), anyString(), anyString());
+    }
+
+    /** To'liq ro'yxat fayli yetmasa — tasdiq so'ralmaydi (✅ egasi ko'rmagan yozuvlarni bajarmasin). */
+    @Test
+    void approvalWaitsForTheFullListFile() throws Exception {
+        StringBuilder ids = new StringBuilder();
+        for (long i = 1; i <= 50; i++) {
+            ids.append(i == 1 ? "" : ",").append(5000 + i);
+            when(ad.transaction(5000 + i)).thenReturn(Optional.of(new AdTx(5000 + i, 1, new BigDecimal("123456.00"), D8, 501L, null, null,
+                    "MS Приходный ордер №" + i + " · " + "izoh ".repeat(15), false, false, "", "", "", null, "acc")));
+        }
+        when(sender.sendDocumentOk(anyLong(), any(), anyString(), anyString())).thenReturn(false);
+        FixView v = svc.preview("remove_adesk_record", json("{\"transactions\":[" + ids + "]}"), null, P);
+        assertThrows(IllegalStateException.class, () -> svc.requestApply(v.fixId(), P));
+        verify(sender, never()).sendId(anyLong(), anyString(), any());
+        assertEquals(McpFix.PREVIEW, svc.status(v.fixId()).status());
+    }
+
+    static AdCommit commit(long id, String amount, String desc) {
+        return new AdCommit(id, 2, new BigDecimal(amount), D8, 900L, desc, true, 967986L);
+    }
+
+    /** 3.10-4: начисление o'chirishda summa/sana/izoh ko'rsatiladi va fingerprint'ga kiradi — preview'dan keyin o'zgarsa bajarilmaydi. */
+    @Test
+    void commitmentRemovalShowsDetailsAndIsFingerprinted() throws Exception {
+        when(ad.commitments(any(), any())).thenReturn(List.of(commit(7001, "100000.00", "MS Отгрузка №5 · izoh")));
+        FixView v = svc.preview("remove_adesk_record", json("{\"commitments\":[7001]}"), null, P);
+        assertTrue(v.changes().get(0).contains("100 000") && v.changes().get(0).contains("08.11.2026") && v.changes().get(0).contains("Отгрузка №5"),
+                v.changes().toString());
+        svc.requestApply(v.fixId(), P);
+        when(ad.commitments(any(), any())).thenReturn(List.of(commit(7001, "250000.00", "MS Отгрузка №5 · izoh")));   // Adesk'da o'zgardi
+        svc.onTelegram(v.fixId(), true, admin, TG, 77);
+        verify(ad, never()).removeCommitment(anyLong());
+        assertEquals(McpFix.FAILED, svc.status(v.fixId()).status());
+    }
+
+    /** 3.10-4: Adesk'da qo'lda kiritilgan, bog'lanmagan начисление MCP orqali o'chirilmaydi. */
+    @Test
+    void manualUnlinkedCommitmentIsRefused() throws Exception {
+        when(ad.commitments(any(), any())).thenReturn(List.of(commit(7002, "5000.00", "Ижара олдиндан")));
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> svc.preview("remove_adesk_record", json("{\"commitments\":[7002]}"), null, P));
+        assertTrue(e.getMessage().contains("qo'lda"), e.getMessage());
+    }
+
+    @Test
+    void unknownCommitmentIsRefused() {
+        when(ad.commitments(any(), any())).thenReturn(List.of());
+        assertThrows(IllegalArgumentException.class, () -> svc.preview("remove_adesk_record", json("{\"commitments\":[7003]}"), null, P));
+    }
+
+    /** 3.10-5: align — entity bog'lanishdagi hujjat turi bilan bir xil va pul hujjati bo'lishi shart (MoySklad PUT yo'liga qo'shiladi). */
+    @Test
+    void alignChecksTheEntity() {
+        money.add(AdeskLink.builder().kind(AdeskLink.MONEY).msKey("m1").adeskId(143916286L).msType("paymentout").origin(AdeskLink.FROM_AD)
+                .status(AdeskLink.OK).build());
+        for (String bad : new String[]{"paymentin", "../organization", "demand"}) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> svc.preview("align", json("{\"entity\":\"" + bad + "\",\"msId\":\"m1\",\"direction\":\"adesk_to_ms\"}"), null, P), bad);
+            assertTrue(e.getMessage().contains("entity"), e.getMessage());
+        }
+        verifyNoInteractions(msr);
     }
 }

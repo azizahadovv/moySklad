@@ -251,7 +251,8 @@ class AdeskReverseServiceTest {
         AdeskLink l = adLink("m1", 555, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(old));
         svc.syncEdits(r, List.of(now), TODAY.minusDays(7), TODAY);
         verify(ms).trashEntity("cashout", "m1");
-        verify(ms, never()).putEntity(anyString(), anyString());
+        // joyida tahrir yo'q; yagona PUT — korzinadan oldin «adesk:555» kodini bo'shatish (2026-11-29: yangisi shu kod bilan yoziladi)
+        verify(ms, never()).putEntity(anyString(), argThat(b -> !b.contains("\"externalCode\":\"adesk:555~")));
         assertEquals(AdeskLink.DELETED, l.getStatus());
     }
 
@@ -346,6 +347,230 @@ class AdeskReverseServiceTest {
         assertEquals(AdeskReverseService.fp(newOut), lo.getHash(), "keyingi syncEdits uni «tahrirlangan» deb ko'rmaydi");
         assertEquals(1, r.get("ad.restored"));
         verify(ms, never()).trashEntity(anyString(), anyString());
+    }
+
+    /* ---- B6.1 (E5): Adesk'da kiritilgan perevod (manba — Adesk) MoySklad'da o'zgartirilsa — MoySklad Adesk bo'yicha qaytariladi ---- */
+
+    AdeskRun fullRun(List<AdeskMsReader.MsMoneyDoc> msDocs) {
+        AdeskRun f = new AdeskRun(true, LocalDateTime.of(2026, 10, 9, 21, 0), new AtomicBoolean(false));
+        f.orgs = r.orgs;
+        f.expenseItems = r.expenseItems;
+        f.accountByAd.putAll(r.accountByAd);
+        f.putLinks(AdeskLink.MONEY, L);
+        f.allMoney = msDocs;
+        return f;
+    }
+
+    static AdeskMsReader.MsMoneyDoc msLeg(String id, String entity, LocalDate date, long tiyin, String org, String accKey, String agent, String expense) {
+        return new AdeskMsReader.MsMoneyDoc(id, entity, "N" + id, date, date.atTime(10, 0), tiyin, tiyin, "", 1, org, accKey, agent, "organization",
+                expense, "[Adesk #" + id + "] Перемещение", "Перемещение собственных средств", true);
+    }
+
+    @Test
+    void adeskTransferMovedInMoySkladIsRestoredFromAdesk() {
+        AdTx out = leg(601, 2, "100000.00", 502, 602, "1"), in = leg(602, 1, "100000.00", 503, 601, "1");
+        AdeskLink lo = adLink("mo", 601, "paymentout", ORG + ":acc-1", -100_000_00, AdeskReverseService.fp(out));
+        AdeskLink li = adLink("mi", 602, "paymentin", ORG2 + ":acc-2", 100_000_00, AdeskReverseService.fp(in));
+        lo.setDocDate(D6); li.setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msLeg("mo", "paymentout", D6.minusDays(1), 100_000_00, ORG, ORG + ":acc-1", ORG2, "ei-tr"),
+                msLeg("mi", "paymentin", D6.minusDays(1), 100_000_00, ORG2, ORG2 + ":acc-2", ORG, "")));   // MoySklad'da 05.10 ga surilgan
+        svc.syncEdits(f, List.of(out, in), TODAY.minusDays(7), TODAY);
+        ArgumentCaptor<String> bo = ArgumentCaptor.forClass(String.class), bi = ArgumentCaptor.forClass(String.class);
+        verify(ms).putEntity(eq("entity/paymentout/mo"), bo.capture());
+        verify(ms).putEntity(eq("entity/paymentin/mi"), bi.capture());
+        assertTrue(bo.getValue().contains("\"moment\":\"2026-10-06 10:00:00\""), bo.getValue());
+        assertTrue(bi.getValue().contains("\"moment\":\"2026-10-06 10:00:00\""), bi.getValue());
+        assertEquals(1, f.get("tr.msFixed"));
+    }
+
+    @Test
+    void adeskTransferAmountChangedInMoySkladIsRestoredFromAdesk() {
+        AdTx out = leg(601, 2, "100000.00", 502, 602, "1"), in = leg(602, 1, "100000.00", 503, 601, "1");
+        AdeskLink lo = adLink("mo", 601, "paymentout", ORG + ":acc-1", -100_000_00, AdeskReverseService.fp(out));
+        AdeskLink li = adLink("mi", 602, "paymentin", ORG2 + ":acc-2", 100_000_00, AdeskReverseService.fp(in));
+        lo.setDocDate(D6); li.setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msLeg("mo", "paymentout", D6, 90_000_00, ORG, ORG + ":acc-1", ORG2, "ei-tr"),
+                msLeg("mi", "paymentin", D6, 100_000_00, ORG2, ORG2 + ":acc-2", ORG, "")));
+        svc.syncEdits(f, List.of(out, in), TODAY.minusDays(7), TODAY);
+        ArgumentCaptor<String> bo = ArgumentCaptor.forClass(String.class);
+        verify(ms).putEntity(eq("entity/paymentout/mo"), bo.capture());
+        assertTrue(bo.getValue().contains("\"sum\":10000000"), bo.getValue());
+    }
+
+    @Test
+    void adeskTransferAccountChangedInMoySkladIsRestoredFromAdesk() {
+        AdTx out = leg(601, 2, "100000.00", 502, 602, "1"), in = leg(602, 1, "100000.00", 503, 601, "1");
+        AdeskLink lo = adLink("mo", 601, "paymentout", ORG + ":acc-1", -100_000_00, AdeskReverseService.fp(out));
+        AdeskLink li = adLink("mi", 602, "paymentin", ORG2 + ":acc-2", 100_000_00, AdeskReverseService.fp(in));
+        lo.setDocDate(D6); li.setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msLeg("mo", "paymentout", D6, 100_000_00, ORG, ORG + ":acc-9", ORG2, "ei-tr"),   // MoySklad'da boshqa hisob
+                msLeg("mi", "paymentin", D6, 100_000_00, ORG2, ORG2 + ":acc-2", ORG, "")));
+        svc.syncEdits(f, List.of(out, in), TODAY.minusDays(7), TODAY);
+        ArgumentCaptor<String> bo = ArgumentCaptor.forClass(String.class);
+        verify(ms).putEntity(eq("entity/paymentout/mo"), bo.capture());
+        assertTrue(bo.getValue().contains("organization/" + ORG + "/accounts/acc-1"), bo.getValue());
+        assertTrue(f.notes.stream().anyMatch(n -> n.contains("Nmo") && n.contains("hisob")), f.notes.toString());
+    }
+
+    /* ---- 2026-11-29 user (B6 javobi 2): qoida hamma uchun — Adesk'da kiritilgan ODDIY operatsiya MS'da o'zgartirilsa ham Adesk bo'yicha ---- */
+
+    static AdeskMsReader.MsMoneyDoc msOp(String id, LocalDate date, long tiyin, String accKey) {
+        return new AdeskMsReader.MsMoneyDoc(id, "cashout", "N" + id, date, date.atTime(10, 0), tiyin, tiyin, "", 1, ORG, accKey, "cp-1",
+                "counterparty", "ei-pr", "[Adesk #555] non", "", true);
+    }
+
+    static AdTx op(String amount, LocalDate date) {
+        return new AdTx(555, 2, new BigDecimal(amount), date, 501L, null, null, "non", false, false, "", "", "", null, "acc");
+    }
+
+    @Test
+    void adeskOperationAmountChangedInMoySkladIsRestoredFromAdesk() {
+        AdTx t = op("10000.00", D6);
+        adLink("m1", 555, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msOp("m1", D6, 12_000_00, ORG + ":CASH")));
+        svc.syncEdits(f, List.of(t), TODAY.minusDays(7), TODAY);
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        verify(ms).putEntity(eq("entity/cashout/m1"), body.capture());
+        assertTrue(body.getValue().contains("\"sum\":1000000"), body.getValue());
+        assertEquals(1, f.get("ad.msFixed"));
+        assertTrue(f.notes.stream().anyMatch(n -> n.contains("Nm1") && n.contains("summa")), f.notes.toString());
+    }
+
+    @Test
+    void adeskOperationDateChangedInMoySkladIsRestoredFromAdesk() {
+        AdTx t = op("10000.00", D6);
+        adLink("m1", 555, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msOp("m1", D6.minusDays(2), 10_000_00, ORG + ":CASH")));
+        svc.syncEdits(f, List.of(t), TODAY.minusDays(7), TODAY);
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        verify(ms).putEntity(eq("entity/cashout/m1"), body.capture());
+        assertTrue(body.getValue().contains("\"moment\":\"2026-10-06 10:00:00\""), body.getValue());
+    }
+
+    /** Hisob MoySklad'da boshqasiga o'zgartirilgan — PUT Adesk'dagi hisobni qaytaradi (aks holda har kecha qaytarilaverardi). */
+    @Test
+    void adeskOperationAccountChangedInMoySkladIsRestoredFromAdesk() {
+        AdTx t = new AdTx(556, 2, new BigDecimal("10000.00"), D6, 502L, null, null, "non", false, false, "", "", "", null, "acc");
+        adLink("m2", 556, "paymentout", ORG + ":acc-1", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+        AdeskRun f = fullRun(List.of(new AdeskMsReader.MsMoneyDoc("m2", "paymentout", "Nm2", D6, D6.atTime(10, 0), 10_000_00, 10_000_00, "", 1,
+                ORG, ORG + ":acc-9", "cp-1", "counterparty", "ei-pr", "[Adesk #556] non", "", true)));
+        stubPosts();
+        svc.syncEdits(f, List.of(t), TODAY.minusDays(7), TODAY);
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        verify(ms).putEntity(eq("entity/paymentout/m2"), body.capture());
+        assertTrue(body.getValue().contains("organization/" + ORG + "/accounts/acc-1"), body.getValue());
+        assertEquals(1, f.get("ad.msFixed"));
+    }
+
+    /** B8: qaytarilgan hujjat — o'zgartirgan xodimga «bu hujjat Adesk'da kiritilgan, o'zgarishni Adesk'da qiling» uchun voqea. */
+    @Test
+    void restoredAdeskOperationIsQueuedForTheEmployee() {
+        AdTx t = op("10000.00", D6);
+        adLink("m1", 555, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msOp("m1", D6, 12_000_00, ORG + ":CASH")));
+        svc.syncEdits(f, List.of(t), TODAY.minusDays(7), TODAY);
+        assertEquals(1, f.staffEvents.size());
+        StaffIssue e = f.staffEvents.get(0);
+        assertEquals(StaffIssue.AD_IN_MS, e.type());
+        assertEquals("cashout", e.entity());
+        assertEquals("m1", e.msId());
+        assertTrue(e.adOrigin());
+        assertTrue(e.what().contains("сумма 12 000 → 10 000"), e.what());
+        assertTrue(e.todo().contains("Adesk'да киритилган") && e.todo().contains("Adesk'да қилинг"), e.todo());
+    }
+
+    @Test
+    void adeskOperationEqualInBothSystemsIsLeftAlone() {
+        AdTx t = op("10000.00", D6);
+        adLink("m1", 555, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+        svc.syncEdits(fullRun(List.of(msOp("m1", D6, 10_000_00, ORG + ":CASH"))), List.of(t), TODAY.minusDays(7), TODAY);
+        verify(ms, never()).putEntity(anyString(), anyString());
+    }
+
+    /** Tezkor (inkremental) yurishda MoySklad holati o'qilmaydi — faqat Adesk tahrirlari, avvalgidek. */
+    @Test
+    void quickRunDoesNotCompareWithMoySklad() {
+        AdTx t = op("10000.00", D6);
+        adLink("m1", 555, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+        r.allMoney = List.of(msOp("m1", D6, 12_000_00, ORG + ":CASH"));
+        svc.syncEdits(r, List.of(t), TODAY.minusDays(7), TODAY);
+        verify(ms, never()).putEntity(anyString(), anyString());
+    }
+
+    /* ---- 2026-11-30 user: MoySklad'ni ommaviy qayta yozish — >3% va kamida 5 ta bo'lsa Telegram tasdig'igacha hech narsa yozilmaydi ---- */
+
+    List<AdTx> driftedOps(int n, List<AdeskMsReader.MsMoneyDoc> msDocs) {
+        List<AdTx> txs = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            AdTx t = new AdTx(700 + i, 2, new BigDecimal("10000.00"), D6, 501L, null, null, "non " + i, false, false, "", "", "", null, "Касса");
+            adLink("m" + i, 700 + i, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(t)).setDocDate(D6);
+            msDocs.add(msOp("m" + i, D6, 12_000_00, ORG + ":CASH"));
+            txs.add(t);
+        }
+        return txs;
+    }
+
+    @Test
+    void massRewriteOfMoySkladWaitsForApproval() {
+        List<AdeskMsReader.MsMoneyDoc> msDocs = new ArrayList<>();
+        List<AdTx> txs = driftedOps(6, msDocs);
+        AdeskRun f = fullRun(msDocs);
+        svc.syncEdits(f, txs, TODAY.minusDays(7), TODAY);
+        verify(ms, never()).putEntity(anyString(), anyString());
+        assertEquals(6, f.msFixPending.size());
+        AdeskRun.MsFix first = f.msFixPending.get(0);
+        assertEquals("Nm0", first.number());
+        assertTrue(first.changes().contains("summa 12 000 → 10 000"), first.changes().toString());
+        assertTrue(f.notes.stream().anyMatch(n -> n.contains("tasdiq")), f.notes.toString());
+    }
+
+    @Test
+    void approvedMassRewriteIsWrittenAndApprovalUsedOnce() {
+        when(cfg.get(AdeskSyncService.MASS_OK + AdeskReverseService.MS_FIX)).thenReturn(Optional.of("6|" + System.currentTimeMillis()));
+        List<AdeskMsReader.MsMoneyDoc> msDocs = new ArrayList<>();
+        List<AdTx> txs = driftedOps(6, msDocs);
+        AdeskRun f = fullRun(msDocs);
+        svc.syncEdits(f, txs, TODAY.minusDays(7), TODAY);
+        verify(ms, times(6)).putEntity(anyString(), anyString());
+        verify(cfg).set(AdeskSyncService.MASS_OK + AdeskReverseService.MS_FIX, "");
+        assertTrue(f.msFixPending.isEmpty());
+        assertEquals(6, f.get("ad.msFixed"));
+    }
+
+    @Test
+    void approvalForFewerDocumentsDoesNotCoverMore() {
+        when(cfg.get(AdeskSyncService.MASS_OK + AdeskReverseService.MS_FIX)).thenReturn(Optional.of("5|" + System.currentTimeMillis()));
+        List<AdeskMsReader.MsMoneyDoc> msDocs = new ArrayList<>();
+        List<AdTx> txs = driftedOps(6, msDocs);
+        svc.syncEdits(fullRun(msDocs), txs, TODAY.minusDays(7), TODAY);
+        verify(ms, never()).putEntity(anyString(), anyString());
+    }
+
+    /** Adesk'dagi tahrir (manba o'zi o'zgargan) — avvalgidek darhol MoySklad'ga; chegara faqat MoySklad tomonini qaytarishga. */
+    @Test
+    void adeskSideEditsAreNotHeld() {
+        List<AdTx> txs = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            AdTx old = new AdTx(700 + i, 2, new BigDecimal("10000.00"), D6, 501L, null, null, "non", false, false, "", "", "", null, "Касса");
+            AdTx now = new AdTx(700 + i, 2, new BigDecimal("15000.00"), D6, 501L, null, null, "non", false, false, "", "", "", null, "Касса");
+            adLink("m" + i, 700 + i, "cashout", ORG + ":CASH", -10_000_00, AdeskReverseService.fp(old)).setDocDate(D6);
+            txs.add(now);
+        }
+        AdeskRun f = fullRun(List.of());
+        svc.syncEdits(f, txs, TODAY.minusDays(7), TODAY);
+        verify(ms, times(6)).putEntity(anyString(), anyString());
+        assertTrue(f.msFixPending.isEmpty());
+    }
+
+    @Test
+    void adeskTransferEqualInBothSystemsIsLeftAlone() {
+        AdTx out = leg(601, 2, "100000.00", 502, 602, "1"), in = leg(602, 1, "100000.00", 503, 601, "1");
+        adLink("mo", 601, "paymentout", ORG + ":acc-1", -100_000_00, AdeskReverseService.fp(out)).setDocDate(D6);
+        adLink("mi", 602, "paymentin", ORG2 + ":acc-2", 100_000_00, AdeskReverseService.fp(in)).setDocDate(D6);
+        AdeskRun f = fullRun(List.of(msLeg("mo", "paymentout", D6, 100_000_00, ORG, ORG + ":acc-1", ORG2, "ei-tr"),
+                msLeg("mi", "paymentin", D6, 100_000_00, ORG2, ORG2 + ":acc-2", ORG, "")));
+        svc.syncEdits(f, List.of(out, in), TODAY.minusDays(7), TODAY);
+        verify(ms, never()).putEntity(anyString(), anyString());
     }
 
     /** Oldingi urinish perevodni yaratib, legini topa olmagan bo'lsa — qayta yaratilmaydi, mavjudi bog'lanadi. */

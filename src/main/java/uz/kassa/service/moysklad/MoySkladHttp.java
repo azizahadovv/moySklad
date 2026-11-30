@@ -36,6 +36,30 @@ public class MoySkladHttp {
     /** Joriy token keshi (settings o'zgarganda null qilinadi). */
     private volatile String cachedToken = null;
 
+    /** 401/403 va undan keyingi tiklanish hodisalari ({@link MsAuthMonitor}). Konstruktorda emas — eski testlar o'zgarmasin. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.context.ApplicationEventPublisher events;
+    /**
+     * Hozir yiqilib turgan joylar: 401 — butun token ({@link #TOKEN_KEY}, istalgan 200 tiklaydi); 403 — bo'lim («entity/retaildemand»,
+     * faqat shu bo'limning 200 javobi tiklaydi). To'plam bo'shaganda bitta «tiklandi» hodisasi — boshqa bo'limning 200 javobi
+     * yiqilgan bo'lim turganda soxta «✅» bermasin.
+     */
+    private final java.util.Set<String> failing = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    static final String TOKEN_KEY = "*token*";
+    private static final java.util.regex.Pattern ENDPOINT = java.util.regex.Pattern.compile("(entity|report)/[^/?#]+");
+
+    /** «https://…/entity/retaildemand?limit=100» → «entity/retaildemand». */
+    static String endpoint(String url) {
+        java.util.regex.Matcher m = ENDPOINT.matcher(url == null ? "" : url);
+        return m.find() ? m.group() : String.valueOf(url);
+    }
+
+    private void publish(MsAuthEvent e) {
+        if (events == null) return;
+        try { events.publishEvent(e); }
+        catch (Exception ex) { log.warn("MoySklad ruxsat hodisasi yuborilmadi: {}", ex.toString()); }   // xabar xatosi so'rovni buzmasin
+    }
+
     /** Oxirgi 401/403 (huquq yetmagan) javob vaqti va URL — sinxron ogohlantirishi uchun (M4). */
     private volatile long last403At = 0;
     private volatile String last403Url = "";
@@ -128,7 +152,7 @@ public class MoySkladHttp {
                     + "?limit=100&offset=" + (page * 100)
                     + "&order=updated,asc&filter=" + filter + extraQuery;
             JsonNode root = getJson(url);
-            if (root == null) break;
+            if (root == null) throw new IllegalStateException("MoySklad javobi bo'sh: " + entity);   // «bo'sh ro'yxat» emas (B1)
             JsonNode rws = root.path("rows");
             for (JsonNode r : rws) out.add(r);
             if (rws.size() < 100) break;
@@ -149,7 +173,7 @@ public class MoySkladHttp {
                     + "/entity/" + entity
                     + "?limit=100&offset=" + (page * 100) + extraQuery;
             JsonNode root = getJson(url);
-            if (root == null) break;
+            if (root == null) throw new IllegalStateException("MoySklad javobi bo'sh: " + entity);   // «bo'sh ro'yxat» emas (B1)
             JsonNode rws = root.path("rows");
             for (JsonNode r : rws) out.add(r);
             if (rws.size() < 100) break;
@@ -160,8 +184,8 @@ public class MoySkladHttp {
 
 
     /**
-     * Bitta GET so'rov. 401/403 (huquq yo'q — doimiy) -> null, entity bo'sh deb qaraladi.
-     * Boshqa xatolar (429/5xx/tarmoq) -> exception: sync watermark'ni surmasligi kerak,
+     * Bitta GET so'rov. 401/403 -> {@link MsAuthException} (B1: oldin null qaytib, ro'yxat «bo'sh» ko'rinardi va kursorlar
+     * surilardi). Boshqa xatolar (429/5xx/tarmoq) -> exception: sync watermark'ni surmasligi kerak,
      * aks holda o'qilmagan hujjatlar butunlay yo'qoladi.
      */
     JsonNode getJson(String url) {
@@ -169,7 +193,7 @@ public class MoySkladHttp {
     }
 
 
-    /** GET; 404 (obyekt o'chirilgan) -> null. 401/403 -> null (last403 belgilanadi). Boshqa xato -> exception. */
+    /** GET; 404 (obyekt o'chirilgan) -> null. 401/403 -> MsAuthException (last403 belgilanadi). Boshqa xato -> exception. */
     JsonNode getJsonOr404(String url) {
         return request(url, null, true);
     }
@@ -270,15 +294,23 @@ public class MoySkladHttp {
             }
             String body = decodeBody(resp);
             if (resp.statusCode() == 401 || resp.statusCode() == 403) {
-                log.warn("MoySklad ruxsat yo'q -> HTTP {} ({})", resp.statusCode(), url);
+                // B1 (E1): null emas — «bo'sh ro'yxat» kursorlarni surib hujjatlarni yo'qotardi (28.11 09:51 dan)
+                if (uz.kassa.service.LogThrottle.allow("ms.auth." + resp.statusCode(), 600_000L))
+                    log.warn("MoySklad ruxsat yo'q -> HTTP {} ({})", resp.statusCode(), url);
                 last403At = System.currentTimeMillis();
                 last403Url = url;
-                return null;
+                failing.add(resp.statusCode() == 401 ? TOKEN_KEY : endpoint(url));
+                publish(new MsAuthEvent(false, resp.statusCode(), url));
+                throw new MsAuthException(resp.statusCode(), url);
             }
             if (nullOn404 && resp.statusCode() == 404) return null;
             if (resp.statusCode() != 200)
                 throw new IllegalStateException("MoySklad HTTP " + resp.statusCode() + ": "
                         + (body.length() > 200 ? body.substring(0, 200) : body));
+            if (!failing.isEmpty()) {   // faqat tiklangan paytda bitta hodisa — har so'rovga emas
+                boolean changed = failing.remove(TOKEN_KEY) | failing.remove(endpoint(url));
+                if (changed && failing.isEmpty()) publish(new MsAuthEvent(true, 200, url));
+            }
             return body.isBlank() ? om.createObjectNode() : om.readTree(body);   // korzinaga o'tkazish — bo'sh javob
         } catch (IllegalStateException e) {
             throw e;

@@ -45,6 +45,9 @@ public class AdeskHttp {
             super(msg);
             this.http = http; this.code = code; this.fatal = fatal;
         }
+        /** B2.1: bu nusxa Adesk'ni boshqarmaydi (ADESK_HOST) — so'rov yuborilmadi; SuperAdmin'ga «xato» xabari ketmaydi. */
+        public static final int HOST_GUARD = -7;
+        public boolean hostGuard() { return code == HOST_GUARD; }
     }
 
     /* -------------------- v1 -------------------- */
@@ -70,7 +73,10 @@ public class AdeskHttp {
 
     /* -------------------- v2 -------------------- */
 
-    public JsonNode postJson(String path, Object body) {
+    public JsonNode postJson(String path, Object body) { return postJson(path, body, true); }
+
+    /** idempotent=false — yaratish (transactions/create): faqat 429 da qayta yuboriladi, timeout/5xx da emas (B2.5). */
+    public JsonNode postJson(String path, Object body, boolean idempotent) {
         String url = cfg.baseUrl() + "/v2/" + path;
         String json;
         try { json = body instanceof String s ? s : om.writeValueAsString(body); }
@@ -79,11 +85,13 @@ public class AdeskHttp {
                 .header("Content-Type", "application/json")
                 .header("X-API-Token", token())
                 .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
-        return send(b, url);
+        return send(b, url, idempotent);
     }
 
     /** Tokenni tekshirish: yuridik shaxslar ro'yxati 200 + success qaytarsa — yaroqli. Xato matni yoki null. */
     public String test(String token) {
+        String guard = cfg.hostGuard();
+        if (guard != null) return guard;   // B2.1: boshqa mashinadan Adesk'ka umuman so'rov ketmaydi
         try {
             String url = cfg.baseUrl() + "/v1/legal-entities?api_token=" + enc(token);
             HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build(),
@@ -119,6 +127,8 @@ public class AdeskHttp {
     private JsonNode send(HttpRequest.Builder b, String url) { return send(b, url, true); }
 
     private JsonNode send(HttpRequest.Builder b, String url, boolean idempotent) {
+        String guard = cfg.hostGuard();   // B2.1: ADESK_HOST mos kelmasa — hech qanday so'rov (o'qish ham) ketmaydi
+        if (guard != null) throw new AdeskException(0, AdeskException.HOST_GUARD, guard, true);
         b.header("Accept", "application/json").timeout(Duration.ofSeconds(90));
         HttpRequest req = b.build();
         String shown = url.replaceAll("api_token=[^&]*", "api_token=***");

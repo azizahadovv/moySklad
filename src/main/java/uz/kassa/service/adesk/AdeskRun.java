@@ -39,6 +39,15 @@ public class AdeskRun {
     public final Map<Long, String> accountByAd = new HashMap<>();    // bank account → kalit
     public final Map<String, Long> catIn = new HashMap<>();          // statya nomi → id (kirim)
     public final Map<String, Long> catOut = new HashMap<>();         // statya nomi → id (chiqim)
+    /** B5: adesk_cat_map — MoySklad statyasi (expenseItem id) → Adesk statyasi id; faqat yaratishda ishlatiladi. */
+    public final Map<String, Long> catTable = new HashMap<>();
+    /** B7: «Розничный покупатель» Adesk id (yurish ichida bir marta aniqlanadi). */
+    public Long retailBuyer;
+    /** 2026-11-30: MoySklad'da o'zgargan Adesk-manbali hujjat — ommaviy bo'lsa tasdiq kutadi (raqam, hujjat turi, «eski → yangi»). */
+    public record MsFix(String number, String document, List<String> changes) {}
+    public final List<MsFix> msFixPending = Collections.synchronizedList(new ArrayList<>());
+    /** B8: yurishda yuz bergan xodim xatosi voqealari — AdeskRunner kunlik hisobotgacha navbatga (adesk.staffQueue) yozadi. */
+    public final List<StaffIssue> staffEvents = Collections.synchronizedList(new ArrayList<>());
     public Long stockLe;
     /** Operatsiyalar yoziladigan Adesk proyekti (null — proyektsiz). */
     public Long projectId;
@@ -55,6 +64,21 @@ public class AdeskRun {
     public final List<String> notes = Collections.synchronizedList(new ArrayList<>());
     public volatile String fatal;
     public volatile boolean staleDb;
+    /** MoySklad 403 bergan bo'limlar (cashin, demand, counterparty …): faqat ular to'xtadi, kursori joyida, bog'lanishlari o'chirilmaydi. */
+    public final Set<String> forbidden = ConcurrentHashMap.newKeySet();
+    /** Pul hujjatlari to'liq o'qilmadi (403) — boshlang'ich qoldiq hisoblanmaydi, Adesk'dagi qiymat o'zgartirilmaydi. */
+    public volatile boolean openingsBlocked;
+    /** B2.7: chegaradan ko'p o'chirish — bajarilmadi, tasdiq kerak: kind (MONEY/COMMIT) → {rejadagi soni, chegara}. */
+    public final Map<String, int[]> massDelete = new ConcurrentHashMap<>();
+    /** B4: qoldiq va hujjatlar bir suratda o'qildi (o'qish davomida pul harakati bo'lmadi) — korrektirovka faqat shunda yoziladi. */
+    public volatile boolean snapshotStable;
+    /** B4: shu yurishda Adesk'ka yozilgan YANGI korrektirovkalar (SuperAdmin'ga aytiladi; tiklanganlar emas). */
+    public record AdjNote(String account, java.time.LocalDate date, long signedTiyin, String number) {}
+    public final List<AdjNote> adjustmentsWritten = Collections.synchronizedList(new ArrayList<>());
+    /** B3: kunlik solishtirish hisoboti haqiqatan yuborildi (REPORT_SENT faqat shunda yoziladi). */
+    public volatile boolean reportSent;
+    /** Shu yurishda ishlatilgan ommaviy o'chirish tasdiqlari (kind). */
+    public final Set<String> approvalsUsed = ConcurrentHashMap.newKeySet();
 
     public AdeskRun(boolean full, LocalDateTime startedAt, AtomicBoolean stop) {
         this.full = full;

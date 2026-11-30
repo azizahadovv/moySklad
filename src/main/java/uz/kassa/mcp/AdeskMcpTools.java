@@ -33,7 +33,8 @@ public class AdeskMcpTools {
     private static final int MAX_ROWS = 100;
     private static final Map<String, String> RU = new LinkedHashMap<>();
     static {
-        for (String e : List.of("cashin", "cashout", "paymentin", "paymentout", "demand", "supply", "salesreturn", "purchasereturn"))
+        for (String e : List.of("cashin", "cashout", "paymentin", "paymentout", "demand", "supply", "salesreturn", "purchasereturn",
+                "retaildemand", "retailsalesreturn"))
             RU.put(e, AdeskSyncService.ruName(e));
     }
 
@@ -214,7 +215,9 @@ public class AdeskMcpTools {
             if (found.isEmpty()) {
                 String type = null, num = ref;
                 for (var e : RU.entrySet()) if (ref.startsWith(e.getValue())) { type = e.getKey(); num = ref.substring(e.getValue().length()).trim(); }
-                for (String e : type != null ? List.of(type) : new ArrayList<>(RU.keySet()))
+                List<String> scan = new ArrayList<>(RU.keySet());
+                if (!cfg.retail()) scan.removeAll(AdeskMsReader.RETAIL_ENTITIES.keySet());   // B7: chakana o'chiq — so'ralmaydi (403 bo'lishi mumkin)
+                for (String e : type != null ? List.of(type) : scan)
                     for (MsDocRef d : msr.findByNumber(e, num.replaceFirst("^№", ""))) found.add(new String[]{d.entity(), d.id()});
             }
             ObjectNode r = om.createObjectNode();

@@ -255,4 +255,27 @@ class AdeskDiffServiceTest {
         assertTrue(r.diffs().get(44).cause().contains("tekshirilmadi"), r.diffs().get(44).cause());
         assertEquals("manual", r.diffs().get(44).fixAction());
     }
+
+    /** B7: adesk.retail yoqiq — chakana savdo ham solishtiriladi (Adesk'da yo'q bo'lsa «MoySklad'da bor»). O'chiq — o'qilmaydi. */
+    @Test
+    void retailDocumentsAreComparedOnlyWhenRetailIsOn() {
+        goods.put("retaildemand", List.of(new MsGoodsDoc("rd-1", "retaildemand", "00001", LocalDate.of(2026, 11, 2), 50_000_00L, ORG, "cp-x",
+                "counterparty", "", true, List.of())));
+        assertEquals(List.of(), svc.compute(FROM, TO).diffs(), "o'chiq — chakana o'qilmaydi");
+        verify(msr, never()).goodsDocsLite(eq("retaildemand"), any(), any());
+        when(cfg.retail()).thenReturn(true);
+        Diff x = only(svc.compute(FROM, TO));
+        assertEquals(DiffKind.MS_ONLY, x.kind());
+        assertEquals("retaildemand", x.entity());
+    }
+
+    /** «Розница» huquqi yo'q (403) — farqlar hisoboti yiqilmaydi, qolgan hujjatlar solishtiriladi. */
+    @Test
+    void forbiddenRetailIsSkippedInDiff() {
+        when(cfg.retail()).thenReturn(true);
+        when(msr.goodsDocsLite(eq("retaildemand"), any(), any())).thenThrow(new uz.kassa.service.moysklad.MsAuthException(403, "https://ms/entity/retaildemand"));
+        DiffReport r = svc.compute(FROM, TO);
+        assertEquals(List.of(), r.diffs());
+        assertTrue(r.notTransferredByRule().keySet().stream().anyMatch(k -> k.contains("403")), r.notTransferredByRule().toString());
+    }
 }

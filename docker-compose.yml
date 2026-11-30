@@ -28,6 +28,8 @@ services:
     volumes:
       - applogs:/app/logs
       - tgsessions:/sessions
+      # 📒 Adesk yagona nusxa (B2.1): host mashina nomi — .env ADESK_HOST bilan solishtiriladi; mos kelmasa Adesk o'chiq
+      - /etc/hostname:/etc/host_hostname:ro
     depends_on:
       db:
         condition: service_healthy

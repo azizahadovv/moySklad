@@ -40,6 +40,10 @@ public class AppProps {
     @Getter @Setter public static class Adesk {
         private String token = "";
         private String baseUrl = "https://api.adesk.ru";
+        /** B2.1: Adesk'ni boshqaradigan yagona server nomi (.env ADESK_HOST). Bo'sh yoki boshqa mashina — Adesk ishlamaydi. */
+        private String host = "";
+        /** Host mashinaning nomi o'qiladigan fayl (docker-compose: /etc/hostname → /etc/host_hostname, faqat o'qish). */
+        private String hostFile = "/etc/host_hostname";
     }
 
     @Getter @Setter public static class Bot {

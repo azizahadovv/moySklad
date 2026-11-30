@@ -38,6 +38,12 @@ public class AdeskConfig {
      * qilish (1 — yoqiq). Standart: O'CHIQ — user talabi (2026-10-09): mavjud raqam/hujjat/hisobot o'zidan o'zgarmasin.
      */
     public static final String TR_CONVERT = "adesk.trConvert";
+    /** B7 (E8): chakana savdo (retaildemand / retailsalesreturn) Adesk majburiyatlariga. Standart o'chiq. */
+    public static final String RETAIL = "adesk.retail";
+    /** B8: xodim xatosi voqealari navbati (kunlik hisobotda yuboriladi) va oxirgi yuborilgan kun. */
+    public static final String STAFF_QUEUE = "adesk.staffQueue", STAFF_SENT = "adesk.staffSent";
+    /** B7: bot yaratgan/topgan Adesk «Розничный покупатель» kontragenti id (MoySklad'da shu nomli kontragent bog'lanmagan bo'lsa). */
+    public static final String RETAIL_BUYER = "adesk.retailBuyer";
     /** Hisoblar bog'lash jadvali (JSON {msKey: adeskId, 0 — yangi yaratiladi}) va uning tasdiqlangani (1). */
     /** Adesk «проект» (operatsiyalar shu proyektga yoziladi; nom bo'yicha topiladi). «-» — proyektsiz. */
     public static final String PROJECT = "adesk.project";
@@ -62,6 +68,47 @@ public class AdeskConfig {
     /** Inkremental kursorlar: adesk.cur.<tur> (bot vaqti, ISO). */
     public static final String CURSOR    = "adesk.cur.";
     public static final String FENCE_OFF = "adesk.fenceOff";
+    /**
+     * B3 (E12): yurish holati «RUNNING|vaqt» (boshida), «OK|vaqt» (muvaffaqiyat), «FAILED|vaqt» (xato) yoki «STOPPED|vaqt» (⏹).
+     * Bot yonganda RUNNING qolgan bo'lsa — yurish server o'chishi bilan uzilgan: darhol to'liq sinxron (catch-up).
+     */
+    public static final String RUN_STATE = "adesk.run.state";
+    /** Oxirgi muvaffaqiyatli TO'LIQ sinxron vaqti (ISO, bot vaqti): 24 soatdan eski bo'lsa bot yonganda to'liq sinxron. */
+    public static final String LAST_FULL_OK = "adesk.lastFullOk";
+    /** Yurituvchining «tirik» belgisi (ISO, 5 daqiqada bir): server qancha o'chiq bo'lganini bilish uchun. */
+    public static final String HEARTBEAT = "adesk.heartbeat";
+    /**
+     * B4 (E2): boshlang'ich qoldiq muzlatilgan (1): openings() qayta hisoblamaydi — qiymatlar adesk_link (ACCOUNT) hash'ida;
+     * har to'liq sinxronda MoySklad qoldig'idagi farq «Корректировка остатков» operatsiyasi bo'lib yoziladi.
+     */
+    public static final String OPENING_FROZEN = "adesk.openingFrozen";
+    /** «🧊 Muzlatish» ekranidagi tasdiqlanmagan qiymatlar: «hisobKaliti=tiyin;…». */
+    public static final String OPENING_DRAFT = "adesk.openingDraft";
+    /** Ma'lum korrektirovkalar (sana va raqami bilan yoziladi): «hisobKaliti|yyyy-MM-dd|raqam|±tiyin;…». */
+    public static final String KNOWN_ADJ = "adesk.knownAdj";
+    /** Korrektirovka statyasi nomi (Adesk'da kirim va chiqim; P&L'dan tashqari bo'lishi kerak). */
+    public static final String CAT_ADJUST = "adesk.cat.adjust";
+    /**
+     * Statyani P&L'dan chiqaradigan Adesk API maydoni (yaratishda yuboriladi), masalan «pnl_section=exclude». Bo'sh — yuborilmaydi
+     * (Adesk'da statya qo'lda belgilanadi). Adesk v1 hujjati bu maydonni tasdiqlamagan — shuning uchun sozlama.
+     */
+    public static final String PNL_EXCLUDE = "adesk.pnlExcludeParam";
+
+    /** B5: MoySklad'da o'zgargan statyalar (kunlik hisobot uchun, yuborilgach tozalanadi): «msId|№|sana|eski|yangi» qatorlari. */
+    public static final String CAT_CHANGES = "adesk.catChanges";
+
+    public boolean openingFrozen() { return "1".equals(settings.get(OPENING_FROZEN).orElse("0").trim()); }
+
+    public String catAdjust() { return cleanCat(settings.get(CAT_ADJUST).orElse(""), "Корректировка остатков"); }
+
+    public java.util.Map<String, String> pnlExcludeParam() {
+        java.util.Map<String, String> m = new java.util.LinkedHashMap<>();
+        for (String p : settings.get(PNL_EXCLUDE).orElse("").split("[&;]")) {
+            int eq = p.indexOf('=');
+            if (eq > 0 && eq < p.length() - 1) m.put(p.substring(0, eq).trim(), p.substring(eq + 1).trim());
+        }
+        return m;
+    }
     /** Oxirgi ishga tushish natijasi (matn) — panelda ko'rsatiladi. */
     public static final String LAST_RUN  = "adesk.lastRun";
     /** Oxirgi solishtirish qisqa natijasi. */
@@ -78,6 +125,34 @@ public class AdeskConfig {
     public ZoneId zone() { return props.zoneId(); }
 
     public LocalDate today() { return LocalDate.now(zone()); }
+
+    private volatile boolean hostChecked;
+    private volatile String hostWhy;
+
+    /**
+     * B2.1 (E10): bu nusxa Adesk'ni boshqaradimi. null — ha; matn — yo'q (sababi panelda ko'rsatiladi, Adesk'ka so'rov ketmaydi).
+     * 27–28.10 va 28.11 da kompyuterdagi nusxa haqiqiy token bilan ishlab minglab takror yaratgan. .env dagi ADESK_HOST host mashina
+     * nomi bilan solishtiriladi; mashina nomi docker-compose ulagan /etc/hostname faylidan o'qiladi (konteyner hostname'i har qayta
+     * yaratishda o'zgaradi va .env bilan birga ko'chirilgan nusxada ham bir xil bo'lib qoladi). Natija jarayon davomida o'zgarmaydi.
+     */
+    public String hostGuard() {
+        if (hostChecked) return hostWhy;
+        String want = props.getAdesk().getHost() == null ? "" : props.getAdesk().getHost().trim();
+        String file = props.getAdesk().getHostFile();
+        String here = "";
+        try { here = java.nio.file.Files.readString(java.nio.file.Path.of(file)).trim(); } catch (Exception ignored) { }
+        String why;
+        if (here.isEmpty())
+            why = "Server nomi o'qilmadi (" + file + " — docker-compose'da /etc/hostname ulanmagan). Adesk sinxroni o'chiq.";
+        else if (want.isEmpty())
+            why = "ADESK_HOST kiritilmagan — Adesk sinxroni o'chiq. Faqat Adesk'ni boshqaradigan serverdagi .env ga ADESK_HOST=" + here + " qo'shing.";
+        else if (!want.equalsIgnoreCase(here))
+            why = "Bu nusxa Adesk'ni boshqarmaydi: ADESK_HOST=" + want + ", bu mashina — " + here + ". Ikkinchi nusxa dublikat yaratmasligi uchun Adesk sinxroni o'chiq.";
+        else why = null;
+        hostWhy = why;
+        hostChecked = true;
+        return why;
+    }
 
     public boolean enabled() { return "1".equals(settings.get(ENABLED).orElse("0").trim()); }
     public void setEnabled(boolean on) { settings.set(ENABLED, on ? "1" : "0"); }
@@ -134,6 +209,14 @@ public class AdeskConfig {
     }
 
     /** 🛡 Nusxa himoyasi o'chirilganmi (baza qonuniy tiklanganda; standart yoqiq). */
+    /** 2026-11-30 user: MCP egasi (bot foydalanuvchisi id) — ulanish so'rovi faqat unga boradi va faqat u tasdiqlaydi. Bo'sh — birinchi SuperAdmin. */
+    public static final String MCP_OWNER = "mcp.owner";
+    public Long mcpOwner() {
+        try { return settings.get(MCP_OWNER).map(String::trim).filter(v -> !v.isEmpty()).map(Long::valueOf).orElse(null); }
+        catch (NumberFormatException e) { return null; }
+    }
+    public void setMcpOwner(long userId) { settings.set(MCP_OWNER, String.valueOf(userId)); }
+
     public boolean mcpEnabled() { return "1".equals(settings.get(MCP).orElse("0").trim()); }
     public void setMcpEnabled(boolean on) { settings.set(MCP, on ? "1" : "0"); }
 
@@ -171,7 +254,11 @@ public class AdeskConfig {
     public boolean accountsConfirmed() { return "1".equals(settings.get(ACC_CONFIRMED).orElse("0").trim()); }
     public void setReverse(boolean on) { settings.set(REVERSE, on ? "1" : "0"); }
 
-    public boolean trConvert() { return "1".equals(settings.get(TR_CONVERT).orElse("0").trim()); }
+    /** B6.3 (E7): standart yoqiq — MoySklad perevodlari Adesk'da bitta «Перевод» (P&L «вывод»ga tushmaydi). «0» — o'chiq. */
+    public boolean retail() { return "1".equals(settings.get(RETAIL).orElse("0").trim()); }
+    public void setRetail(boolean on) { settings.set(RETAIL, on ? "1" : "0"); }
+
+    public boolean trConvert() { return !"0".equals(settings.get(TR_CONVERT).orElse("1").trim()); }
     public void setTrConvert(boolean on) { settings.set(TR_CONVERT, on ? "1" : "0"); }
 
     public LocalTime reportTime() {

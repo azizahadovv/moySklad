@@ -23,6 +23,7 @@ import static uz.kassa.bot.handlers.AdminSupport.*;
  */
 @Component
 @RequiredArgsConstructor
+@lombok.extern.slf4j.Slf4j
 public class MoySkladAdminHandler {
 
     private final Sender sender;
@@ -58,6 +59,7 @@ public class MoySkladAdminHandler {
                 + "Joriy kalit: " + masked + "\n"
                 + "Holat: " + (ok ? "🟢 <b>ulangan</b> — API javob beryapti"
                     : "🔴 <b>ulanmagan</b> — kalit yo'q yoki yaroqsiz")
+                + "\n" + syncService.lastOkStatus()
                 + "\n\nYangi kalit kiritsangiz, sinxron darhol yangi kalit bilan ishlaydi.";
         InlineKeyboardMarkup kb = inline(List.of(
                 irow(btn("✏️ Yangi kalit kiritish", "a:mske")),
@@ -88,7 +90,10 @@ public class MoySkladAdminHandler {
         if (ok) {
             sender.send(chatId, "✅ <b>Yangi kalit saqlandi va tekshirildi</b> — API javob berdi.\n"
                     + "Sinxron keyingi siklda (30 soniyagacha) yangi kalit bilan ishlaydi.");
-            new Thread(syncService::sync).start();
+            new Thread(() -> {
+                try { syncService.sync(); }
+                catch (Exception e) { log.warn("Yangi kalit bilan sinxron: {}", e.getMessage()); }   // B1: sync endi xatoni tashqariga chiqaradi
+            }).start();
         } else {
             sender.send(chatId, "⚠️ Kalit <b>saqlandi</b>, lekin API hozircha javob bermadi "
                     + "(yaroqsiz kalit yoki tarmoq muammosi bo'lishi mumkin).\n"
@@ -341,6 +346,8 @@ public class MoySkladAdminHandler {
                             + "haqiqiy naqd pulni <b>🛠 Корректировка</b> yoki "
                             + "<b>💼 Бошланғич қолдиқ</b> orqali kiriting.");
                 }
+            } catch (uz.kassa.service.moysklad.MoySkladSyncService.ReloadIncompleteException ex) {
+                sender.send(chatId, "⚠️ <b>Қайта юклаш chala qoldi</b>\n\n" + esc(String.valueOf(ex.getMessage())));
             } catch (Exception ex) {
                 sender.send(chatId, "❌ Qayta yuklashda xato: " + esc(String.valueOf(ex.getMessage())));
             }

@@ -42,6 +42,13 @@ public class AdeskReverseService {
     private final AdeskClient adc;
 
     private static final JsonNodeFactory JN = JsonNodeFactory.instance;
+    /**
+     * 2026-11-30 user: MoySklad'da o'zgargan Adesk-manbali hujjatlarni qaytarish ommaviy bo'lsa (Adesk-manbali bog'lanishlarning
+     * 3% dan ko'pi VA kamida 5 ta) — Telegram tasdig'igacha hech narsa yozilmaydi (tasdiq kaliti {@link AdeskSyncService#MASS_OK}+MSFIX).
+     */
+    public static final String MS_FIX = "MSFIX";
+    static final int MS_FIX_MIN = 5, MS_FIX_PCT = 3;
+    private static final DateTimeFormatter DF_RU = DateTimeFormatter.ofPattern("dd.MM.yyyy");
     private static final DateTimeFormatter MS_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter RU_DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy");
 
@@ -93,6 +100,11 @@ public class AdeskReverseService {
     public void handle(AdeskRun r, List<AdTx> manual) {
         if (!cfg.reverse()) clearStaleErrors();
         manual = manual.stream().filter(t -> t.description() == null || !BOT_MARK.matcher(t.description()).find()).toList();
+        // B4.3: «Корректировка остатков» — MoySklad qoldig'idan kelgan operatsiya, MoySklad'ga qaytarilmaydi (aylana bo'lmasin)
+        String adj = AdeskSyncService.norm(cfg.catAdjust());
+        if (!adj.isEmpty())   // statyasiz (bo'sh nom) operatsiya korrektirovka emas
+            manual = manual.stream().filter(t -> t.categoryName() == null || t.categoryName().isBlank()
+                    || !AdeskSyncService.norm(t.categoryName()).equals(adj)).toList();
         List<AdTx> transfers = manual.stream().filter(AdTx::transfer).toList();
         List<AdTx> txs = manual.stream().filter(t -> !t.transfer()).toList();
         r.inc("ad.manual", txs.size());
@@ -119,6 +131,9 @@ public class AdeskReverseService {
                 r.inc("ad.transferToMs");
                 cleared(o);
                 cleared(pair);
+            } catch (uz.kassa.service.moysklad.MsAuthException e) {
+                if (!e.forbidden()) throw e;   // B1: 401 — yurish to'xtaydi; 403 — shu operatsiya xatosi
+                fail(r, o, e.getMessage());
             } catch (Exception e) {
                 fail(r, o, e.getMessage());
                 if (uz.kassa.service.LogThrottle.allow("adesk.tr." + o.id() + "|" + e.getMessage(), 3_600_000L)) log.warn("Adesk o'tkazma #{} yozilmadi: {}", o.id(), e.getMessage());
@@ -133,6 +148,9 @@ public class AdeskReverseService {
                 r.inc("ad.toMs");
                 cleared(t);
                 log.info("Adesk #{} MoySklad'ga yozildi: {}", t.id(), msId);
+            } catch (uz.kassa.service.moysklad.MsAuthException e) {
+                if (!e.forbidden()) throw e;   // B1: 401 — yurish to'xtaydi; 403 — shu operatsiya xatosi
+                fail(r, t, e.getMessage());
             } catch (Exception e) {
                 fail(r, t, e.getMessage());
                 if (uz.kassa.service.LogThrottle.allow("adesk.tx." + t.id() + "|" + e.getMessage(), 3_600_000L)) log.warn("Adesk #{} MoySklad'ga yozilmadi: {}", t.id(), e.getMessage());
@@ -203,24 +221,108 @@ public class AdeskReverseService {
     private String createInMs(AdeskRun r, AdTx t, Map<String, String> expenseByName) {
         String key = keyOf(r, t);
         String entity = entityOf(t.income(), key);
+        String ext = extCode(t);
+        String existing = ms.findByExternalCode(entity, ext);   // B2.4: oldingi urinish yaratgan (javobi yo'qolgan) — qayta yaratilmaydi
+        if (existing != null) {
+            log.info("Adesk #{} MoySklad'da allaqachon bor ({} {}) — bog'landi, qayta yaratilmadi", t.id(), entity, existing);
+            return linkAd(r, t, existing, entity, key);
+        }
         ObjectNode b = opBody(r, t, key, expenseByName);
         b.put("moment", msMoment(t.date()));
         b.put("applicable", true);
+        b.put("externalCode", ext);
         String cat = t.categoryName() == null ? "" : t.categoryName().trim();
         ObjectNode st = stateMeta(entity, t.income() && AdeskSyncService.norm(cat).equals(AdeskSyncService.norm(cfg.catTransfer())));
         if (st != null) b.set("state", st);
 
-        JsonNode res = ms.postEntity("entity/" + entity, b.toString());
+        JsonNode res;
+        try {
+            res = ms.postEntity("entity/" + entity, b.toString());
+        } catch (RuntimeException e) {
+            String late = lookupQuietly(entity, ext);   // javob yo'qoldimi (timeout/5xx) — hujjat yaratilgan bo'lishi mumkin
+            if (late != null) {
+                log.warn("Adesk #{}: MoySklad javobi yo'qoldi ({}), lekin hujjat yaratilgan — {} {} ga bog'landi", t.id(), e.getMessage(), entity, late);
+                return linkAd(r, t, late, entity, key);
+            }
+            String held = heldByOwnDocument(r, t, entity, key);   // kod korzinadagi/eski o'z hujjatimizda band bo'lishi mumkin
+            if (held != null) return held;
+            throw e;
+        }
         if (res == null) throw new IllegalStateException("MoySklad ruxsat bermadi (token huquqi)");
         String id = res.path("id").asText("");
         if (id.isEmpty()) throw new IllegalStateException("MoySklad javobida id yo'q");
+        return linkAd(r, t, id, entity, key);
+    }
 
-        AdeskLink l = AdeskLink.builder().kind(MONEY).msKey(id).adeskId(t.id()).origin(FROM_AD).status(OK).hash(fp(t))
-                .name("Adesk #" + t.id()).msType(entity).docDate(t.date()).sumTiyin(t.signedTiyin()).accountKey(key)
-                .updatedAt(Instant.now()).build();
+    /** B2.4: MoySklad hujjatidagi Adesk belgisi — «adesk:&lt;Adesk operatsiya id&gt;» (perevodda har leg o'z id'si bilan). */
+    static String extCode(AdTx t) { return "adesk:" + t.id(); }
+
+    /** externalCode qidiruvi; uning o'zi yiqilsa (401 dan tashqari) — null: asl xato ko'rsatiladi. */
+    private String lookupQuietly(String entity, String ext) {
+        try { return ms.findByExternalCode(entity, ext); }
+        catch (uz.kassa.service.moysklad.MsAuthException e) { if (!e.forbidden()) throw e; return null; }
+        catch (Exception e) { return null; }
+    }
+
+    /** Adesk operatsiyasi ↔ MoySklad hujjati bog'lanishi (origin AD). Shu hujjatning eski qatori bo'lsa — o'sha yangilanadi (kind+msKey yagona). */
+    private String linkAd(AdeskRun r, AdTx t, String id, String entity, String key) {
+        AdeskLink l = r.hasLinks(MONEY) && r.links(MONEY).get(id) != null ? r.links(MONEY).get(id)
+                : repo.findByKindAndMsKey(MONEY, id).orElse(AdeskLink.builder().kind(MONEY).msKey(id).build());
+        l.setAdeskId(t.id()); l.setOrigin(FROM_AD); l.setStatus(OK); l.setError(null); l.setHash(fp(t));
+        l.setName("Adesk #" + t.id()); l.setMsType(entity); l.setDocDate(t.date()); l.setSumTiyin(t.signedTiyin()); l.setAccountKey(key);
+        l.setUpdatedAt(Instant.now());
         l = repo.save(l);
         if (r.hasLinks(MONEY)) r.links(MONEY).put(id, l);
         return id;
+    }
+
+    /**
+     * 2026-11-29 (user qo'shimchasi): POST rad etildi va externalCode bo'yicha faol hujjat topilmadi — kod shu Adesk operatsiyasining
+     * eski (bog'lanishi yopilgan) MoySklad hujjatida band bo'lishi mumkin. Shunday hujjat bog'lanishlardan topiladi:
+     *  - faol — bog'lanadi, yangisi yaratilmaydi;
+     *  - korzinada — yangisi yaratilmaydi, xato «№… ni korzinadan tiklang» (API orqali tiklash hujjatlashtirilmagan — tasdiqlanmagan
+     *    yo'l ishlatilmaydi); tiklangach keyingi yurish uni externalCode bo'yicha topib bog'laydi.
+     * null — bunday hujjat yo'q (asl xato ko'rsatiladi).
+     */
+    private String heldByOwnDocument(AdeskRun r, AdTx t, String entity, String key) {
+        String ext = extCode(t);
+        for (AdeskLink old : repo.findByKindAndAdeskId(MONEY, t.id())) {
+            if (old.getMsKey() == null || !entity.equals(old.getMsType())) continue;
+            JsonNode doc;
+            try { doc = ms.fetchJson("entity/" + entity + "/" + old.getMsKey()); }
+            catch (uz.kassa.service.moysklad.MsAuthException e) { if (!e.forbidden()) throw e; continue; }
+            catch (Exception e) { continue; }   // 404 — hujjat yo'q
+            if (doc == null || !doc.has("id")) continue;
+            // faqat kodni HAQIQATAN band qilgan hujjat: kodi bo'shatilgan (freeCode) yoki boshqa kodli eski hujjat — sabab emas
+            if (!ext.equals(doc.path("externalCode").asText("").trim())) continue;
+            String no = doc.path("name").asText(old.getMsKey());
+            if (!doc.path("deleted").asText("").isBlank())
+                throw new IllegalStateException("MoySklad'da shu Adesk operatsiyasining hujjati №" + no + " (" + AdeskSyncService.ruName(entity)
+                        + ") korzinada turibdi va «adesk:" + t.id() + "» kodini band qilgan — yangisi yaratilmadi. "
+                        + "MoySklad'da uni korzinadan tiklang, keyingi yurishda bot o'zi bog'laydi");
+            // o'tkazilmagan (masalan «❌ Adesk'da o'chirilgan» deb belgilangan) — tirik hujjat emas: bog'lanmaydi, asl xato ko'rsatiladi
+            if (!doc.path("applicable").asBoolean(false)) continue;
+            log.info("Adesk #{}: MoySklad'da o'z hujjati №{} ({}) faol — bog'landi, yangisi yaratilmadi", t.id(), no, entity);
+            return linkAd(r, t, old.getMsKey(), entity, key);
+        }
+        return null;
+    }
+
+    /**
+     * Tahrirda hujjat turi/firmasi o'zgarib eski hujjat korzinaga o'tadi va o'sha «adesk:N» kodi bilan yangisi yaratiladi: eski hujjat
+     * kodni band qilmasligi uchun korzinaga o'tishdan OLDIN kodi «adesk:N~&lt;id boshi&gt;» ga almashtiriladi. Bo'lmasa ham davom etadi.
+     */
+    private void freeCode(AdeskLink l) {
+        if (l.getAdeskId() == null || l.getMsKey() == null || l.getMsType() == null) return;
+        try {
+            ObjectNode b = JN.objectNode();
+            b.put("externalCode", "adesk:" + l.getAdeskId() + "~" + l.getMsKey().substring(0, Math.min(8, l.getMsKey().length())));
+            ms.putEntity("entity/" + l.getMsType() + "/" + l.getMsKey(), b.toString());
+        } catch (uz.kassa.service.moysklad.MsAuthException e) {
+            if (!e.forbidden()) throw e;
+        } catch (Exception e) {
+            log.info("Adesk #{}: eski hujjat {} kodi bo'shatilmadi ({}) — korzinaga o'tkaziladi", l.getAdeskId(), l.getMsKey(), e.getMessage());
+        }
     }
 
     /** Adesk hisobi → MoySklad hisob kaliti («<orgId>:<acc|CASH>»); bog'lanmagan bo'lsa — tushunarli xato. */
@@ -383,14 +485,28 @@ public class AdeskReverseService {
 
     private String postMoney(AdeskRun r, AdTx t, String key, ObjectNode b, String moment, boolean income) {
         String entity = entityOf(income, key);
+        String ext = extCode(t);
+        String existing = ms.findByExternalCode(entity, ext);   // B2.4: oldingi urinish yaratgan leg — qayta yaratilmaydi
+        if (existing != null) {
+            log.info("Adesk perevod legi #{} MoySklad'da allaqachon bor ({} {}) — bog'landi", t.id(), entity, existing);
+            return linkAd(r, t, existing, entity, key);
+        }
         b.put("moment", moment);
         b.put("applicable", true);
+        b.put("externalCode", ext);
         ObjectNode st = stateMeta(entity, true);
         if (st != null) b.set("state", st);
         JsonNode res;
         try {
             res = ms.postEntity("entity/" + entity, b.toString());
         } catch (RuntimeException e) {
+            String late = lookupQuietly(entity, ext);   // javob yo'qolgan bo'lishi mumkin — qayta yuborishdan oldin tekshiriladi
+            if (late != null) {
+                log.warn("Adesk perevod legi #{}: MoySklad javobi yo'qoldi ({}), hujjat yaratilgan — {} ga bog'landi", t.id(), e.getMessage(), late);
+                return linkAd(r, t, late, entity, key);
+            }
+            String held = heldByOwnDocument(r, t, entity, key);   // kod eski/korzinadagi o'z hujjatimizda band bo'lishi mumkin
+            if (held != null) return held;
             if (!agentAccountMismatch(e.getMessage()) || !b.has("agentAccount")) throw e;
             // hisob boshqa firmaga ko'chirilgan/o'chirilgan bo'lishi mumkin: kesh yangilanadi va agent firmaning asosiy hisobi bilan bir marta qayta
             orgDefaultAcc.clear();
@@ -437,6 +553,9 @@ public class AdeskReverseService {
         ad.forEach(l -> byAd.put(l.getAdeskId(), l));
         Map<String, String> expenseByName = new HashMap<>();
         r.expenseItems.forEach((id, name) -> expenseByName.put(AdeskSyncService.norm(name), id));
+        // B6.1: to'liq yurishda MoySklad holati ham bor — perevod MoySklad'da o'zgartirilgan bo'lsa (manba Adesk) qaytariladi
+        Map<String, AdeskMsReader.MsMoneyDoc> msById = new HashMap<>();
+        if (r.full && r.allMoney != null) for (AdeskMsReader.MsMoneyDoc d : r.allMoney) msById.put(d.id(), d);
 
         // 1. ro'yxatda yo'qlari — id bo'yicha: o'chirilganmi yoki sanasi davrdan chiqib ketganmi
         int asked = 0;
@@ -452,37 +571,93 @@ public class AdeskReverseService {
                 if (e.fatal) throw e;   // boshqa xato — o'chirilgan deb HISOBLANMAYDI
             }
         }
-        // 2. o'zgarganlari
+        // 2. o'zgarganlari: Adesk'da tahrirlangani — darhol; faqat MoySklad'da o'zgargani — chegara va tasdiqdan keyin (2026-11-30)
         Set<Long> done = new HashSet<>();
+        List<Object[]> msOnly = new ArrayList<>();   // {AdTx, AdeskLink, List<String> farq}
         for (AdeskLink l : ad) {
             if (r.stopped()) return;
             if (!AdeskSyncService.linked(l) || done.contains(l.getAdeskId())) continue;
             AdTx t = byId.get(l.getAdeskId());
             if (t == null) continue;
             String f = fp(t);
-            if (f.equals(l.getHash())) continue;
-            if (l.getHash() == null && sameBasics(r, l, t)) { l.setHash(f); save(L, l); continue; }   // eski bog'lanish — iz yoziladi
+            List<String> drift = msDrift(r, t, l, msById);   // 2026-11-29 user: perevod ham, oddiy operatsiya ham
+            boolean adeskSame = f.equals(l.getHash()) || l.getHash() == null && sameBasics(r, l, t);
+            if (adeskSame && drift.isEmpty()) {
+                if (l.getHash() == null) { l.setHash(f); save(L, l); }   // eski bog'lanish — iz yoziladi
+                continue;
+            }
+            if (adeskSame) { msOnly.add(new Object[]{t, l, drift}); continue; }
+            applyEdit(r, L, t, l, drift, byId, byAd, expenseByName, msById, done);
+        }
+        if (r.stopped()) return;
+        int n = msOnly.size();
+        long base = all.stream().filter(l -> FROM_AD.equals(l.getOrigin()) && AdeskSyncService.linked(l)).count();
+        boolean mass = n >= MS_FIX_MIN && n * 100L > MS_FIX_PCT * base;
+        String okKey = AdeskSyncService.MASS_OK + MS_FIX;
+        if (mass && AdeskSyncService.approvedCount(cfg, MS_FIX) < n) {
+            for (Object[] x : msOnly) {
+                AdeskLink l = (AdeskLink) x[1];
+                @SuppressWarnings("unchecked") List<String> d = (List<String>) x[2];
+                r.msFixPending.add(new AdeskRun.MsFix(msNum(l, msById), AdeskSyncService.ruName(String.valueOf(l.getMsType())), d));
+            }
+            if (cfg.get(okKey).filter(v -> !v.isBlank()).isPresent()) cfg.set(okKey, "");   // kamroq songa berilgan eski tasdiq
+            r.note("MoySklad'ni Adesk bo'yicha qaytarish to'xtatildi: " + n + " ta hujjat (Adesk'da kiritilgan " + base + " tadan) — Telegram'da tasdiq so'raldi");
+            log.warn("Adesk → MoySklad: {} ta hujjatni qaytarish tasdiq kutmoqda (jami {})", n, base);
+            return;
+        }
+        if (mass) {
+            cfg.set(okKey, "");
+            r.approvalsUsed.add(MS_FIX);
+            r.note("Tasdiqlangan: MoySklad'da " + n + " ta hujjat Adesk bo'yicha qaytarilmoqda");
+        } else if (r.full && cfg.get(okKey).filter(v -> !v.isBlank()).isPresent()) cfg.set(okKey, "");   // ishlatilmagan tasdiq — faqat o'z yurishi uchun
+        for (Object[] x : msOnly) {
+            if (r.stopped()) return;
+            AdeskLink l = (AdeskLink) x[1];
+            if (done.contains(l.getAdeskId())) continue;
+            @SuppressWarnings("unchecked") List<String> d = (List<String>) x[2];
+            applyEdit(r, L, (AdTx) x[0], l, d, byId, byAd, expenseByName, msById, done);
+        }
+    }
+
+    private void applyEdit(AdeskRun r, Map<String, AdeskLink> L, AdTx t, AdeskLink l, List<String> drift, Map<Long, AdTx> byId,
+                           Map<Long, AdeskLink> byAd, Map<String, String> expenseByName, Map<String, AdeskMsReader.MsMoneyDoc> msById,
+                           Set<Long> done) {
+            boolean msDrift = !drift.isEmpty();
             try {
                 if (t.transfer()) {
                     AdTx p = t.pairedId() == null ? null : byId.get(t.pairedId());
                     if (p == null && t.pairedId() != null) p = adc.transaction(t.pairedId()).orElse(null);
                     if (p == null) throw new IllegalStateException("perevodning ikkinchi tomoni Adesk'da topilmadi");
                     AdTx out = t.income() ? p : t, in = t.income() ? t : p;
-                    editTransfer(r, L, out, in, byAd.get(out.id()), byAd.get(in.id()), expenseByName);
+                    editTransfer(r, L, out, in, byAd.get(out.id()), byAd.get(in.id()), expenseByName, msById);
                     done.add(out.id()); done.add(in.id());
                     cleared(out); cleared(in);
+                    if (msDrift) {
+                        adInMs(r, l, msById, drift);
+                        r.inc("tr.msFixed");
+                        r.note("MoySklad'da o'zgartirilgan perevod Adesk bo'yicha qaytarildi: " + msNumber(byAd.get(out.id()), msById)
+                                + " → " + msNumber(byAd.get(in.id()), msById) + " (" + String.join(", ", drift) + ")");
+                    }
                 } else {
-                    editOp(r, L, t, l, expenseByName);
+                    editOp(r, L, t, l, expenseByName, msById);
                     cleared(t);
+                    if (msDrift) {
+                        adInMs(r, l, msById, drift);
+                        r.inc("ad.msFixed");
+                        r.note("MoySklad'da o'zgartirilgan (Adesk'da kiritilgan) hujjat Adesk bo'yicha qaytarildi: " + msNumber(l, msById)
+                                + " (" + String.join(", ", drift) + ")");
+                    }
                 }
             } catch (AdeskHttp.AdeskException e) {
                 if (e.fatal) throw e;
+                fail(r, t, "Adesk'dagi o'zgarish MoySklad'ga o'tmadi: " + e.getMessage());
+            } catch (uz.kassa.service.moysklad.MsAuthException e) {
+                if (!e.forbidden()) throw e;   // B1: 401 — yurish to'xtaydi; 403 — shu operatsiya xatosi
                 fail(r, t, "Adesk'dagi o'zgarish MoySklad'ga o'tmadi: " + e.getMessage());
             } catch (Exception e) {
                 fail(r, t, "Adesk'dagi o'zgarish MoySklad'ga o'tmadi: " + e.getMessage());
                 log.warn("Adesk #{} o'zgarishi MoySklad'ga o'tmadi: {}", t.id(), e.getMessage());
             }
-        }
     }
 
     /** Izi yo'q (eski) bog'lanish: summa, sana, hisob yozilgandagidek bo'lsa — o'zgarmagan deb hisoblanadi. */
@@ -492,15 +667,17 @@ public class AdeskReverseService {
     }
 
     /** Oddiy operatsiya tahriri: hujjat turi va firma o'sha bo'lsa — joyida (PUT), aks holda korzinaga + qayta yoziladi. */
-    private void editOp(AdeskRun r, Map<String, AdeskLink> L, AdTx t, AdeskLink l, Map<String, String> expenseByName) {
+    private void editOp(AdeskRun r, Map<String, AdeskLink> L, AdTx t, AdeskLink l, Map<String, String> expenseByName,
+                        Map<String, AdeskMsReader.MsMoneyDoc> msById) {
         String key = keyOf(r, t);
         String entity = entityOf(t.income(), key);
         if (!entity.equals(l.getMsType()) || !orgOf(key).equals(orgOf(l.getAccountKey()))) {
+            freeCode(l);   // yangi hujjat o'sha «adesk:N» kodi bilan yoziladi — eskisi kodni band qilmasin
             trashDoc(r, L, l);   // bog'lanish uziladi — handle() shu yurishda yangi hujjat yozadi
             return;
         }
         ObjectNode b = opBody(r, t, key, expenseByName);
-        if (!t.date().equals(l.getDocDate())) b.put("moment", msMoment(t.date()));
+        if (!t.date().equals(l.getDocDate()) || msDateOff(t, l, msById)) b.put("moment", msMoment(t.date()));
         put(entity, l.getMsKey(), b);
         relinked(L, l, t, key);
         r.inc("ad.edited");
@@ -508,18 +685,63 @@ public class AdeskReverseService {
     }
 
     /** Perevod tahriri: ikkala hujjat turi va firmasi o'sha bo'lsa — joyida, aks holda ikkalasi korzinaga + qayta yoziladi. */
+    /** B6.1: MoySklad hujjati (perevod legi yoki oddiy operatsiya) Adesk operatsiyasidan nimasi bilan farq qiladi — sana, summa, hisob; bo'sh — teng. */
+    private static List<String> msDrift(AdeskRun r, AdTx t, AdeskLink l, Map<String, AdeskMsReader.MsMoneyDoc> msById) {
+        AdeskMsReader.MsMoneyDoc d = l == null ? null : msById.get(l.getMsKey());
+        if (d == null || !d.currencyIso().isBlank() || t.date() == null) return List.of();
+        List<String> out = new ArrayList<>();
+        if (!t.date().equals(d.date())) out.add("sana " + d.date().format(DF_RU) + " → " + t.date().format(DF_RU));
+        if (Math.abs(t.signedTiyin()) != d.sumTiyin())
+            out.add("summa " + uz.kassa.bot.TextUtil.fmtTiyin(d.sumTiyin()) + " → " + uz.kassa.bot.TextUtil.fmtTiyin(Math.abs(t.signedTiyin())));
+        String acc = t.accountId() == null ? null : r.accountByAd.get(t.accountId());
+        if (acc != null && !acc.equals(d.accountKey())) out.add("hisob " + accName(r, d.accountKey()) + " → " + accName(r, acc));
+        return out;
+    }
+
+    /** B8: o'zgartirgan xodimga — «bu hujjat Adesk'da kiritilgan, o'zgarishni Adesk'da qiling» (kunlik hisobotda). */
+    private static void adInMs(AdeskRun r, AdeskLink l, Map<String, AdeskMsReader.MsMoneyDoc> msById, List<String> drift) {
+        AdeskMsReader.MsMoneyDoc d = msById.get(l.getMsKey());
+        List<String> ru = new ArrayList<>();
+        for (String s : drift) ru.add(s.replaceFirst("^sana ", "сана ").replaceFirst("^summa ", "сумма ").replaceFirst("^hisob ", "ҳисоб "));
+        r.staffEvents.add(new StaffIssue(StaffIssue.AD_IN_MS, l.getMsType(), l.getMsKey(), msNum(l, msById), d != null ? d.date() : l.getDocDate(),
+                "Adesk'да киритилган ҳужжат MoySklad'да ўзгартирилди (" + String.join(", ", ru) + ") — Adesk бўйича қайтарилди",
+                "Бу ҳужжат Adesk'да киритилган — ўзгаришни Adesk'да қилинг", true));
+    }
+
+    /** Hisob kaliti → bog'lanishdagi nomi (bo'lmasa kalitning o'zi). */
+    private static String accName(AdeskRun r, String key) {
+        AdeskLink a = r.hasLinks(ACCOUNT) ? r.links(ACCOUNT).get(key) : null;
+        return a != null && a.getName() != null && !a.getName().isBlank() ? a.getName() : key;
+    }
+
+    /** MoySklad hujjat raqami (belgisiz). */
+    private static String msNum(AdeskLink l, Map<String, AdeskMsReader.MsMoneyDoc> msById) {
+        AdeskMsReader.MsMoneyDoc d = l == null ? null : msById.get(l.getMsKey());
+        return d != null ? d.number() : l != null && l.getName() != null ? l.getName() : "?";
+    }
+
+    private static String msNumber(AdeskLink l, Map<String, AdeskMsReader.MsMoneyDoc> msById) {
+        AdeskMsReader.MsMoneyDoc d = l == null ? null : msById.get(l.getMsKey());
+        return d != null ? "№" + d.number() : l != null && l.getName() != null ? l.getName() : "?";
+    }
+
+    private static boolean msDateOff(AdTx t, AdeskLink l, Map<String, AdeskMsReader.MsMoneyDoc> msById) {
+        AdeskMsReader.MsMoneyDoc d = l == null ? null : msById.get(l.getMsKey());
+        return d != null && !d.date().equals(t.date());
+    }
+
     private void editTransfer(AdeskRun r, Map<String, AdeskLink> L, AdTx out, AdTx in, AdeskLink lo, AdeskLink li,
-                              Map<String, String> expenseByName) {
+                              Map<String, String> expenseByName, Map<String, AdeskMsReader.MsMoneyDoc> msById) {
         TrDocs d = trDocs(r, out, in, expenseByName);
         String eo = entityOf(false, d.ko()), ei = entityOf(true, d.ki());
         boolean inPlace = lo != null && li != null && eo.equals(lo.getMsType()) && ei.equals(li.getMsType())
                 && orgOf(d.ko()).equals(orgOf(lo.getAccountKey())) && orgOf(d.ki()).equals(orgOf(li.getAccountKey()));
         if (!inPlace) {
-            if (lo != null) trashDoc(r, L, lo);
-            if (li != null) trashDoc(r, L, li);
+            if (lo != null) { freeCode(lo); trashDoc(r, L, lo); }
+            if (li != null) { freeCode(li); trashDoc(r, L, li); }
             return;
         }
-        if (!out.date().equals(lo.getDocDate())) {
+        if (!out.date().equals(lo.getDocDate()) || msDateOff(out, lo, msById) || msDateOff(in, li, msById)) {
             String moment = msMoment(out.date());
             d.out().put("moment", moment);
             d.in().put("moment", moment);
@@ -612,6 +834,10 @@ public class AdeskReverseService {
                 restoreTransfer(r, L, p, taken);
             } catch (AdeskHttp.AdeskException e) {
                 if (e.fatal) throw e;
+                restoreErr(L, L.get(p.out().id()), "Adesk'da perevod qayta yaratilmadi: " + e.getMessage());
+                restoreErr(L, L.get(p.in().id()), "Adesk'da perevod qayta yaratilmadi: " + e.getMessage());
+            } catch (uz.kassa.service.moysklad.MsAuthException e) {
+                if (!e.forbidden()) throw e;   // B1: 401 — yurish to'xtaydi; 403 — shu perevod xatosi
                 restoreErr(L, L.get(p.out().id()), "Adesk'da perevod qayta yaratilmadi: " + e.getMessage());
                 restoreErr(L, L.get(p.in().id()), "Adesk'da perevod qayta yaratilmadi: " + e.getMessage());
             } catch (Exception e) {

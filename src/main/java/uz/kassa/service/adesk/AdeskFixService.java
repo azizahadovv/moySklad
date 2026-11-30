@@ -17,6 +17,7 @@ import uz.kassa.repo.McpFixRepo;
 import uz.kassa.service.AuditService;
 import uz.kassa.service.NotifySwitches;
 import uz.kassa.service.adesk.AdeskClient.AdTx;
+import uz.kassa.service.adesk.AdeskClient.AdCommit;
 import uz.kassa.service.adesk.AdeskMsReader.MsGoodsDoc;
 import uz.kassa.service.adesk.AdeskMsReader.MsMoneyDoc;
 import uz.kassa.service.moysklad.MoySkladClient;
@@ -98,6 +99,10 @@ public class AdeskFixService {
         if (!PREVIEW.equals(f.getStatus())) throw new IllegalArgumentException("Tuzatish #" + fixId + " holati: " + f.getStatus());
         AppUser owner = users.findById(p.userId()).orElseThrow(() -> new IllegalArgumentException("Kalit egasi topilmadi"));
         if (owner.getTelegramId() == null) throw new IllegalArgumentException("Kalit egasining Telegram'i botga ulanmagan — tasdiq yuborib bo'lmaydi");
+        // B9 (3.10-3): ✅ hammasini bajaradi — ro'yxat xabarga sig'masa, avval to'liq ro'yxat fayli; yetmasa tasdiq so'ralmaydi
+        if (truncated(f) && !sender.sendDocumentOk(owner.getTelegramId(), nz(f.getPreview()).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "tuzatish-" + fixId + ".txt", "🤖 Tuzatish #" + fixId + " — to'liq ro'yxat (" + nz(f.getPreview()).split("\n").length + " ta)"))
+            throw new IllegalStateException("To'liq ro'yxat fayli Telegram'ga yuborilmadi — tasdiq so'ralmadi, qayta urining");
         String text = "🤖 <b>Adesk tuzatishi</b> · #" + fixId + "\n" + RULE + "\n" + tgPreview(f)
                 + "\n\nSo'radi: " + esc(p.userName()) + " (Claude orqali)\nTasdiqlaysizmi?";
         Integer msg = sender.sendId(owner.getTelegramId(), text,
@@ -271,10 +276,24 @@ public class AdeskFixService {
                             + fmtTiyin(Math.abs(x.signedTiyin())) + " so'm · «" + cut(x.description()) + "» — o'chiriladi");
                     fp.append("|t").append(id).append(':').append(x.amount()).append(':').append(x.date());
                 }
+                Map<Long, AdCommit> cms = new HashMap<>();
+                if (!cm.isEmpty()) {   // B9 (3.10-4): o'chiriladigan yozuv ko'rsatiladi va izga kiradi (preview'dan keyin o'zgarsa — bajarilmaydi)
+                    LocalDate end = cfg.today() != null && cfg.today().isAfter(cfg.effectiveEnd()) ? cfg.today() : cfg.effectiveEnd();
+                    for (AdCommit c : ad.commitments(cfg.start(), end)) cms.put(c.id(), c);
+                }
                 for (Long id : cm) {
+                    AdCommit c = cms.get(id);
+                    if (c == null) throw new IllegalArgumentException("Adesk'da начисление #" + id + " sinxron davrida topilmadi");
+                    List<AdeskLink> cl = links.findByKindAndAdeskId(COMMIT, id);
+                    boolean linked = cl.stream().anyMatch(AdeskSyncService::linked);
+                    if (!linked && AdeskSyncService.goodsHead(c.description()) == null)
+                        throw new IllegalArgumentException("Adesk начисление #" + id + " («" + cut(c.description()) + "») Adesk'da qo'lda kiritilgan — "
+                                + "MCP o'chirmaydi; kerak bo'lsa Adesk'da qo'lda o'chiring");
                     guardNoLiveMs(COMMIT, id);
-                    ch.add("Adesk начисление #" + id + " — o'chiriladi");
-                    fp.append("|c").append(id).append(':').append(links.findByKindAndAdeskId(COMMIT, id).stream().map(AdeskLink::getStatus).toList());
+                    ch.add("Adesk начисление #" + id + " · " + (c.date() == null ? "?" : c.date().format(DF)) + " · "
+                            + fmtTiyin(AdeskSyncService.tiyin(c.amount())) + " so'm · «" + cut(c.description()) + "» — o'chiriladi");
+                    fp.append("|c").append(id).append(':').append(c.amount()).append(':').append(c.date()).append(':').append(nz(c.description()))
+                            .append(':').append(cl.stream().map(AdeskLink::getStatus).toList());
                 }
             }
             case "resync" -> {
@@ -290,7 +309,7 @@ public class AdeskFixService {
                                 + fmtTiyin(m.sumTiyin()) + " so'm — " + (alive ? "Adesk'ka qayta yuboriladi"
                                 : "MoySklad'da проведён emas (yoki korzinada): Adesk'dagi yozuvi o'chiriladi"));
                         fp.append('|').append(m.id()).append(':').append(m.updated()).append(':').append(m.applicable());
-                    } else if (AdeskMsReader.GOODS_ENTITIES.containsKey(d.entity())) {
+                    } else if (AdeskMsReader.goodsEntities(cfg.retail()).containsKey(d.entity())) {
                         MsGoodsDoc g = msr.goodsDoc(d.entity(), d.id()).orElseThrow(() -> new IllegalArgumentException("MoySklad'da " + d.entity() + " " + d.id() + " yo'q"));
                         inScope(g.date(), null, g.number());
                         boolean alive = g.applicable() && g.sumTiyin() > 0;
@@ -379,6 +398,9 @@ public class AdeskFixService {
                 .orElseThrow(() -> new IllegalArgumentException("MoySklad hujjati Adesk'ka bog'lanmagan"));
         if (!FROM_AD.equals(l.getOrigin()))
             throw new IllegalArgumentException("Hujjat MoySklad'dan kelgan — MoySklad asosiy, Adesk'ni tenglash uchun resync ishlating");
+        // B9 (3.10-5): entity MoySklad PUT yo'liga qo'shiladi — faqat pul hujjati va bog'lanishdagi turi bilan bir xil
+        if (!AdeskMsReader.MONEY_ENTITIES.contains(entity) || !entity.equals(l.getMsType()))
+            throw new IllegalArgumentException("entity noto'g'ri: «" + entity + "» — bu hujjat turi «" + l.getMsType() + "»");
         AdTx x = ad.transaction(l.getAdeskId()).orElseThrow(() -> new IllegalArgumentException("Adesk'da operatsiya #" + l.getAdeskId() + " yo'q"));
         List<Leg> out = new ArrayList<>();
         out.add(new Leg(msr.moneyDoc(entity, msId).orElseThrow(() -> new IllegalArgumentException("MoySklad'da hujjat yo'q")), l, x.date(), Math.abs(x.signedTiyin())));
@@ -467,6 +489,15 @@ public class AdeskFixService {
         sender.edit(chatId, msgId, "🤖 <b>Adesk tuzatishi</b> · #" + f.getId() + "\n" + RULE + "\n" + tgPreview(f) + "\n\n" + esc(l), null);
     }
 
+    /** Preview Telegram xabariga sig'madimi (to'liq ro'yxat fayl bilan yuboriladi). */
+    private static boolean truncated(McpFix f) {
+        int n = 0;
+        for (String s : nz(f.getPreview()).split("\n")) { n += esc(s).length() + 1; if (n > TG_PREVIEW) return true; }
+        return false;
+    }
+
+    static final int TG_PREVIEW = 2600;
+
     /** Telegram uchun preview (4096 belgi chegarasi): sig'maganida birinchi qatorlar va jami son. */
     private static String tgPreview(McpFix f) {
         String[] lines = nz(f.getPreview()).split("\n");
@@ -474,11 +505,11 @@ public class AdeskFixService {
         int shown = 0;
         for (String s : lines) {
             String e = esc(s);
-            if (sb.length() + e.length() > 2600) break;
+            if (sb.length() + e.length() > TG_PREVIEW) break;
             sb.append(e).append("\n");
             shown++;
         }
-        if (shown < lines.length) sb.append("… yana ").append(lines.length - shown).append(" ta qator\n");
+        if (shown < lines.length) sb.append("… yana ").append(lines.length - shown).append(" ta qator — to'liq ro'yxat faylda\n");
         if (lines.length > 1) sb.append("Jami: ").append(lines.length).append(" ta o'zgarish");
         return sb.toString().trim();
     }

@@ -80,7 +80,7 @@ public class AdeskCleanupService {
             if (h != null && linked.contains(c.id())) linkedHeads.add(h);
         }
         Set<String> msHeads = new HashSet<>();
-        for (String e : AdeskMsReader.GOODS_ENTITIES.keySet())
+        for (String e : AdeskMsReader.goodsEntities(cfg.retail()).keySet())
             for (AdeskMsReader.MsGoodsDoc d : msr.goodsDocs(e, cfg.start(), cfg.today(), null))
                 msHeads.add(AdeskSyncService.commitHead(d));
 
@@ -91,7 +91,8 @@ public class AdeskCleanupService {
         List<Item> remove = new ArrayList<>(), keep = new ArrayList<>();
         for (AdCommit c : orphans) {
             String h = AdeskSyncService.goodsHead(c.description());
-            if (linkedHeads.contains(h)) remove.add(new Item(c, h, "Такрор: шу ҳужжатнинг боғланган нусхаси бор"));
+            if (!cfg.retail() && AdeskSyncService.retailHead(h)) keep.add(new Item(c, h, "Чакана савдо ўчиқ — текширилмади, тегилмайди"));
+            else if (linkedHeads.contains(h)) remove.add(new Item(c, h, "Такрор: шу ҳужжатнинг боғланган нусхаси бор"));
             else if (!msHeads.contains(h)) remove.add(new Item(c, h, "MoySklad'да бу ҳужжат йўқ"));
             else keep.add(new Item(c, h, "MoySklad'да бор, боғланмаган — тегилмайди"));
         }

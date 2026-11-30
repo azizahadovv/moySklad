@@ -255,7 +255,10 @@ public class Jobs {
             jobOk("MoySklad sinxron");
         } catch (Exception e) {
             jobFail("MoySklad sinxron", e);
-            log.error("Sinxron xatosi: {}", e.getMessage(), e);
+            // B1: 401/403 da xabarni MsAuthMonitor yuboradi; log har 30 soniyada stack trace bilan to'lmasin
+            if (e instanceof uz.kassa.service.moysklad.MsAuthException) {
+                if (uz.kassa.service.LogThrottle.allow("jobs.ms.sync.auth", 600_000L)) log.warn("Sinxron to'xtadi: {}", e.getMessage());
+            } else log.error("Sinxron xatosi: {}", e.getMessage(), e);
         }
     }
 
@@ -272,7 +275,9 @@ public class Jobs {
             jobOk("MoySklad tekshiruv (reconcile)");
         } catch (Exception e) {
             jobFail("MoySklad tekshiruv (reconcile)", e);
-            log.error("Reconcile xatosi: {}", e.getMessage(), e);
+            if (e instanceof uz.kassa.service.moysklad.MsAuthException) {
+                if (uz.kassa.service.LogThrottle.allow("jobs.ms.reconcile.auth", 600_000L)) log.warn("Reconcile to'xtadi: {}", e.getMessage());
+            } else log.error("Reconcile xatosi: {}", e.getMessage(), e);
         }
     }
 

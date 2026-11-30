@@ -207,6 +207,8 @@ public class AdminMoySkladService {
                         : n == -2 ? "⚠️ MoySklad tokeni ishlamayapti — hech narsa o'chirilmadi."
                         : "✅ <b>Қайта юклаш tugadi.</b> MoySklad'dan <b>" + n + "</b> ta hujjat yuklandi.\n"
                           + "❗️ Naqd qoldiqlarni 💼 Бошланғич қолдиқ yoki 🛠 Корректировка orqali kiriting.");
+            } catch (MoySkladSyncService.ReloadIncompleteException e) {   // B1: chala qolsa «tugadi» emas
+                sender.send(chat, "⚠️ <b>Қайта юклаш chala qoldi</b>\n\n" + TextUtil.esc(e.getMessage()));
             } catch (Exception e) { sender.send(chat, "⚠️ Qayta yuklash xatosi: " + TextUtil.esc(e.getMessage())); }
         }, "web-reload").start();
     }

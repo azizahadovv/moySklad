@@ -36,6 +36,19 @@ public class AdeskMsReader {
         GOODS_ENTITIES.put("salesreturn", "in");
         GOODS_ENTITIES.put("purchasereturn", "out");
     }
+    /** B7 (E8): chakana savdo — faqat adesk.retail yoqiq bo'lsa o'qiladi. */
+    public static final Map<String, String> RETAIL_ENTITIES = new LinkedHashMap<>();
+    /** Barcha tovar hujjatlari (yo'nalishni aniqlash, kursorlarni tozalash uchun). */
+    public static final Map<String, String> ALL_GOODS = new LinkedHashMap<>();
+    static {
+        RETAIL_ENTITIES.put("retaildemand", "out");
+        RETAIL_ENTITIES.put("retailsalesreturn", "in");
+        ALL_GOODS.putAll(GOODS_ENTITIES);
+        ALL_GOODS.putAll(RETAIL_ENTITIES);
+    }
+
+    /** Sinxron o'qiydigan tovar hujjatlari: chakana — sozlama yoqiq bo'lsa. */
+    public static Map<String, String> goodsEntities(boolean retail) { return retail ? ALL_GOODS : GOODS_ENTITIES; }
 
     /* ==================== obyektlar ==================== */
 
@@ -247,13 +260,31 @@ public class AdeskMsReader {
 
     /* ==================== hujjatlar ==================== */
 
-    /** Pul hujjatlari: sana [from, to] (bot vaqti, kun bo'yicha), ixtiyoriy updatedFrom. to == null — yuqori chegarasiz. */
+    /**
+     * Pul hujjatlari: sana [from, to] (bot vaqti, kun bo'yicha), ixtiyoriy updatedFrom. to == null — yuqori chegarasiz.
+     * Biror tur 403 (ruxsat yo'q) bo'lsa — qolganlari o'qiladi va {@link MsPartialRead} (o'qilganlari + yiqilgan turlar) tashlanadi;
+     * chaqiruvchi faqat o'sha turni to'xtatadi. 401 — {@link uz.kassa.service.moysklad.MsAuthException}, hammasi to'xtaydi.
+     */
     public List<MsMoneyDoc> moneyDocs(LocalDate from, LocalDate to, LocalDateTime updatedFrom, Map<String, String> currencies) {
         List<MsMoneyDoc> out = new ArrayList<>();
+        Set<String> forbidden = new LinkedHashSet<>();
+        for (String e : MONEY_ENTITIES) {
+            try { out.addAll(moneyDocs(e, from, to, updatedFrom, currencies)); }
+            catch (uz.kassa.service.moysklad.MsAuthException ex) {
+                if (!ex.forbidden()) throw ex;
+                forbidden.add(e);
+            }
+        }
+        if (!forbidden.isEmpty()) throw new MsPartialRead(out, forbidden);
+        return out;
+    }
+
+    /** Bitta tur pul hujjatlari (masalan 403 dan keyin orqada qolgan tur o'z kursoridan o'qilganda). */
+    public List<MsMoneyDoc> moneyDocs(String entity, LocalDate from, LocalDate to, LocalDateTime updatedFrom, Map<String, String> currencies) {
+        List<MsMoneyDoc> out = new ArrayList<>();
         String base = currencies.getOrDefault("BASE", "");
-        for (String e : MONEY_ENTITIES)
-            for (JsonNode r : ms.listAll("entity/" + e + "?limit=1000&filter=" + enc(period(from, to, updatedFrom)), 400))
-                out.add(toMoney(r, e, currencies, base, from));
+        for (JsonNode r : ms.listAll("entity/" + entity + "?limit=1000&filter=" + enc(period(from, to, updatedFrom)), 400))
+            out.add(toMoney(r, entity, currencies, base, from));
         return out;
     }
 
@@ -320,6 +351,23 @@ public class AdeskMsReader {
         }
         if (r == null) throw new IllegalStateException("MoySklad hujjatni o'qishga ruxsat bermadi (" + path + ")");
         return r.has("id") ? r : null;
+    }
+
+    /**
+     * B8: MoySklad «Прибыльность» (report/profit/byproduct) [from, to] — {Выручка, Себестоимость} tiyinda:
+     * Выручка = sellSum − returnSum, Себестоимость = sellCostSum − returnCostSum (2026-11-30 user). Kunlar — Toshkent bo'yicha.
+     */
+    public long[] profit(LocalDate from, LocalDate to) {
+        String q = "report/profit/byproduct?limit=1000&momentFrom=" + enc(ms.filterTime(from.atStartOfDay()))
+                + "&momentTo=" + enc(ms.filterTime(to.plusDays(1).atStartOfDay()));
+        double sell = 0, sellCost = 0, ret = 0, retCost = 0;
+        for (JsonNode r : ms.listAll(q, 50)) {
+            sell += r.path("sellSum").asDouble(0);
+            sellCost += r.path("sellCostSum").asDouble(0);
+            ret += r.path("returnSum").asDouble(0);
+            retCost += r.path("returnCostSum").asDouble(0);
+        }
+        return new long[]{Math.round(sell - ret), Math.round(sellCost - retCost)};
     }
 
     /** Tovar hujjatlari (pozitsiyalari bilan): supply / demand / salesreturn / purchasereturn. */

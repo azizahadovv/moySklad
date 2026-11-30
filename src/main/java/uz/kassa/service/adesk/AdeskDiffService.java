@@ -62,11 +62,12 @@ public class AdeskDiffService {
     private static final DateTimeFormatter D = DateTimeFormatter.ofPattern("dd.MM.yyyy");
     private static final Map<String, String> RU = new LinkedHashMap<>();
     static {
-        for (String e : List.of("cashin", "cashout", "paymentin", "paymentout", "demand", "supply", "salesreturn", "purchasereturn"))
+        for (String e : List.of("cashin", "cashout", "paymentin", "paymentout", "demand", "supply", "salesreturn", "purchasereturn",
+                "retaildemand", "retailsalesreturn"))
             RU.put(e, AdeskSyncService.ruName(e));
     }
     private static final Pattern MONEY_REF = Pattern.compile("(?:MS |→ )(Приходный ордер|Расходный ордер|Входящий платёж|Исходящий платёж) №([^\\s·→…]+)");
-    private static final Pattern GOODS_HEAD = Pattern.compile("^MS (Отгрузка|Приёмка|Возврат покупателя|Возврат поставщику) №(\\S+)$");
+    private static final Pattern GOODS_HEAD = Pattern.compile("^MS (Отгрузка|Приёмка|Возврат покупателя|Возврат поставщику|Розничная продажа|Розничный возврат) №(\\S+)$");
     private static final Pattern AD_MARK = Pattern.compile("\\[Adesk #(\\d+)");
     private static final Pattern DUP_MARK = Pattern.compile("\\[Adesk #\\d+.* · MS ");
 
@@ -162,10 +163,18 @@ public class AdeskDiffService {
             if (off.contains(d.accountKey())) rule.merge("hisob uzilgan", 1, Integer::sum);   // 🚫 uzilgan hisob — sinxron ataylab yubormaydi
             else docs.add(new Doc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.applicable() && d.sumTiyin() > 0, d.description(),
                     d.agentType(), d.agentId(), d.accountKey(), d.updated(), true));
-        for (String e : AdeskMsReader.GOODS_ENTITIES.keySet())
-            for (MsGoodsDoc d : msr.goodsDocsLite(e, from, to))
+        for (String e : AdeskMsReader.goodsEntities(cfg.retail()).keySet()) {   // B7: chakana — sozlama yoqiq bo'lsa
+            List<MsGoodsDoc> gd;
+            try { gd = msr.goodsDocsLite(e, from, to); }
+            catch (uz.kassa.service.moysklad.MsAuthException ex) {
+                if (!ex.forbidden()) throw ex;
+                rule.merge("403: " + AdeskSyncService.ruName(e) + " ўқилмади", 1, Integer::sum);   // qolganlari solishtiriladi
+                continue;
+            }
+            for (MsGoodsDoc d : gd)
                 docs.add(new Doc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.applicable() && d.sumTiyin() > 0, d.description(),
                         d.agentType(), d.agentId(), null, d.updated(), false));
+        }
         List<Ad> ads = new ArrayList<>();
         for (AdTx t : ad.transactions(from, to))
             if (!t.planned()) ads.add(new Ad(t.id(), false, t.income(), Math.abs(t.signedTiyin()), t.date(), nz(t.description()), t.accountId(),
@@ -178,6 +187,7 @@ public class AdeskDiffService {
         for (AdeskLink l : repo.findByKind(MONEY)) x.money.put(l.getMsKey(), l);
         for (AdeskLink l : repo.findByKind(COMMIT)) x.commit.put(l.getMsKey(), l);
         for (AdeskLink l : repo.findByKind(ACCOUNT)) if (linked(l)) { x.accName.put(l.getMsKey(), nz(l.getName())); x.adAcc.add(l.getAdeskId()); }
+        for (AdeskLink l : repo.findByKind(ADJUST)) if (linked(l)) x.adjust.add(l.getAdeskId());
         Map<String, Ad> adByKey = new LinkedHashMap<>();
         ads.forEach(a -> adByKey.put(a.key(), a));
         Map<String, List<Ad>> pairs = new HashMap<>();
@@ -236,6 +246,7 @@ public class AdeskDiffService {
         Set<String> done = new HashSet<>();
         for (Ad a : ads) {
             if (used.contains(a.key()) || done.contains(a.key())) continue;
+            if (!a.commit() && x.adjust.contains(a.id())) continue;   // B4: korrektirovka — MoySklad qoldig'idan, farq emas
             List<Ad> group = new ArrayList<>(List.of(a));
             if (a.transfer() && a.pairedId() != null) {
                 Ad p = adByKey.get("t:" + a.pairedId());
@@ -252,6 +263,8 @@ public class AdeskDiffService {
         final Map<String, AdeskLink> money = new HashMap<>(), commit = new HashMap<>();
         final Map<String, String> accName = new HashMap<>();
         final Set<Long> adAcc = new HashSet<>();
+        /** B4: bot yozgan «Корректировка остатков» operatsiyalari — «Adesk'da qo'lda» farq emas. */
+        final Set<Long> adjust = new HashSet<>();
         int lookups = 0;
 
         AdeskLink link(Doc d) { return (d.money() ? money : commit).get(d.id()); }

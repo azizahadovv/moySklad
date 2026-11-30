@@ -52,6 +52,9 @@ app:
   adesk:
     token: ${ADESK_TOKEN:}
     base-url: ${ADESK_BASE_URL:https://api.adesk.ru}
+    # B2.1: Adesk'ni faqat shu nomli mashina boshqaradi (host /etc/hostname, docker-compose ulaydi). Bo'sh — Adesk o'chiq.
+    host: ${ADESK_HOST:}
+    host-file: ${ADESK_HOST_FILE:/etc/host_hostname}
   reminder-hour: 21
   webapp-url: ${WEBAPP_URL:}
   gsheet:

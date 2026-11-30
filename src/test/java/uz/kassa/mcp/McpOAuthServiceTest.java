@@ -39,6 +39,7 @@ class McpOAuthServiceTest {
     AppUserRepo users;
     Sender sender;
     McpOAuthService svc;
+    uz.kassa.service.adesk.AdeskConfig cfg;
     Map<String, McpOAuthClient> cs = new HashMap<>();
     Map<String, McpOAuthRequest> rs = new HashMap<>();
     AppUser admin = AppUser.builder().id(5L).fullName("Aziz").role(Role.SUPERADMIN).telegramId(77L).build();
@@ -60,7 +61,8 @@ class McpOAuthServiceTest {
         when(requests.findByCodeHash(anyString())).thenAnswer(i -> rs.values().stream().filter(r -> i.getArgument(0).equals(r.getCodeHash())).findFirst());
         when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(admin));
         when(tokens.issueOAuth(anyLong(), anyString(), anyString())).thenReturn("kno_TOKEN");
-        svc = new McpOAuthService(clients, requests, tokens, users, sender, OM);
+        cfg = mock(uz.kassa.service.adesk.AdeskConfig.class);
+        svc = new McpOAuthService(clients, requests, tokens, users, sender, OM, cfg);
     }
 
     static String challenge(String verifier) throws Exception {
@@ -197,12 +199,12 @@ class McpOAuthServiceTest {
     @Test
     void pendingRequestsAreCappedAndMessageShowsWhereItGoes() throws Exception {
         String c = register();
-        for (int i = 0; i < 3; i++) svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s" + i);
+        for (int i = 0; i < McpOAuthService.MAX_PENDING; i++) svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s" + i);
         McpOAuthService.OAuthException e = assertThrows(McpOAuthService.OAuthException.class,
                 () -> svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s4"));
         assertEquals("temporarily_unavailable", e.error);
-        verify(sender, times(3)).send(eq(77L), contains("claude.ai"), any(ReplyKeyboard.class));
-        verify(sender, times(3)).send(eq(77L), contains("o'zingiz ulanmayotgan"), any(ReplyKeyboard.class));
+        verify(sender, times(McpOAuthService.MAX_PENDING)).send(eq(77L), contains("claude.ai"), any(ReplyKeyboard.class));
+        verify(sender, times(McpOAuthService.MAX_PENDING)).send(eq(77L), contains("o'zingiz ulanmayotgan"), any(ReplyKeyboard.class));
         // muddati o'tganlar tozalanadi va joy bo'shaydi
         rs.values().forEach(r -> r.setExpiresAt(Instant.now().minusSeconds(1)));
         svc.authorize(c, CB, "code", challenge(VERIFIER), "S256", "s5");
@@ -214,5 +216,105 @@ class McpOAuthServiceTest {
     void unusedClientsArePurgedOverTheCap() throws Exception {
         for (int i = 0; i < 25; i++) register();
         verify(clients, atLeastOnce()).deleteAll(anyList());
+    }
+
+    /* ---------- B9 (AUDIT 3.10-1): IP cheklovi, kutayotgan so'rovlar, bitta SuperAdmin ---------- */
+
+    McpOAuthRequest ask(String clientId, String ip) throws Exception {
+        return svc.authorize(clientId, CB, "code", challenge(VERIFIER), "S256", "st", ip);
+    }
+
+    /** Bitta IP — bitta kutayotgan so'rov: qayta urinish eskisini almashtiradi (sahifa yangilansa ega 5 daqiqa kutmaydi). */
+    @Test
+    void sameIpRetryReplacesItsPendingRequest() throws Exception {
+        String c = register();
+        McpOAuthRequest first = ask(c, "203.0.113.9");
+        McpOAuthRequest second = ask(c, "203.0.113.9");
+        assertNotEquals(first.getId(), second.getId());
+        assertTrue(first.getExpiresAt().isBefore(java.time.Instant.now().plusSeconds(1)), "eskisi yopildi");
+        assertEquals(McpOAuthService.EXPIRED, svc.poll(first.getId()).status());
+        long pendingFromIp = rs.values().stream().filter(r -> McpOAuthRequest.PENDING.equals(r.getStatus())
+                && r.getExpiresAt().isAfter(java.time.Instant.now())).count();
+        assertEquals(1, pendingFromIp);
+    }
+
+    /** Begona IP so'rov yuborsa ham egasi (boshqa IP) ulanadi. */
+    @Test
+    void strangerCannotBlockTheOwner() throws Exception {
+        String c = register();
+        ask(c, "203.0.113.9");
+        ask(c, "203.0.113.9");
+        assertNotNull(ask(c, "198.51.100.7"), "egasi bloklanmaydi");
+    }
+
+    @Test
+    void authorizeAttemptsPerIpAreCapped() throws Exception {
+        String c = register();
+        for (int i = 0; i < McpOAuthService.AUTH_PER_HOUR; i++) {
+            McpOAuthRequest r = ask(c, "203.0.113.9");
+            r.setStatus(McpOAuthRequest.DENIED);   // kutayotgan qolmasin — faqat soatlik chegara tekshiriladi
+        }
+        assertThrows(McpOAuthService.OAuthException.class, () -> ask(c, "203.0.113.9"));
+        assertNotNull(ask(c, "198.51.100.7"));
+    }
+
+    @Test
+    void registrationsPerIpAreCapped() throws Exception {
+        String body = "{\"client_name\":\"x\",\"redirect_uris\":[\"" + CB + "\"]}";
+        for (int i = 0; i < McpOAuthService.REGISTER_PER_HOUR; i++) svc.register(OM.readTree(body), "203.0.113.9");
+        McpOAuthService.OAuthException e = assertThrows(McpOAuthService.OAuthException.class, () -> svc.register(OM.readTree(body), "203.0.113.9"));
+        assertEquals("temporarily_unavailable", e.error);
+        assertNotNull(svc.register(OM.readTree(body), "198.51.100.7"));
+    }
+
+    @Test
+    void tooManyRedirectUrisAreRefused() throws Exception {
+        StringBuilder u = new StringBuilder();
+        for (int i = 0; i <= McpOAuthService.MAX_REDIRECTS; i++) u.append(i == 0 ? "" : ",").append("\"http://localhost:").append(3000 + i).append("/cb\"");
+        McpOAuthService.OAuthException e = assertThrows(McpOAuthService.OAuthException.class,
+                () -> svc.register(OM.readTree("{\"redirect_uris\":[" + u + "]}"), "198.51.100.7"));
+        assertEquals("invalid_redirect_uri", e.error);
+    }
+
+    /** Ulanish so'rovi faqat bitta SuperAdmin'ga (birinchisi) — har begona so'rov hammaga spam bo'lmasin. */
+    @Test
+    void onlyOneSuperAdminIsAsked() throws Exception {
+        AppUser second = AppUser.builder().id(9L).fullName("Ikkinchi").role(Role.SUPERADMIN).telegramId(88L).build();
+        when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(second, admin));
+        ask(register(), "198.51.100.7");
+        verify(sender).send(eq(77L), anyString(), any());
+        verify(sender, never()).send(eq(88L), anyString(), any());
+    }
+
+    /* ---------- 2026-11-30 user: so'rov faqat MCP egasiga (mcp.owner), faqat u tasdiqlaydi ---------- */
+
+    AppUser owner9 = AppUser.builder().id(9L).fullName("Ega").role(Role.SUPERADMIN).telegramId(88L).active(true).build();
+
+    @Test
+    void ownerSettingDecidesWhoIsAsked() throws Exception {
+        when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(admin, owner9));
+        when(cfg.mcpOwner()).thenReturn(9L);
+        when(users.findById(9L)).thenReturn(Optional.of(owner9));
+        ask(register(), "198.51.100.7");
+        verify(sender).send(eq(88L), anyString(), any());
+        verify(sender, never()).send(eq(77L), anyString(), any());
+    }
+
+    @Test
+    void onlyTheOwnerCanApprove() throws Exception {
+        when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(admin, owner9));
+        when(cfg.mcpOwner()).thenReturn(9L);
+        when(users.findById(9L)).thenReturn(Optional.of(owner9));
+        McpOAuthRequest r = ask(register(), "198.51.100.7");
+        svc.onTelegram(r.getId(), true, admin, 77L);
+        assertEquals(McpOAuthRequest.PENDING, rs.get(r.getId()).getStatus(), "boshqa SuperAdmin tasdiqlay olmaydi");
+        svc.onTelegram(r.getId(), true, owner9, 88L);
+        assertEquals(McpOAuthRequest.APPROVED, rs.get(r.getId()).getStatus());
+    }
+
+    @Test
+    void withoutSettingTheFirstSuperAdminIsTheOwner() {
+        when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(owner9, admin));
+        assertEquals(5L, svc.owner().orElseThrow().getId());
     }
 }

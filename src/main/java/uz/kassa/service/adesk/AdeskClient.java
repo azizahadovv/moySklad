@@ -32,8 +32,63 @@ public class AdeskClient {
     public record AdLegal(long id, String name, String inn) {}
     public record AdAccount(long id, String name, String type, Long legalEntityId, BigDecimal amount,
                             BigDecimal initialAmount, LocalDate initialDate, String status, String currency) {}
-    public record AdCategory(long id, String name, int type, boolean ownerTransfer, boolean archived) {}
+    /** pnlSection — Adesk statyasi P&L'da (default) yoki tashqarida (exclude); Adesk ro'yxatda bermasa — "" (noma'lum). */
+    public record AdCategory(long id, String name, int type, boolean ownerTransfer, boolean archived, String pnlSection) {
+        public AdCategory(long id, String name, int type, boolean ownerTransfer, boolean archived) {
+            this(id, name, type, ownerTransfer, archived, "");
+        }
+    }
     public record AdContractor(long id, String name, String phone) {}
+    /** B8: P&L (метод начисления) oyma-oy, tiyinda. materialCost — «Материальные расходы» (shipments); topilmasa null. */
+    public record Pnl(List<java.time.YearMonth> periods, List<Long> revenue, List<Long> materialCost) {}
+
+    /**
+     * B8 (2026-11-30 user): Adesk veb-ilovasining P&L hisoboti — POST business-analytics/pnl (range=custom). api/v1 bu yo'lni bermasa
+     * yoki javob tanish bo'lmasa — bo'sh (solishtiruv «out» majburiyatlarga o'tadi). Token/obuna xatosi — yashirilmaydi.
+     * Выручка = directIncomes.totalsByStep, Себестоимость = directOutcomes.variableCosts «Материальные расходы» (rowType shipments).
+     */
+    public Optional<Pnl> pnl(LocalDate from, LocalDate to) {
+        JsonNode j;
+        try {
+            Map<String, String> f = new LinkedHashMap<>();
+            f.put("range", "custom");
+            f.put("range_start", from.toString());
+            f.put("range_end", to.toString());
+            j = http.postForm("business-analytics/pnl", f);
+        } catch (AdeskHttp.AdeskException e) {
+            if (e.fatal) throw e;
+            return Optional.empty();
+        }
+        try {
+            if (j == null || !j.path("periods").isArray() || j.path("periods").isEmpty()) return Optional.empty();
+            List<java.time.YearMonth> periods = new ArrayList<>();
+            for (JsonNode p : j.path("periods")) periods.add(java.time.YearMonth.parse(p.asText().trim().substring(0, 7)));
+            List<Long> revenue = steps(j.path("directIncomes").path("totalsByStep"), periods.size());
+            if (revenue == null) return Optional.empty();
+            List<Long> cost = null;
+            for (JsonNode it : j.path("directOutcomes").path("variableCosts").path("items"))
+                if ("Материальные расходы".equals(it.path("name").asText("").trim()) && "shipments".equals(it.path("rowType").asText(""))) {
+                    cost = steps(it.path("totalsByStep"), periods.size());
+                    if (cost != null) cost = cost.stream().map(Math::abs).toList();
+                    break;
+                }
+            return Optional.of(new Pnl(periods, revenue, cost));
+        } catch (RuntimeException e) {   // tanish bo'lmagan javob — zaxira yo'l
+            return Optional.empty();
+        }
+    }
+
+    /** totalsByStep: satr ("123.45") yoki obyekt ({"amount":"123.45"}) — tiyinga; uzunligi davrlar soniga teng bo'lmasa — null. */
+    private static List<Long> steps(JsonNode arr, int n) {
+        if (!arr.isArray() || arr.size() != n) return null;
+        List<Long> out = new ArrayList<>();
+        for (JsonNode s : arr) {
+            String v = (s.isObject() ? s.path("amount").asText("") : s.asText("")).replace(" ", "").replace(',', '.');
+            if (v.isBlank()) return null;
+            out.add(new java.math.BigDecimal(v).movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).longValueExact());
+        }
+        return out;
+    }
     public record AdUnit(long id, String name, String symbol) {}
     public record AdProduct(long id, String name, String sku, int type) {}
     /** pairedId — perevodning ikkinchi legi (Adesk «pairedTransactionId»), oddiy operatsiyada null. */
@@ -55,6 +110,10 @@ public class AdeskClient {
         }
     }
 
+    /* B2.5 (AUDIT 3.9-6): yaratish so'rovlari (legal-entity, bank-account, category, contractor, product, commitment,
+     * transactions/create, transfer) idempotent emas — timeout/5xx da qayta yuborilmaydi, faqat 429 da. Keyingi yurish hujjatni
+     * Adesk'da qidirib bog'laydi (takeFree, importedId/izoh). O'qish, yangilash va o'chirish — qayta yuboriladi. */
+
     /* ==================== yuridik shaxslar ==================== */
 
     public List<AdLegal> legalEntities() {
@@ -67,7 +126,7 @@ public class AdeskClient {
         p.put("name", cut(name, 210));
         if (fullName != null && !fullName.isBlank()) p.put("full_name", cut(fullName, 255));
         if (inn != null && !inn.isBlank()) p.put("inn", cut(inn, 20));
-        JsonNode j = http.postForm("legal-entity", p).path("legalEntity");
+        JsonNode j = http.postForm("legal-entity", p, false).path("legalEntity");
         return new AdLegal(j.path("id").asLong(), j.path("name").asText(name), j.path("inn").asText(""));
     }
 
@@ -91,7 +150,7 @@ public class AdeskClient {
             p.put("initial_amount", initialAmount.toPlainString());
             p.put("initial_amount_date", initialDate.format(ISO));
         }
-        return account(http.postForm("bank-account", p).path("bankAccount"));
+        return account(http.postForm("bank-account", p, false).path("bankAccount"));
     }
 
     /** Boshlang'ich qoldiqni (va nom/turini) yangilash. Adesk talabi: name har doim yuboriladi. */
@@ -119,7 +178,8 @@ public class AdeskClient {
         List<AdCategory> out = new ArrayList<>();
         for (JsonNode c : j.path("categories"))
             out.add(new AdCategory(c.path("id").asLong(), c.path("name").asText(""), c.path("type").asInt(0),
-                    c.path("isOwnerTransfer").asBoolean(false), c.path("isArchived").asBoolean(false)));
+                    c.path("isOwnerTransfer").asBoolean(false), c.path("isArchived").asBoolean(false),
+                    c.path("pnlSection").asText(c.path("pnl_section").asText("")).trim()));   // B4: bo'lmasa — noma'lum
         return out;
     }
 
@@ -130,7 +190,20 @@ public class AdeskClient {
         p.put("type", String.valueOf(type));
         p.put("kind", String.valueOf(kind));
         p.put("is_owner_transfer", String.valueOf(ownerTransfer));
-        JsonNode c = http.postForm("transactions/category", p).path("category");
+        JsonNode c = http.postForm("transactions/category", p, false).path("category");
+        return new AdCategory(c.path("id").asLong(), c.path("name").asText(name), c.path("type").asInt(type), ownerTransfer, false);
+    }
+
+    /** extra — qo'shimcha maydonlar (B4: P&L'dan chiqarish, AdeskConfig.PNL_EXCLUDE); bo'sh — oddiy yaratish. */
+    public AdCategory createCategory(String name, int type, int kind, boolean ownerTransfer, Map<String, String> extra) {
+        if (extra == null || extra.isEmpty()) return createCategory(name, type, kind, ownerTransfer);
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("name", cut(name, 210));
+        p.put("type", String.valueOf(type));
+        p.put("kind", String.valueOf(kind));
+        p.put("is_owner_transfer", String.valueOf(ownerTransfer));
+        p.putAll(extra);
+        JsonNode c = http.postForm("transactions/category", p, false).path("category");
         return new AdCategory(c.path("id").asLong(), c.path("name").asText(name), c.path("type").asInt(type), ownerTransfer, false);
     }
 
@@ -142,7 +215,7 @@ public class AdeskClient {
     }
 
     public AdContractor createContractor(String name, String phone, String email, String description) {
-        JsonNode j = http.postForm("contractor", contractorParams(name, phone, email, description)).path("contractor");
+        JsonNode j = http.postForm("contractor", contractorParams(name, phone, email, description), false).path("contractor");
         return new AdContractor(j.path("id").asLong(), j.path("name").asText(name), j.path("phoneNumber").asText(""));
     }
 
@@ -176,7 +249,7 @@ public class AdeskClient {
 
     /** params — Adesk form maydonlari (type, name, sku, unit/unit_name, with_initial_batch, initial_batch_*). */
     public AdProduct createProduct(Map<String, String> params) {
-        JsonNode j = http.postForm("warehouse/product", params).path("product");
+        JsonNode j = http.postForm("warehouse/product", params, false).path("product");
         return new AdProduct(j.path("id").asLong(), j.path("name").asText(params.get("name")), j.path("sku").asText(""), j.path("type").asInt(1));
     }
 
@@ -193,7 +266,7 @@ public class AdeskClient {
         txs.forEach(arr::add);
         body.put("applyImportRules", false);
         body.put("applyImportAutomation", false);
-        JsonNode j = http.postJson("transactions/create", body);
+        JsonNode j = http.postJson("transactions/create", body, false);
         Map<String, Long> out = new LinkedHashMap<>();
         JsonNode list = j.path("data").path("transactions");
         for (int i = 0; i < list.size(); i++) {
@@ -294,7 +367,7 @@ public class AdeskClient {
     /* ==================== majburiyatlar (начисления / отгрузки) ==================== */
 
     public long createCommitment(Map<String, String> params) {
-        return http.postForm("commitment", params).path("commitment").path("id").asLong();
+        return http.postForm("commitment", params, false).path("commitment").path("id").asLong();
     }
 
     public void removeCommitment(long id) {

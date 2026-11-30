@@ -47,10 +47,37 @@ public class McpOAuthService {
     public record PollResult(String status, String redirect) {}
 
     static final Duration REQUEST_TTL = Duration.ofMinutes(5);
-    /** Bir vaqtda kutayotgan ulanish so'rovlari: har biri hamma SuperAdmin'ga Telegram xabari — spam bo'lmasin. */
-    static final int MAX_PENDING = 3;
+    /** Bir vaqtda kutayotgan ulanish so'rovlari (umumiy). B9: bitta IP — bittadan ko'p emas, begona egani bloklamasin. */
+    static final int MAX_PENDING = 10;
     /** Ro'yxatdagi mijozlar chegarasi; oshsa kalitsiz eskilari o'chiriladi. */
     static final int MAX_CLIENTS = 20;
+    /** B9 (AUDIT 3.10-1): IP bo'yicha — soatiga ulanish so'rovi va ro'yxat, bir vaqtda kutayotgan so'rov; redirect_uris soni. */
+    static final int AUTH_PER_HOUR = 10, REGISTER_PER_HOUR = 5, PENDING_PER_IP = 1, MAX_REDIRECTS = 5;
+    private static final long HOUR_MS = 3_600_000L;
+    private final Map<String, Deque<Long>> regHits = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Deque<Long>> authHits = new java.util.concurrent.ConcurrentHashMap<>();
+    /** So'rov → IP (5 daqiqalik, xotirada — qayta yonishda yo'qolishi zararsiz). */
+    private final Map<String, String> reqIp = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Soatlik chegara (sirpanuvchi oyna). IP noma'lum — cheklanmaydi (faqat umumiy chegara). */
+    private static boolean hit(Map<String, Deque<Long>> m, String ip, int limit) {
+        if (ip == null || ip.isBlank()) return true;
+        long now = System.currentTimeMillis();
+        if (m.size() > 5000) m.entrySet().removeIf(e -> { synchronized (e.getValue()) { return e.getValue().isEmpty() || now - e.getValue().peekLast() > HOUR_MS; } });
+        Deque<Long> q = m.computeIfAbsent(ip, k -> new ArrayDeque<>());
+        synchronized (q) {
+            while (!q.isEmpty() && now - q.peekFirst() > HOUR_MS) q.pollFirst();
+            if (q.size() >= limit) return false;
+            q.addLast(now);
+            return true;
+        }
+    }
+
+    public JsonNode register(JsonNode body) { return register(body, null); }
+
+    public McpOAuthRequest authorize(String clientId, String redirectUri, String responseType, String codeChallenge, String method, String state) {
+        return authorize(clientId, redirectUri, responseType, codeChallenge, method, state, null);
+    }
     /** Claude ilovalarining OAuth qaytish manzillari (boshqa https sayt qabul qilinmaydi). */
     static final Set<String> CLAUDE_CALLBACKS = Set.of("https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback");
     static final String EXPIRED = "EXPIRED";
@@ -63,17 +90,35 @@ public class McpOAuthService {
     private final Sender sender;
     private final ObjectMapper om;
 
+    private final uz.kassa.service.adesk.AdeskConfig cfg;
+
     public McpOAuthService(McpOAuthClientRepo clients, McpOAuthRequestRepo requests, McpTokenService tokens, AppUserRepo users,
-                           Sender sender, ObjectMapper om) {
-        this.clients = clients; this.requests = requests; this.tokens = tokens; this.users = users; this.sender = sender; this.om = om;
+                           Sender sender, ObjectMapper om, uz.kassa.service.adesk.AdeskConfig cfg) {
+        this.clients = clients; this.requests = requests; this.tokens = tokens; this.users = users; this.sender = sender; this.om = om; this.cfg = cfg;
+    }
+
+    /**
+     * MCP egasi (2026-11-30 user): sozlamadagi mcp.owner (faol SuperAdmin bo'lsa), bo'lmasa birinchi SuperAdmin (eng kichik id —
+     * botni yaratgan). Ulanish so'rovi faqat unga boradi va faqat u tasdiqlaydi.
+     */
+    public Optional<AppUser> owner() {
+        Long id = cfg == null ? null : cfg.mcpOwner();
+        if (id != null) {
+            Optional<AppUser> u = users.findById(id).filter(x -> x.isActive() && x.getRole() == Role.SUPERADMIN);
+            if (u.isPresent()) return u;
+        }
+        return users.findByRoleAndActiveTrue(Role.SUPERADMIN).stream().min(Comparator.comparing(AppUser::getId));
     }
 
     /* ==================== ro'yxat ==================== */
 
-    public JsonNode register(JsonNode body) {
+    public JsonNode register(JsonNode body, String ip) {
+        if (!hit(regHits, ip, REGISTER_PER_HOUR))
+            throw new OAuthException("temporarily_unavailable", "Bu manzildan ro'yxatdan o'tish ko'p — keyinroq urining");
         List<String> uris = new ArrayList<>();
         body.path("redirect_uris").forEach(n -> uris.add(n.asText("")));
         if (uris.isEmpty()) throw new OAuthException("invalid_redirect_uri", "redirect_uris bo'sh");
+        if (uris.size() > MAX_REDIRECTS) throw new OAuthException("invalid_redirect_uri", "redirect_uris ko'p (ko'pi bilan " + MAX_REDIRECTS + ")");
         for (String u : uris) if (!redirectAllowed(u)) throw new OAuthException("invalid_redirect_uri", "Ruxsat etilmagan redirect_uri: " + u);
         String name = body.path("client_name").asText("Claude").trim();
         purgeClients();
@@ -133,30 +178,52 @@ public class McpOAuthService {
 
     /* ==================== avtorizatsiya ==================== */
 
-    public McpOAuthRequest authorize(String clientId, String redirectUri, String responseType, String codeChallenge, String method, String state) {
+    public McpOAuthRequest authorize(String clientId, String redirectUri, String responseType, String codeChallenge, String method, String state,
+                                     String ip) {
         McpOAuthClient c = clients.findById(clientId == null ? "" : clientId)
                 .orElseThrow(() -> new OAuthException("invalid_client", "Noma'lum client_id"));
         if (!registeredUris(c).contains(redirectUri)) throw new OAuthException("invalid_request", "redirect_uri ro'yxatdan o'tmagan");
         if (!"code".equals(responseType)) throw new OAuthException("unsupported_response_type", "Faqat response_type=code");
         if (!"S256".equals(method) || codeChallenge == null || codeChallenge.isBlank())
             throw new OAuthException("invalid_request", "PKCE S256 majburiy (code_challenge, code_challenge_method=S256)");
-        if (purgeRequests() >= MAX_PENDING)
+        int live = purgeRequests();
+        if (ip != null && !ip.isBlank()) {   // bitta IP — bitta kutayotgan: qayta urinish (sahifa yangilandi) eskisini yopadi
+            for (McpOAuthRequest x : requests.findByStatus(PENDING))
+                if (!expired(x) && ip.equals(reqIp.get(x.getId()))) {
+                    x.setExpiresAt(Instant.now().minusSeconds(1));
+                    requests.save(x);
+                    live--;
+                }
+        }
+        if (live >= MAX_PENDING)
             throw new OAuthException("temporarily_unavailable", "Kutayotgan ulanish so'rovlari ko'p — 5 daqiqadan keyin qayta urining");
+        if (!hit(authHits, ip, AUTH_PER_HOUR))
+            throw new OAuthException("temporarily_unavailable", "Bu manzildan ulanish so'rovlari ko'p — bir soatdan keyin urining");
         McpOAuthRequest r = McpOAuthRequest.builder().id(random(18)).clientId(clientId).redirectUri(redirectUri).state(state)
                 .codeChallenge(codeChallenge).shortCode(shortCode()).expiresAt(Instant.now().plus(REQUEST_TTL)).build();
         requests.save(r);
+        if (ip != null && !ip.isBlank()) {
+            reqIp.keySet().removeIf(id -> requests.findById(id).map(x -> expired(x)).orElse(true));
+            reqIp.put(r.getId(), ip);
+        }
         String text = "🤖 <b>Claude ulanish so'rovi</b>\n«" + esc(c.getName()) + "» Adesk MCP'ga ulanmoqchi.\nKod: <b>" + r.getShortCode()
                 + "</b> — brauzerdagi kod bilan bir xil bo'lsin.\nQaytish manzili: " + esc(hostOf(redirectUri))
                 + "\n\n⚠️ Agar hozir o'zingiz ulanmayotgan bo'lsangiz yoki kod boshqa bo'lsa — ❌ Rad bosing.\nRuxsat berasizmi?";
-        for (AppUser a : users.findByRoleAndActiveTrue(Role.SUPERADMIN))
-            if (a.getTelegramId() != null)
-                sender.send(a.getTelegramId(), text, inline(List.of(irow(btn("✅ Ruxsat", "a:adqo:" + r.getId()), btn("❌ Rad", "a:adqx:" + r.getId())))));
+        // faqat MCP egasiga (mcp.owner) — har begona so'rov hammaga spam bo'lmasin, kalitni boshqa SuperAdmin olmasin
+        owner().filter(a -> a.getTelegramId() != null)
+                .ifPresent(a -> sender.send(a.getTelegramId(), text,
+                        inline(List.of(irow(btn("✅ Ruxsat", "a:adqo:" + r.getId()), btn("❌ Rad", "a:adqx:" + r.getId()))))));
         return r;
     }
 
     /** Telegram tugmasi (a:adqo / a:adqx). */
     public void onTelegram(String reqId, boolean approve, AppUser u, long chatId) {
         if (u == null || u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin ruxsat beradi."); return; }
+        Optional<AppUser> own = owner();
+        if (own.isEmpty() || !own.get().getId().equals(u.getId())) {
+            sender.send(chatId, "⚠️ Ulanishga faqat MCP egasi ruxsat beradi" + own.map(x -> " (" + esc(x.getFullName()) + ")").orElse("") + ".");
+            return;
+        }
         Optional<McpOAuthRequest> o = requests.findById(reqId);
         if (o.isEmpty()) { sender.send(chatId, "⚠️ So'rov topilmadi."); return; }
         McpOAuthRequest r = o.get();

@@ -241,7 +241,10 @@ public class Sender {
         }
     }
 
-    public void sendDocument(long chatId, byte[] data, String filename, String caption) {
+    public void sendDocument(long chatId, byte[] data, String filename, String caption) { sendDocumentOk(chatId, data, filename, caption); }
+
+    /** Hujjat yuborildimi (B9: MCP tasdig'i to'liq ro'yxat fayli yetgandan keyingina so'raladi). */
+    public boolean sendDocumentOk(long chatId, byte[] data, String filename, String caption) {
         var doc = org.telegram.telegrambots.meta.api.methods.send.SendDocument.builder()
                 .chatId(String.valueOf(chatId))
                 .document(new org.telegram.telegrambots.meta.api.objects.InputFile(
@@ -251,8 +254,10 @@ public class Sender {
                 .build();
         try {
             bot().execute(doc);
+            return true;
         } catch (TelegramApiException e) {
             log.warn("Hujjat yuborilmadi ({}): {}", chatId, e.getMessage());
+            return false;
         }
     }
 

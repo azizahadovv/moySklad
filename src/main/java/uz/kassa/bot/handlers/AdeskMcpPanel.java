@@ -38,6 +38,9 @@ public class AdeskMcpPanel {
     private final AdeskFixService fixes;
     private final WebUrlService web;
     private final AuditService audit;
+    /** MCP egasi (mcp.owner) — ulanish so'rovi va tasdiq faqat unda. */
+    private final uz.kassa.mcp.McpOAuthService oauth;
+    private final uz.kassa.repo.AppUserRepo users;
 
     /** true — buyruq shu panelniki. */
     public boolean callback(AppUser u, String cmd, String arg, long chatId, int msgId) {
@@ -58,6 +61,23 @@ public class AdeskMcpPanel {
                         + "/mcp --header \"Authorization: Bearer " + esc(key) + "\"</code>\n\n"
                         + "Kalitni hech kimga bermang. Yo'qolsa — 🚫 bilan bekor qilib, yangisini oling.");
             }
+            // 👤 MCP egasi: adqw — ro'yxat, adqw:ID — tanlash (faqat amaldagi ega)
+            case "adqw" -> {
+                java.util.Optional<AppUser> own = oauth.owner();
+                if (own.isEmpty() || !own.get().getId().equals(u.getId())) {
+                    sender.send(chatId, "⚠️ MCP egasini faqat amaldagi ega almashtiradi" + own.map(x -> " (" + esc(x.getFullName()) + ")").orElse("") + ".");
+                    return true;
+                }
+                if (arg == null || arg.isBlank()) { ownerScreen(chatId, msgId, own.get()); return true; }
+                try {
+                    long id = Long.parseLong(arg.trim());
+                    AppUser to = users.findById(id).filter(x -> x.isActive() && x.getRole() == uz.kassa.domain.Role.SUPERADMIN).orElse(null);
+                    if (to == null) { sender.send(chatId, "⚠️ Faqat faol SuperAdmin MCP egasi bo'la oladi."); return true; }
+                    cfg.setMcpOwner(id);
+                    audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "mcp.owner=" + id + " (" + to.getFullName() + ")");
+                } catch (NumberFormatException ignored) { }
+                menu(chatId, msgId);
+            }
             case "adqr" -> {
                 try {
                     long id = Long.parseLong(arg);
@@ -77,6 +97,8 @@ public class AdeskMcpPanel {
         if (base().isEmpty()) sb.append("⚠️ Manzil kiritilmagan. Avval: /weburl https://kassa.nsb.uz\n");
         else sb.append("🌐 Manzil: <code>").append(esc(base())).append("/mcp</code>\n");
         sb.append("Har bir tuzatish Telegram'da ✅ bilan tasdiqlanadi.\n");
+        sb.append("👤 Egasi: ").append(oauth.owner().map(x -> "<b>" + esc(x.getFullName()) + "</b>").orElse("—"))
+          .append(" — ulanish so'rovi faqat unga keladi\n");
 
         List<List<InlineKeyboardButton>> rows = new ArrayList<>();
         rows.add(irow(btn(cfg.mcpEnabled() ? "⏸ O'chirish" : "▶️ Yoqish", "a:adqt"), btn("🔑 Yangi kalit", "a:adqk")));
@@ -98,11 +120,21 @@ public class AdeskMcpPanel {
                   .append(esc(res.length() > 90 ? res.substring(0, 89) + "…" : res)).append("\n");
             }
         }
+        rows.add(irow(btn("👤 Egasini almashtirish", "a:adqw")));
         rows.add(irow(btn("🔃 Yangilash", "a:adq"), btn("⬅️ Orqaga", "a:ad")));
         String text = sb.toString();
         if (text.length() > 4000) text = text.substring(0, 3990) + "…";
         if (msgId > 0) sender.edit(chatId, msgId, text, inline(rows));
         else sender.send(chatId, text, inline(rows));
+    }
+
+    private void ownerScreen(long chatId, int msgId, AppUser own) {
+        List<List<InlineKeyboardButton>> rows = new ArrayList<>();
+        for (AppUser a : users.findByRoleAndActiveTrue(uz.kassa.domain.Role.SUPERADMIN))
+            rows.add(irow(btn((a.getId().equals(own.getId()) ? "✅ " : "") + a.getFullName(), "a:adqw:" + a.getId())));
+        rows.add(irow(btn("⬅️ Orqaga", "a:adq")));
+        sender.edit(chatId, msgId, "👤 <b>MCP egasi</b>\n\nHozir: <b>" + esc(own.getFullName()) + "</b>\n"
+                + "Claude ulanish so'rovi faqat egaga keladi va faqat u ruxsat beradi.\n\nYangi egani tanlang:", inline(rows));
     }
 
     private String base() {

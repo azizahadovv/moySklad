@@ -31,6 +31,8 @@ class AdeskMcpMenuTest {
     WebUrlService web;
     AuditService audit;
     AdeskMcpPanel panel;
+    uz.kassa.mcp.McpOAuthService oauth;
+    uz.kassa.repo.AppUserRepo users;
     AppUser admin = AppUser.builder().id(5L).fullName("Aziz").role(Role.SUPERADMIN).telegramId(77L).build();
 
     @BeforeEach
@@ -44,7 +46,10 @@ class AdeskMcpMenuTest {
         when(web.url()).thenReturn("https://kassa.nsb.uz");
         when(tokens.active()).thenReturn(List.of());
         when(fixes.recent()).thenReturn(List.of());
-        panel = new AdeskMcpPanel(sender, cfg, tokens, fixes, web, audit);
+        oauth = mock(uz.kassa.mcp.McpOAuthService.class);
+        users = mock(uz.kassa.repo.AppUserRepo.class);
+        when(oauth.owner()).thenReturn(java.util.Optional.of(admin));
+        panel = new AdeskMcpPanel(sender, cfg, tokens, fixes, web, audit, oauth, users);
     }
 
     @Test
@@ -97,5 +102,37 @@ class AdeskMcpMenuTest {
     @Test
     void unknownCommandIsNotHandled() {
         assertFalse(panel.callback(admin, "adqzz", "", 77L, 10));
+    }
+
+    /* ---------- MCP egasi (mcp.owner): panelda almashtiriladi, faqat amaldagi ega ---------- */
+
+    AppUser other = AppUser.builder().id(9L).fullName("Ikkinchi").role(Role.SUPERADMIN).telegramId(88L).active(true).build();
+
+    @Test
+    void ownerCanHandOverOwnership() {
+        when(users.findByRoleAndActiveTrue(Role.SUPERADMIN)).thenReturn(List.of(admin, other));
+        when(users.findById(9L)).thenReturn(java.util.Optional.of(other));
+        panel.callback(admin, "adqw", "", 77L, 10);
+        ArgumentCaptor<InlineKeyboardMarkup> kb = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(sender).edit(eq(77L), eq(10), anyString(), kb.capture());
+        assertTrue(kb.getValue().getKeyboard().stream().flatMap(List::stream).anyMatch(b -> "a:adqw:9".equals(b.getCallbackData())));
+        panel.callback(admin, "adqw", "9", 77L, 10);
+        verify(cfg).setMcpOwner(9L);
+        verify(audit).log(eq(5L), eq("ADESK_SOZLAMA"), anyString(), isNull(), contains("mcp.owner"));
+    }
+
+    @Test
+    void onlyTheOwnerCanHandOver() {
+        when(users.findById(9L)).thenReturn(java.util.Optional.of(other));
+        panel.callback(other, "adqw", "9", 88L, 10);
+        verify(cfg, never()).setMcpOwner(anyLong());
+    }
+
+    @Test
+    void menuShowsTheOwner() {
+        panel.callback(admin, "adq", "", 77L, 10);
+        ArgumentCaptor<String> t = ArgumentCaptor.forClass(String.class);
+        verify(sender).edit(eq(77L), eq(10), t.capture(), any());
+        assertTrue(t.getValue().contains("Egasi") && t.getValue().contains("Aziz"), t.getValue());
     }
 }

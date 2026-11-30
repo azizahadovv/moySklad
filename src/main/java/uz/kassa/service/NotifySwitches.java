@@ -110,6 +110,8 @@ public class NotifySwitches {
     /** 📒 Adesk: token yaroqsiz / obuna tugagan — sinxron to'xtadi. */
     public static final String ADESK_XATO  = "ADESK_XATO";
     public static final String ADESK_MCP   = "ADESK_MCP";
+    /** B8: Adesk ↔ MoySklad xodim xatolari — hujjatni kiritgan/o'zgartirgan xodim + SuperAdmin. */
+    public static final String ADESK_XODIM = "ADESK_XODIM";
     /* ⚖️ jarimalar */
     public static final String JR_XODIM = "JR_XODIM";
     public static final String JR_ADMIN = "JR_ADMIN";
@@ -222,6 +224,8 @@ public class NotifySwitches {
                     "job 10 marta yiqildi, MoySklad token huquqi, valyuta kursi yo'q, dublikat otdel, noma'lum Klik statusi", AB),
             new Sw(ADESK_XATO, G_TEXNIK, "📒 Adesk xatosi",
                     "Adesk token yaroqsiz yoki obuna tugagan — sinxron to'xtadi (kuniga bir marta)", A),
+            new Sw(ADESK_XODIM, G_TEXNIK, "📒 Adesk: xodim xatosi",
+                    "kunlik solishtiruvdan keyin: dublikat, «Перемещение» firma emas, juftsiz perevod, MS'da o'zgargan Adesk hujjati… → kiritgan/o'zgartirgan xodim (topilmasa SuperAdmin) + SuperAdmin", ABRX),
             new Sw(ADESK_MCP, G_TEXNIK, "🤖 Adesk MCP",
                     "Claude orqali tuzatish natijasi va yangi Claude ulanishi → SuperAdmin (tasdiq so'rovi doim keladi)", A)
     );

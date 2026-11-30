@@ -118,7 +118,10 @@ public class SyncSupport {
                 } else groupToKassa.put(g, k.getId());
             }
         }
-        Map<String, String> groupNames = client.fetchGroups();
+        // B1: 401 da sinxron shu yerda to'xtaydi; 403 (faqat otdellar ro'yxati) — nomlar faqat ogohlantirish matni uchun, sinxron davom etadi
+        Map<String, String> groupNames;
+        try { groupNames = client.fetchGroupsStrict(); }
+        catch (MsAuthException e) { if (!e.forbidden()) throw e; groupNames = Map.of(); }
 
         if (!dupGroups.isEmpty() && System.currentTimeMillis() - lastDupWarnAt > 6 * 3600_000L) {
             lastDupWarnAt = System.currentTimeMillis();

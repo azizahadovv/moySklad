@@ -323,8 +323,17 @@ public class MoySkladClient {
     }
 
 
-    /** Otdellar (Владелец-отдел) ro'yxati: UUID -> nomi. Xatoda bo'sh map. */
+    /**
+     * Otdellar (Владелец-отдел) ro'yxati: UUID -> nomi — ekranlar uchun: 401/403 da bo'sh map (ekran «⚠️ API kalitini
+     * tekshiring» ko'rsatadi). Sinxron {@link #fetchGroupsStrict()} ni ishlatadi.
+     */
     public java.util.LinkedHashMap<String, String> fetchGroups() {
+        try { return fetchGroupsStrict(); }
+        catch (MsAuthException e) { return new java.util.LinkedHashMap<>(); }
+    }
+
+    /** Otdellar — 401/403 da MsAuthException (B1: sinxron bo'sh otdel ro'yxati bilan hujjatlarni Buxgalteriyaga yozib yubormasin). */
+    public java.util.LinkedHashMap<String, String> fetchGroupsStrict() {
         java.util.LinkedHashMap<String, String> out = new java.util.LinkedHashMap<>();
         JsonNode root = api.getJson(props.getMoysklad().getBaseUrl() + "/entity/group?limit=100");
         if (root != null)
@@ -797,14 +806,14 @@ public class MoySkladClient {
     /**
      * Istalgan MoySklad ro'yxati: pathQuery — baseUrl'siz (masalan "entity/store?limit=100" yoki
      * "report/stock/bystore?limit=1000"). Sahifalar meta.nextHref bo'yicha o'qiladi; sahifalar orasida
-     * qisqa pauza (rate-limit). 401/403 — bo'sh ro'yxat (last403 belgilanadi). Boshqa xato — exception.
+     * qisqa pauza (rate-limit). 401/403 — MsAuthException (B1), boshqa xato — exception; bo'sh ro'yxat faqat haqiqatan bo'sh bo'lsa.
      */
     public List<JsonNode> listAll(String pathQuery, int maxPages) {
         List<JsonNode> out = new ArrayList<>();
         String url = props.getMoysklad().getBaseUrl() + "/" + pathQuery;
         for (int page = 0; url != null && page < maxPages; page++) {
             JsonNode root = api.getJson(url);
-            if (root == null) break;
+            if (root == null) throw new IllegalStateException("MoySklad javobi bo'sh: " + pathQuery);   // B1: «bo'sh ro'yxat» emas
             for (JsonNode r : root.path("rows")) out.add(r);
             String next = root.path("meta").path("nextHref").asText("");
             url = next.isBlank() ? null : next;
@@ -813,7 +822,7 @@ public class MoySkladClient {
         return out;
     }
 
-    /** Bitta JSON (baseUrl'siz path). 401/403 → null. */
+    /** Bitta JSON (baseUrl'siz path). 401/403 → MsAuthException. */
     public JsonNode fetchJson(String pathQuery) {
         return api.getJson(props.getMoysklad().getBaseUrl() + "/" + pathQuery);
     }
@@ -845,6 +854,21 @@ public class MoySkladClient {
     /** 📒 Adesk'da tahrirlangan operatsiya: mavjud hujjatni o'zgartirish (PUT, faqat yuborilgan maydonlar). 401/403 — null. */
     public JsonNode putEntity(String pathQuery, String jsonBody) {
         return api.putJson(props.getMoysklad().getBaseUrl() + "/" + pathQuery, jsonBody);
+    }
+
+    /**
+     * B2.4: externalCode bo'yicha hujjat id'si (Adesk → MoySklad yozuvlari «adesk:&lt;N&gt;»); yo'q — null. POST'dan oldin va javob
+     * yo'qolganda (timeout/5xx) shu bilan tekshiriladi — ko'r-ko'rona qayta yuborilmaydi (AUDIT 3.9-1). 401 — MsAuthException.
+     */
+    public String findByExternalCode(String entity, String code) {
+        JsonNode r = fetchJson("entity/" + entity + "?limit=2&filter="
+                + URLEncoder.encode("externalCode=" + code, StandardCharsets.UTF_8));
+        if (r == null) return null;
+        for (JsonNode row : r.path("rows")) {
+            String id = row.path("id").asText("");
+            if (!id.isEmpty()) return id;
+        }
+        return null;
     }
 
     /** 📒 Adesk'da o'chirilgan operatsiya: hujjat MoySklad «Корзина» siga o'tadi (u yerdan qayta tiklash mumkin). */

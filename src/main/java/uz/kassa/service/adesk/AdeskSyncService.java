@@ -10,6 +10,7 @@ import uz.kassa.repo.AdeskLinkRepo;
 import uz.kassa.service.adesk.AdeskClient.*;
 import uz.kassa.service.adesk.AdeskHttp.AdeskException;
 import uz.kassa.service.adesk.AdeskMsReader.*;
+import uz.kassa.service.moysklad.MsAuthException;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -49,7 +50,7 @@ public class AdeskSyncService {
 
     /** Barcha bosqichlar. Fatal Adesk xatosi (token/obuna) — {@link AdeskException} tashqariga chiqadi. */
     public void run(AdeskRun r) {
-        if (fenced(r)) return;
+        if (fenced(r, true)) return;
         r.stage = "ma'lumotnomalar";
         r.currencies = msr.currencies();
         r.orgs = msr.orgs();
@@ -62,9 +63,10 @@ public class AdeskSyncService {
         step(r, "yuridik shaxslar", () -> orgs(r));
         step(r, "hisoblar", () -> accounts(r));
         step(r, "statyalar", () -> categories(r));
-        step(r, "kontragentlar", () -> contractors(r));
-        step(r, "tovar va xizmatlar", () -> products(r));
+        stepOr403(r, "kontragentlar", () -> contractors(r));
+        stepOr403(r, "tovar va xizmatlar", () -> products(r));
         step(r, "pul hujjatlari", () -> money(r));
+        step(r, "korrektirovkalar", () -> adjustments(r));   // B4: faqat to'liq yurishda va muzlatilgan bo'lsa ishlaydi
         step(r, "otgruzka va priyomkalar", () -> commitments(r));
         r.stage = r.stopped() ? "to'xtatildi" : "tugadi";
         r.progress = "";
@@ -92,6 +94,20 @@ public class AdeskSyncService {
         body.run();
     }
 
+    /**
+     * Ro'yxati 403 bo'lishi mumkin bo'lgan bosqich (kontragentlar, tovarlar): 403 — faqat shu bosqich o'tkazib yuboriladi (kursori joyida,
+     * kursor bosqich oxirida yoziladi), qolganlari davom etadi. 401 — butun yurish to'xtaydi. Yuridik shaxs, hisob, statya ro'yxatlari
+     * esa majburiy — ular 403 bo'lsa yurish to'xtaydi (hisobsiz har hujjat «xato» bo'lib ketardi).
+     */
+    private void stepOr403(AdeskRun r, String name, Runnable body) {
+        try { step(r, name, body); }
+        catch (MsAuthException e) {
+            if (!e.forbidden()) throw e;
+            r.forbidden.add(e.entity());
+            r.note("MoySklad ruxsat bermadi (403): " + e.entity() + " — «" + name + "» bosqichi o'tkazib yuborildi");
+        }
+    }
+
     /* ==================== 0a. ikkinchi nusxa himoyasi ==================== */
 
     /** Bazadagi bog'lanish Adesk'dagidan shuncha kam bo'lsa — baza eskirgan: 100 ta yoki 3% dan katta farq. */
@@ -114,9 +130,93 @@ public class AdeskSyncService {
                 + "Baza qonuniy tiklangan bo'lsa: 📒 Adesk → ⚙️ Sozlamalar → 🛡 Nusxa himoyasi";
     }
 
+    /**
+     * B2.2 (AUDIT §2): nusxa himoyasi majburiyatlarni ham sanaydi — 4 384 ta takror aynan majburiyatlar edi, staleInstance esa faqat
+     * pul operatsiyalarini ko'rardi. Bot formatidagi («MS Отгрузка №…») otgruzka/priyomka yozuvlaridan bog'lanmagani 3% dan ko'p
+     * (va kamida 5 ta) bo'lsa — to'xtash. Adesk pul operatsiyasi asosida o'zi yaratgan yozuvlar (isShipment=false) sanalmaydi.
+     */
+    public String staleCommitments() {
+        if (cfg.fenceOff()) return null;
+        Set<Long> linkedIds = new HashSet<>();
+        for (AdeskLink l : repo.findByKind(COMMIT)) if (linked(l)) linkedIds.add(l.getAdeskId());
+        long total = 0, free = 0;
+        for (AdCommit c : ad.commitments(cfg.start(), cfg.today())) {
+            if (!c.shipment() || goodsHead(c.description()) == null) continue;
+            total++;
+            if (!linkedIds.contains(c.id())) free++;
+        }
+        if (free < 5 || free * 100 <= total * 3) return null;
+        return "Adesk'da bog'lanmagan otgruzka/priyomka yozuvlari: " + free + " ta (jami " + total + ", 3% dan ko'p). "
+                + "Boshqa bot nusxasi yaratgan bo'lishi mumkin, shuning uchun Adesk'ka hech narsa yozilmadi. "
+                + "Tekshiring: 📒 Adesk → 🧹 Ortiqcha yozuvlar; baza qonuniy tiklangan bo'lsa: ⚙️ Sozlamalar → 🛡 Nusxa himoyasi";
+    }
+
+    /** B2.7: ommaviy o'chirish tasdig'i — «adesk.massDeleteOk.&lt;kind&gt;» = tasdiqlangan son (bir marta ishlatiladi). */
+    public static final String MASS_OK = "adesk.massDeleteOk.";
+
+    /**
+     * B2.7: bir yurishda o'chirish max(20, 1%) dan oshsa bajarilmaydi — Telegram'da tasdiq so'raladi (AdeskRunner). Chala yoki xato
+     * o'qilgan ro'yxat (401 dagi «bo'sh ro'yxat» kabi) Adesk'ni bo'shatib yubormasin. Tasdiqlangan son ≥ rejadagi — bajariladi.
+     */
+    boolean allowRemoval(AdeskRun r, String kind, int planned, long linkedCount) {
+        int limit = (int) Math.max(20, linkedCount / 100);
+        if (planned <= limit) return true;
+        if (approved(kind) >= planned) {
+            cfg.set(MASS_OK + kind, "");
+            r.approvalsUsed.add(kind);
+            r.note("Tasdiqlangan ommaviy o'chirish: " + planned + " ta (" + kind + ")");
+            return true;
+        }
+        r.massDelete.put(kind, new int[]{planned, limit});
+        r.note("O'chirish to'xtatildi: " + planned + " ta (" + kind + ", chegara " + limit + ") — Telegram'da tasdiq so'raldi");
+        log.warn("Adesk: {} ta {} o'chirilishi kerak (chegara {}) — tasdiq kutilmoqda", planned, kind, limit);
+        return false;
+    }
+
+    /** Tasdiq amal qilish muddati: ✅ bosilgandan keyin shu vaqt ichida (tasdiq zahoti to'liq sinxron boshlanadi). */
+    static final long APPROVAL_TTL_MS = 2 * 3_600_000L;
+
+    /** Amaldagi tasdiqlangan son («son|vaqt»); eskirgan yoki noto'g'ri — 0 (eski ✅ keyingi xato o'qishga ruxsat bo'lmasin). */
+    private long approved(String kind) { return approvedCount(cfg, kind); }
+
+    static long approvedCount(AdeskConfig cfg, String kind) {
+        String v = cfg.get(MASS_OK + kind).orElse("").trim();
+        int bar = v.indexOf('|');
+        if (bar <= 0) return 0;
+        try {
+            long n = Long.parseLong(v.substring(0, bar).trim()), at = Long.parseLong(v.substring(bar + 1).trim());
+            return System.currentTimeMillis() - at <= APPROVAL_TTL_MS ? n : 0;
+        } catch (NumberFormatException e) { return 0; }
+    }
+
+    /** To'liq yurish tasdiqni ishlatmagan bo'lsa ham — tozalanadi: tasdiq faqat o'zi uchun berilgan yurishga tegishli. */
+    private void dropUnusedApproval(AdeskRun r, String kind) {
+        if (r.approvalsUsed.contains(kind)) return;
+        if (cfg.get(MASS_OK + kind).filter(v -> !v.isBlank()).isPresent()) cfg.set(MASS_OK + kind, "");
+    }
+
+    private static long linkedCount(Map<String, AdeskLink> m) {
+        return m.values().stream().filter(AdeskSyncService::linked).count();
+    }
+
     /** Eskirgan bazada yurish hech narsaga tegmay to'xtaydi. */
-    private boolean fenced(AdeskRun r) {
+    private boolean fenced(AdeskRun r) { return fenced(r, false); }
+
+    /** Majburiyatlar himoyasi natijasi: butun davr ro'yxati (~100 sahifa) har 10 daqiqada o'qilmasin — 1 soat, to'liq yurishda har doim yangi. */
+    private volatile long commitFenceAt = 0;
+    private volatile String commitFenceWhy;
+    static final long COMMIT_FENCE_TTL_MS = 3_600_000L;
+
+    /** commitments=true — majburiyatlar ham sanaladi (to'liq ro'yxat o'qiladi; tezkor Adesk → MoySklad'da emas). */
+    private boolean fenced(AdeskRun r, boolean commitments) {
         String why = staleInstance();
+        if (why == null && commitments) {
+            if (r.full || commitFenceAt == 0 || System.currentTimeMillis() - commitFenceAt > COMMIT_FENCE_TTL_MS || commitFenceWhy != null) {
+                commitFenceWhy = staleCommitments();
+                commitFenceAt = System.currentTimeMillis();
+            }
+            why = commitFenceWhy;
+        }
         if (why == null) return false;
         r.fatal = why;
         r.staleDb = true;
@@ -274,6 +374,7 @@ public class AdeskSyncService {
         Map<String, AdeskLink> L = links(r, ACCOUNT);
         Set<Long> used = usedIds(L);
         Map<String, Long> opening = null;
+        boolean opTried = false;   // openings() null qaytarsa (403) — qayta-qayta o'qilmasin
         LocalDate od = cfg.openingDate();
         Set<String> off = cfg.offAccounts();
 
@@ -289,8 +390,9 @@ public class AdeskSyncService {
             AdAccount cur = linked(l) ? byId.get(l.getAdeskId()) : null;
             try {
                 if (cur == null) {
-                    if (opening == null) opening = openings(r);
-                    long want = opening.getOrDefault(a.key(), 0L);
+                    if (!opTried) { opening = openings(r); opTried = true; }
+                    Long wantL = openingOf(opening, a.key(), r);   // null — 403, noma'lum
+                    long want = wantL == null ? 0L : wantL;
                     AdAccount m = ads.stream().filter(x -> !used.contains(x.id()) && (norm(x.name()).equals(norm(name))
                             || (norm(x.name()).equals(norm(a.rawName())) && Objects.equals(x.legalEntityId(), le)))).findFirst().orElse(null);
                     if (m == null) {
@@ -298,13 +400,13 @@ public class AdeskSyncService {
                         r.inc("acc.created");
                     } else {
                         r.inc("acc.linked");
-                        if (tiyin(m.initialAmount()) != want || !od.equals(m.initialDate())) {
+                        if (wantL != null && (tiyin(m.initialAmount()) != want || !od.equals(m.initialDate()))) {
                             ad.updateBankAccount(m.id(), m.name(), le, type, som(want), od);
                             r.inc("acc.opening");
                         }
                     }
                     used.add(m.id());
-                    AdeskLink s = ok(r, ACCOUNT, a.key(), m.id(), name, String.valueOf(want));
+                    AdeskLink s = ok(r, ACCOUNT, a.key(), m.id(), name, wantL == null ? null : String.valueOf(want));
                     s.setAccountKey(a.key());
                     repo.save(s);
                     cur = m;
@@ -313,14 +415,16 @@ public class AdeskSyncService {
                     // to'liq yurishda boshlang'ich qoldiq tekshiriladi. Turi (naqd/bank) Adesk'dagicha qoladi.
                     boolean rename = !norm(cur.name()).equals(norm(name)) || (cur.legalEntityId() != null && !cur.legalEntityId().equals(le));
                     if (rename || r.full) {
-                        if (opening == null) opening = openings(r);
-                        long want = opening.getOrDefault(a.key(), 0L);
-                        boolean openDiff = tiyin(cur.initialAmount()) != want || !od.equals(cur.initialDate());
+                        if (!opTried) { opening = openings(r); opTried = true; }
+                        Long wantL = openingOf(opening, a.key(), r);   // null — 403: qoldiqqa tegilmaydi
+                        boolean openDiff = wantL != null && (tiyin(cur.initialAmount()) != wantL || !od.equals(cur.initialDate()));
                         if (rename || openDiff) {
-                            ad.updateBankAccount(cur.id(), name, le, adType(cur, type), som(want), od);
+                            BigDecimal amt = wantL != null ? som(wantL) : cur.initialAmount() == null ? BigDecimal.ZERO : cur.initialAmount();
+                            LocalDate at = wantL != null || cur.initialDate() == null ? od : cur.initialDate();
+                            ad.updateBankAccount(cur.id(), name, le, adType(cur, type), amt, at);
                             if (rename) { r.inc("acc.renamed"); r.note("Hisob: «" + cur.name() + "» → «" + name + "»"); }
                             if (openDiff) r.inc("acc.opening");
-                            l.setHash(String.valueOf(want));
+                            if (wantL != null) l.setHash(String.valueOf(wantL));
                             l.setName(name);
                             save(r, l);
                         }
@@ -351,20 +455,374 @@ public class AdeskSyncService {
         return dup ? a.rawName() + " · " + sh : a.rawName();
     }
 
-    /** Davr boshidagi qoldiq har hisob uchun: joriy qoldiq − (davr boshidan bugungacha harakat). TIYIN. */
+    /**
+     * Davr boshidagi qoldiq har hisob uchun: joriy qoldiq − (davr boshidan bugungacha harakat). TIYIN.
+     * null — hisoblab bo'lmaydi (biror pul turi yoki qoldiq hisoboti 403): Adesk'dagi boshlang'ich qoldiqqa tegilmaydi.
+     */
     private Map<String, Long> openings(AdeskRun r) {
-        if (r.balances == null || r.allMoney == null) snapshot(r);
-        Map<String, Long> out = new HashMap<>(r.balances);
-        for (MsMoneyDoc d : r.allMoney) if (d.applicable()) out.merge(d.accountKey(), -d.signedTiyin(), Long::sum);
+        if (!r.openingsBlocked && (r.balances == null || r.allMoney == null)) snapshot(r);
+        Map<String, Long> out = null;
+        if (!r.openingsBlocked) {
+            out = new HashMap<>(r.balances);
+            for (MsMoneyDoc d : r.allMoney) if (d.applicable()) out.merge(d.accountKey(), -d.signedTiyin(), Long::sum);
+            // B4: Adesk'ka yozilgan korrektirovkalar ham harakat — muzlatish bekor qilinsa ham ikki marta sanalmasin
+            for (AdeskLink l : links(r, ADJUST).values())
+                if (linked(l) && l.getAccountKey() != null && l.getSumTiyin() != null) out.merge(l.getAccountKey(), -l.getSumTiyin(), Long::sum);
+        }
+        // B4: muzlatilgan qiymat ustun — davr ichidagi korrektirovka boshlang'ich qoldiqqa singib ketmaydi (alohida operatsiya bo'ladi)
+        if (cfg.openingFrozen()) {
+            Map<String, Long> f = frozenOpenings(r);
+            if (out == null) out = f.isEmpty() ? null : new HashMap<>(f);
+            else out.putAll(f);
+        }
         return out;
+    }
+
+    /** B4: muzlatilgan boshlang'ich qoldiqlar — ACCOUNT bog'lanishining hash'i (tiyin). */
+    private Map<String, Long> frozenOpenings(AdeskRun r) {
+        Map<String, Long> m = new HashMap<>();
+        for (AdeskLink l : links(r, ACCOUNT).values()) {
+            if (!linked(l) || l.getHash() == null) continue;
+            try { m.put(l.getMsKey(), Long.parseLong(l.getHash().trim())); } catch (NumberFormatException ignored) { }
+        }
+        return m;
+    }
+
+    /** Hisobning boshlang'ich qoldig'i: ro'yxatda bor — o'sha; yo'q — 0 (to'liq hisoblangan bo'lsa) yoki noma'lum (403, faqat muzlatilganlar). */
+    private static Long openingOf(Map<String, Long> opening, String key, AdeskRun r) {
+        if (opening == null) return null;
+        Long v = opening.get(key);
+        return v != null ? v : r.openingsBlocked ? null : 0L;
     }
 
     /** Qoldiq va hujjatlarni bir suratda o'qish (oradagi yangi hujjat boshlang'ich qoldiqni siljitmasin). */
     private void snapshot(AdeskRun r) {
-        AdeskMsReader.MoneySnap s = msr.moneySnapshot(cfg.start(), cfg.today(), r.currencies);
-        r.allMoney = s.docs();
-        r.balances = s.balances();
-        if (!s.stable()) r.note("MoySklad'da pul harakati to'xtamadi — boshlang'ich qoldiq keyingi to'liq sinxronda qayta tekshiriladi");
+        try {
+            AdeskMsReader.MoneySnap s = msr.moneySnapshot(cfg.start(), cfg.today(), r.currencies);
+            r.allMoney = s.docs();
+            r.balances = s.balances();
+            r.snapshotStable = s.stable();
+            if (!s.stable()) r.note("MoySklad'da pul harakati to'xtamadi — boshlang'ich qoldiq keyingi to'liq sinxronda qayta tekshiriladi");
+        } catch (MsPartialRead p) {   // 403: o'qilgan turlar ishlaydi, qoldiq hisoblanmaydi (to'liq bo'lmagan hujjatlar bilan noto'g'ri chiqadi)
+            r.allMoney = p.docs();
+            r.balances = null;
+            r.openingsBlocked = true;
+            r.forbidden.addAll(p.entities());
+            r.note("MoySklad ruxsat bermadi (403): " + String.join(", ", p.entities()) + " — shu bo'lim o'tmadi, boshlang'ich qoldiqlar o'zgartirilmadi");
+        } catch (MsAuthException e) {
+            if (!e.forbidden()) throw e;
+            r.balances = null;
+            r.openingsBlocked = true;
+            r.forbidden.add(e.entity());
+            r.note("MoySklad ruxsat bermadi (403): " + e.entity() + " — boshlang'ich qoldiqlar o'zgartirilmadi");
+        }
+    }
+
+    /* ==================== 6a. korrektirovkalar (B4, E2) ==================== */
+
+    private static final java.time.format.DateTimeFormatter RU_DATE = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy");
+
+    /**
+     * Har to'liq sinxronda (boshlang'ich qoldiq muzlatilgan bo'lsa) har hisob uchun:
+     * {@code delta = MS qoldig'i − (muzlatilgan boshlang'ich + MS pul hujjatlari) − (avval yozilgan korrektirovkalar)}.
+     * delta ≠ 0 — Adesk'da «Корректировка остатков» operatsiyasi (importedId «msadj:&lt;hisob&gt;:&lt;sana&gt;», bog'lanish ADJUST).
+     * Ma'lum korrektirovka (🧊 ekranida kiritilgan sana va №) o'sha sana/raqam bilan, qolgan farq — aniqlangan kun bilan. Ikkinchi
+     * yurishda delta = 0, takror bo'lmaydi. Qoldiq o'qish davomida o'zgargan bo'lsa (snapshot beqaror) — keyinga qoldiriladi.
+     */
+    void adjustments(AdeskRun r) {
+        if (!r.full) return;
+        restoreAdjustments(r);   // Adesk'da o'chirilgan/o'zgartirilgan korrektirovka — boshqa MoySklad yozuvlari kabi tiklanadi
+        if (!cfg.openingFrozen()) return;
+        if (r.openingsBlocked || r.balances == null || r.allMoney == null) {
+            r.note("Korrektirovka tekshirilmadi — MoySklad qoldig'i yoki pul hujjatlari to'liq o'qilmadi");
+            return;
+        }
+        if (!r.snapshotStable) {
+            r.note("Korrektirovka keyingi to'liq sinxronda — o'qish paytida MoySklad'da pul harakati bo'ldi");
+            return;
+        }
+        Map<String, Long> frozen = frozenOpenings(r);
+        Map<String, Long> docs = new HashMap<>();
+        for (MsMoneyDoc d : r.allMoney) if (d.applicable()) docs.merge(d.accountKey(), d.signedTiyin(), Long::sum);
+        Map<String, AdeskLink> J = links(r, ADJUST);
+        // yozilgan (OK) va yozilishi kutilayotgan (ERROR — javob yo'qolgan bo'lishi mumkin) korrektirovkalar: ikkinchisi takror yaratilmasin
+        Map<String, Long> done = new HashMap<>();
+        for (AdeskLink l : J.values())
+            if ((linked(l) || pendingAdj(l)) && l.getAccountKey() != null && l.getSumTiyin() != null) done.merge(l.getAccountKey(), l.getSumTiyin(), Long::sum);
+        for (AdeskLink l : new ArrayList<>(J.values())) {   // avval kutilayotganlar — Adesk'da topilsa bog'lanadi, bo'lmasa o'sha kalit bilan qayta
+            if (r.stopped()) return;
+            Long acc = pendingAdj(l) ? r.account.get(l.getAccountKey()) : null;
+            if (acc != null) writeAdjustment(r, acc, l.getAccountKey(), l.getDocDate(), l.getHash(), l.getSumTiyin(), l.getMsKey(), true);
+        }
+        List<AdeskOpeningService.KnownAdj> known = AdeskOpeningService.parseKnown(cfg.get(AdeskConfig.KNOWN_ADJ).orElse(""));
+        Set<String> off = cfg.offAccounts();
+        for (var e : new TreeMap<>(r.account).entrySet()) {
+            if (r.stopped()) return;
+            String k = e.getKey();
+            Long opening = frozen.get(k);
+            if (off.contains(k) || opening == null) continue;
+            long delta = r.balances.getOrDefault(k, 0L) - opening - docs.getOrDefault(k, 0L) - done.getOrDefault(k, 0L);
+            if (delta == 0) continue;
+            for (AdeskOpeningService.KnownAdj ka : known) {
+                if (!ka.accountKey().equals(k) || linked(J.get(ka.key())) || pendingAdj(J.get(ka.key()))) continue;
+                // farqqa mos keladigan bo'lsagina (ishorasi bir xil, farqdan katta emas): minus unutilgan yoki noto'g'ri summa ±X juftlik bermasin
+                if (Long.signum(ka.signedTiyin()) != Long.signum(delta) || Math.abs(ka.signedTiyin()) > Math.abs(delta)) {
+                    r.note("Ma'lum korrektirovka №" + ka.number() + " (" + som(ka.signedTiyin()).toPlainString() + ") farqqa mos kelmadi (farq "
+                            + som(delta).toPlainString() + ") — yozilmadi, 🧊 ekranida tekshiring");
+                    continue;
+                }
+                if (writeAdjustment(r, e.getValue(), k, ka.date(), ka.number(), ka.signedTiyin(), ka.key(), true)) delta -= ka.signedTiyin();
+            }
+            if (delta == 0) continue;
+            String key = "msadj:" + k + ":" + cfg.today();
+            for (int n = 2; linked(J.get(key)); n++) key = "msadj:" + k + ":" + cfg.today() + ":" + n;
+            writeAdjustment(r, e.getValue(), k, cfg.today(), "", delta, key, true);
+        }
+    }
+
+    /**
+     * 2026-11-29 (user qo'shimchasi): bot yozgan korrektirovka Adesk'da o'chirilsa yoki o'zgartirilsa, to'liq sinxron uni boshqa
+     * MoySklad yozuvlari kabi tiklaydi: o'chirilgani (Adesk id bo'yicha «topilmadi» desa) — o'sha kalit bilan qayta yaratiladi, o'zgartirilgani
+     * (tur, hisob, summa, sana, statya) — asl holiga qaytariladi. Tiklash yangi korrektirovka emas — SuperAdmin'ga e'lon qilinmaydi.
+     */
+    private void restoreAdjustments(AdeskRun r) {
+        List<AdeskLink> mine = new ArrayList<>();
+        for (AdeskLink l : links(r, ADJUST).values())
+            if (linked(l) && l.getDocDate() != null && l.getSumTiyin() != null && r.account.containsKey(l.getAccountKey())) mine.add(l);
+        if (mine.isEmpty() || r.stopped()) return;
+        LocalDate lo = mine.stream().map(AdeskLink::getDocDate).min(Comparator.naturalOrder()).orElseThrow();
+        LocalDate hi = mine.stream().map(AdeskLink::getDocDate).max(Comparator.naturalOrder()).orElseThrow();
+        Map<Long, AdTx> byId = new HashMap<>();
+        for (AdTx t : ad.transactions(lo, hi)) byId.put(t.id(), t);
+        int asked = 0;
+        for (AdeskLink l : mine) {
+            if (r.stopped()) return;
+            long acc = r.account.get(l.getAccountKey());
+            AdTx t = byId.get(l.getAdeskId());
+            if (t == null) {   // ro'yxatda ko'rinmadi — id bo'yicha aniq so'raladi (chala ro'yxat yozuvni «o'chirilgan» qilmasin)
+                if (asked++ >= 30) { r.note("Ko'rinmagan korrektirovkalar ko'p — qolgani keyingi to'liq sinxronda tekshiriladi"); return; }
+                Optional<AdTx> one;
+                try { one = ad.transaction(l.getAdeskId()); }
+                catch (AdeskException e) { if (e.fatal) throw e; continue; }
+                if (one.isEmpty()) {
+                    log.info("Adesk: korrektirovka #{} o'chirilgan — qayta yaratilmoqda ({})", l.getAdeskId(), l.getMsKey());
+                    if (writeAdjustment(r, acc, l.getAccountKey(), l.getDocDate(), l.getHash(), l.getSumTiyin(), l.getMsKey(), false)) r.inc("adj.restored");
+                    continue;
+                }
+                t = one.get();
+            }
+            ObjectNode want = adjNode(r, acc, l.getDocDate(), l.getHash(), l.getSumTiyin(), l.getMsKey());
+            Long cat = want.hasNonNull("categoryId") ? want.path("categoryId").asLong() : null;
+            boolean differs = t.income() != (l.getSumTiyin() > 0) || !Objects.equals(t.accountId(), acc) || tiyin(t.amount()) != Math.abs(l.getSumTiyin())
+                    || !Objects.equals(t.date(), l.getDocDate()) || (cat != null && !Objects.equals(t.categoryId(), cat));
+            if (!differs) continue;
+            try {
+                want.remove("importedId");
+                want.put("id", l.getAdeskId());
+                ad.updateTransactions(List.of(want));
+                r.inc("adj.fixed");
+                log.info("Adesk: korrektirovka #{} Adesk'da o'zgartirilgan — asl holiga qaytarildi", l.getAdeskId());
+            } catch (AdeskException e) {
+                if (e.fatal) throw e;
+                r.note("Korrektirovka #" + l.getAdeskId() + " tiklanmadi: " + e.getMessage());
+            }
+        }
+    }
+
+    private static String adjDesc(LocalDate date, String number) {
+        return number == null || number.isBlank()
+                ? "Корректировка остатков · MoySklad qoldig'i bilan farq (" + date.format(RU_DATE) + " da aniqlandi)"
+                : "MS Корректировка остатков №" + number + " · " + date.format(RU_DATE);
+    }
+
+    /** Korrektirovka operatsiyasi tanasi (yaratish va tiklash uchun bir xil). */
+    private ObjectNode adjNode(AdeskRun r, long accId, LocalDate date, String number, long signed, String key) {
+        boolean in = signed > 0;
+        Long cat = (in ? r.catIn : r.catOut).get(cfg.catAdjust());
+        ObjectNode n = JN.objectNode();
+        n.put("type", in ? "income" : "outcome");
+        n.put("bankAccountId", accId);
+        n.put("amount", som(Math.abs(signed)).toPlainString());
+        n.put("date", date.toString());
+        n.put("description", adjDesc(date, number));
+        if (cat != null) n.put("categoryId", cat); else n.putNull("categoryId");
+        n.putNull("contractorId");
+        n.put("isCommitment", false);
+        n.put("importedId", key);
+        n.putNull("projectId");
+        return n;
+    }
+
+    /** Yozilishi kutilayotgan korrektirovka: avvalgi urinish xato bergan (javob yo'qolgan bo'lishi mumkin) — summa va sana saqlangan. */
+    private static boolean pendingAdj(AdeskLink l) {
+        return l != null && ERROR.equals(l.getStatus()) && l.getAdeskId() == null && l.getSumTiyin() != null && l.getDocDate() != null;
+    }
+
+    /**
+     * Bitta korrektirovka operatsiyasi. Adesk'da allaqachon bo'lsa (importedId, yoki Adesk ro'yxatda importedId bermasa izoh + hisob +
+     * summa + tur) — bog'lanadi, takror yaratilmaydi. Xatoda bog'lanish ERROR (kalit, sana, summa saqlanadi) — keyingi yurish o'sha kalit
+     * bilan qayta uriniladi; true — yozildi yoki kutilmoqda (summa farqdan ayiriladi), false — umuman yozilmadi.
+     */
+    private boolean writeAdjustment(AdeskRun r, long accId, String accKey, LocalDate date, String number, long signed, String key, boolean announce) {
+        boolean in = signed > 0;
+        String desc = adjDesc(date, number);
+        ObjectNode n = adjNode(r, accId, date, number, signed, key);
+        Map<String, AdeskLink> J = links(r, ADJUST);
+        AdeskLink l = J.get(key);
+        if (l == null) l = AdeskLink.builder().kind(ADJUST).msKey(key).build();
+        l.setSumTiyin(signed); l.setAccountKey(accKey); l.setDocDate(date); l.setMsType("adjust");
+        l.setHash(number == null ? "" : number);   // ADJUST'da hash — MoySklad raqami (qayta urinishda kerak)
+        l.setName("Корректировка" + (number == null || number.isBlank() ? "" : " №" + number));
+        try {
+            Set<Long> taken = usedIds(J);
+            taken.addAll(usedIds(links(r, MONEY)));
+            Long id = null;
+            for (AdTx t : ad.transactions(date, date)) {
+                if (taken.contains(t.id()) || t.transfer()) continue;
+                boolean byImported = key.equals(t.importedId());
+                boolean byText = desc.equals(t.description() == null ? "" : t.description().trim()) && Objects.equals(t.accountId(), accId)
+                        && tiyin(t.amount()) == Math.abs(signed) && t.income() == in;
+                if (byImported || byText) { id = t.id(); break; }
+            }
+            if (id == null) id = ad.createTransactions(List.of(n)).get(key);
+            if (id == null || id == 0) throw new AdeskException(0, 0, "Adesk javobida operatsiya yo'q", false);
+            l.setAdeskId(id); l.setStatus(OK); l.setError(null);
+            save(r, l);
+            String acc = Optional.ofNullable(links(r, ACCOUNT).get(accKey)).map(AdeskLink::getName).orElse(accKey);
+            if (announce) {   // yangi korrektirovka — SuperAdmin'ga aytiladi (AdeskRunner); tiklash — yo'q
+                r.inc("adj.created");
+                r.adjustmentsWritten.add(new AdeskRun.AdjNote(acc, date, signed, number == null ? "" : number));
+                r.note("Корректировка: " + acc + " " + (in ? "+" : "−") + som(Math.abs(signed)).toPlainString() + " (" + date.format(RU_DATE)
+                        + (number == null || number.isBlank() ? "" : " №" + number) + ")");
+            }
+            return true;
+        } catch (AdeskException ex) {
+            if (ex.fatal) throw ex;
+            // javob yo'qolgan bo'lishi mumkin — kutilayotgan bo'lib qoladi, keyingi yurish shu kalit bilan Adesk'da qidirib/qayta yozadi
+            l.setAdeskId(null); l.setStatus(ERROR); l.setError("Adesk: " + ex.getMessage());
+            save(r, l);
+            r.inc("adj.error");
+            r.note("Korrektirovka yozilmadi (" + accKey + ", " + date + "): " + ex.getMessage() + " — keyingi to'liq sinxronda qayta uriniladi");
+            return true;
+        }
+    }
+
+    /** B5: MoySklad statyasi → Adesk statyasi jadvali (V48). Bo'lmasa — nom bo'yicha, avvalgidek. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private uz.kassa.repo.AdeskCatMapRepo catMap;
+
+    /** B5 dan oldingi iz (statya va kontragent bilan) — tanilsa ommaviy yangilash yuborilmaydi, iz jimgina almashtiriladi. */
+    static String legacyTxHash(String type, long acc, String amount, LocalDate date, String desc, Long cat, Long ctr, Long project) {
+        return sha(type, String.valueOf(acc), amount, date.toString(), desc, String.valueOf(cat), String.valueOf(ctr), String.valueOf(project));
+    }
+
+    /** B5 izi: statya, kontragent va majburiyat belgisi kirmaydi — ular faqat yaratishda yuboriladi, keyin Adesk egasiniki. */
+    static String txHash(String type, long acc, String amount, LocalDate date, String desc, Long project) {
+        return sha("v2", type, String.valueOf(acc), amount, date.toString(), desc, String.valueOf(project));
+    }
+
+    /**
+     * 2026-11-29 user: Adesk «Перемещение» — faqat o'z hisoblar orasidagi o'tkazma. Oluvchi firma bo'lmagan MS «Перемещение» uchun
+     * jadvalda alohida qator (MoySklad'da bunday statya yo'q — kalit shartli), standart «Прочие расходы», kontragent bilan.
+     */
+    public static final String NONFIRM_TRANSFER = "~nonfirm-transfer";
+    public static final String NONFIRM_TRANSFER_NAME = "Перемещение — oluvchi firma emas";
+
+    /** B5: MoySklad'da o'zgargan statya (Adesk'ka ko'chirilmaydi, kunlik hisobotda ko'rsatiladi). */
+    public record CatChange(String msId, String number, LocalDate date, String from, String to, String entity) {
+        public CatChange(String msId, String number, LocalDate date, String from, String to) { this(msId, number, date, from, to, ""); }
+    }
+
+    public static List<CatChange> parseCatChanges(String raw) {
+        List<CatChange> out = new ArrayList<>();
+        if (raw == null || raw.isBlank()) return out;
+        for (String line : raw.split("\n")) {
+            String[] p = line.split("\\|", -1);
+            if (p.length < 5) continue;
+            try { out.add(new CatChange(p[0], p[1], LocalDate.parse(p[2]), p[3], p[4], p.length > 5 ? p[5] : "")); } catch (Exception ignored) { }
+        }
+        return out;
+    }
+
+    static String formatCatChanges(List<CatChange> list) {
+        StringBuilder sb = new StringBuilder();
+        for (CatChange c : list) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(clean(c.msId())).append('|').append(clean(c.number())).append('|').append(c.date()).append('|')
+                    .append(clean(c.from())).append('|').append(clean(c.to())).append('|').append(clean(c.entity()));
+        }
+        return sb.toString();
+    }
+
+    private static String clean(String s) { return s == null ? "" : s.replace('|', '/').replace('\n', ' ').replace('\r', ' '); }
+
+    static final int CAT_CHANGES_MAX = 300;
+
+    /** Bitta hujjat uchun bitta qator: qayta o'zgarsa «qaysidan» saqlanadi, asl holiga qaytsa qator olib tashlanadi. */
+    private void catChange(AdeskRun r, MsMoneyDoc d, String was, String now) {
+        try {
+            String from = catLabel(r, was), to = catLabel(r, now);
+            List<CatChange> list = parseCatChanges(cfg.get(AdeskConfig.CAT_CHANGES).orElse(""));
+            CatChange prev = list.stream().filter(c -> c.msId().equals(d.id())).findFirst().orElse(null);
+            if (prev != null) { list.remove(prev); from = prev.from(); }
+            if (!norm(from).equals(norm(to))) list.add(new CatChange(d.id(), d.number(), d.date(), from, to, d.entity()));
+            while (list.size() > CAT_CHANGES_MAX) list.remove(0);
+            cfg.set(AdeskConfig.CAT_CHANGES, formatCatChanges(list));
+            r.inc("tx.catChanged");
+        } catch (Exception e) {   // faqat hisobot uchun yozuv — pul sinxronini to'xtatmaydi
+            log.warn("Adesk: statya o'zgarishi yozilmadi ({}): {}", d.number(), e.toString());
+        }
+    }
+
+    private static String catLabel(AdeskRun r, String id) {
+        if (id == null || id.isBlank()) return "Статьясиз";
+        String n = r.expenseItems.get(id);
+        return n == null ? "ўчирилган статья" : n.isBlank() ? "Статьясиз" : n;
+    }
+
+    /** MoySklad statyasini kuzatish (faqat chiqim). true — bog'lanish yozuvi o'zgardi. */
+    private boolean trackCat(AdeskRun r, MsMoneyDoc d, AdeskLink l) {
+        if (d.income()) return false;
+        String now = d.expenseItemId() == null ? "" : d.expenseItemId();
+        String was = l.getMsCat();
+        if (now.equals(was)) return false;
+        if (was != null) catChange(r, d, was, now);   // null — V48 dan oldingi bog'lanish, birinchi ko'rish
+        l.setMsCat(now);
+        return true;
+    }
+
+    /** Faqat bot hisobi (iz, statya) — updatedAt o'zgarmaydi: to'liq sinxronning Adesk tekshiruvi bu yozuvni o'tkazib yubormasin. */
+    private void keep(AdeskRun r, AdeskLink l) {
+        AdeskLink s = repo.save(l);
+        links(r, s.getKind()).put(s.getMsKey(), s);
+    }
+
+    /**
+     * B5: jadvalga yangi MoySklad statyalari nom bo'yicha qo'shiladi. Mavjud qatorning Adesk statyasi qayta yozilmaydi —
+     * u Adesk egasining tanlovi («🏷 Statyalar jadvali»); MoySklad'da nomi o'zgarsa faqat nom yangilanadi.
+     */
+    void catTable(AdeskRun r) {
+        if (catMap == null) return;
+        Map<String, uz.kassa.domain.AdeskCatMap> have = new HashMap<>();
+        for (uz.kassa.domain.AdeskCatMap m : catMap.findAll()) have.put(m.getMsExpenseItemId(), m);
+        Map<String, String> items = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : r.expenseItems.entrySet())
+            if (!norm(e.getValue()).equals(norm(cfg.catTransfer()))) items.put(e.getKey(), e.getValue());   // firma o'tkazmasi — doim Adesk «Перемещение»
+        items.put(NONFIRM_TRANSFER, NONFIRM_TRANSFER_NAME);
+        for (Map.Entry<String, String> e : items.entrySet()) {
+            uz.kassa.domain.AdeskCatMap m = have.get(e.getKey());
+            if (m == null) {
+                Long id = r.catOut.get(NONFIRM_TRANSFER.equals(e.getKey()) ? OTHER_EXPENSE : e.getValue());
+                if (id == null) continue;
+                m = catMap.save(uz.kassa.domain.AdeskCatMap.builder().msExpenseItemId(e.getKey()).msName(e.getValue()).adeskCategoryId(id).build());
+                r.inc("cat.mapped");
+            } else if (!Objects.equals(m.getMsName(), e.getValue())) {
+                m.setMsName(e.getValue());
+                m.setUpdatedAt(Instant.now());
+                m = catMap.save(m);
+            }
+            if (m != null && m.getAdeskCategoryId() != null) r.catTable.put(e.getKey(), m.getAdeskCategoryId());
+        }
     }
 
     /* ==================== 3. statyalar ==================== */
@@ -380,6 +838,11 @@ public class AdeskSyncService {
         for (String n : outNames) category(r, 2, n, cats, byId, L);
         category(r, 1, cfg.catIncome(), cats, byId, L);
         category(r, 1, cfg.catTransfer(), cats, byId, L);
+        if (cfg.openingFrozen()) {   // B4: korrektirovka statyasi (kirim va chiqim) — muzlatilgandan keyin kerak bo'ladi
+            category(r, 1, cfg.catAdjust(), cats, byId, L);
+            category(r, 2, cfg.catAdjust(), cats, byId, L);
+        }
+        catTable(r);
     }
 
     private Long category(AdeskRun r, int type, String name, List<AdCategory> cats, Map<Long, AdCategory> byId, Map<String, AdeskLink> L) {
@@ -392,7 +855,15 @@ public class AdeskSyncService {
                     .filter(c -> c.type() == type && norm(c.name()).equals(norm(name)))
                     .min(Comparator.comparing(AdCategory::archived)).orElse(null);
             boolean owner = norm(name).equals(norm(cfg.catTransfer()));
-            if (m == null) { m = ad.createCategory(name, type, owner ? 3 : kindOf(name), owner); r.inc("cat.created"); }
+            boolean adjust = norm(name).equals(norm(cfg.catAdjust()));   // B4: P&L'dan tashqari (sozlamadagi Adesk maydoni bilan)
+            if (m == null) {
+                Map<String, String> pnl = cfg.pnlExcludeParam();
+                // B6.3 (E7): «Перемещение» ham P&L'dan tashqari (sozlamada Adesk maydoni berilgan bo'lsa)
+                m = adjust ? ad.createCategory(name, type, 1, false, pnl)
+                        : owner && pnl != null && !pnl.isEmpty() ? ad.createCategory(name, type, 3, true, pnl)
+                        : ad.createCategory(name, type, owner ? 3 : kindOf(name), owner);
+                r.inc("cat.created");
+            }
             else r.inc("cat.linked");
             ok(r, CATEGORY, key, m.id(), name, null);
             target.put(name, m.id());
@@ -655,7 +1126,8 @@ public class AdeskSyncService {
     /* ==================== 6. pul hujjatlari → operatsiyalar ==================== */
 
     /** Bitta MoySklad hujjati uchun Adesk operatsiyasi (kerakli holat). */
-    record TxWant(MsMoneyDoc d, ObjectNode node, String hash, long acc, Long cat, Long ctr, boolean origAd) {
+    /** legacy/legacyCat — B5 dan oldingi kod shu hujjat uchun hisoblagan iz va statya (eski bog'lanishni tanish uchun). */
+    record TxWant(MsMoneyDoc d, ObjectNode node, String hash, String legacy, long acc, Long cat, Long ctr, boolean origAd, Long legacyCat) {
         String importedId() { return "ms:" + d.id(); }
     }
 
@@ -667,17 +1139,39 @@ public class AdeskSyncService {
         boolean only = r.only != null;
         boolean all = !only && (r.full || cur == null || L.isEmpty());
         List<MsMoneyDoc> docs;
+        Set<String> lagDone = new HashSet<>();   // orqada qolgan (avval 403) turlardan shu yurishda o'qilganlari
         if (only) docs = forcedMoney(r, L);
         else if (all) {
-            if (r.allMoney == null) r.allMoney = msr.moneyDocs(from, cfg.today(), null, r.currencies);
+            if (r.allMoney == null) {
+                try { r.allMoney = msr.moneyDocs(from, cfg.today(), null, r.currencies); }
+                catch (MsPartialRead p) { r.allMoney = p.docs(); r.forbidden.addAll(p.entities()); r.openingsBlocked = true; }
+            }
             docs = r.allMoney.stream().filter(d -> !d.date().isBefore(from) && !d.date().isAfter(to)).toList();
-        } else docs = msr.moneyDocs(from, to, cur.minusMinutes(OVERLAP_MIN), r.currencies);
+            for (String e : AdeskMsReader.MONEY_ENTITIES) if (!r.forbidden.contains(e)) lagDone.add(e);
+        } else {
+            try { docs = msr.moneyDocs(from, to, cur.minusMinutes(OVERLAP_MIN), r.currencies); }
+            catch (MsPartialRead p) { docs = p.docs(); r.forbidden.addAll(p.entities()); }
+            docs = new ArrayList<>(docs);
+            // 403 dan keyin orqada qolgan tur — o'z kursoridan qayta o'qiladi (tiklanganda o'tmagan hujjatlari yo'qolmasin)
+            for (String e : AdeskMsReader.MONEY_ENTITIES) {
+                LocalDateTime lag = cursor("money." + e);
+                if (lag == null || r.forbidden.contains(e)) continue;
+                try {
+                    Set<String> have = new HashSet<>();
+                    docs.forEach(d -> have.add(d.id()));
+                    for (MsMoneyDoc d : msr.moneyDocs(e, from, to, lag.minusMinutes(OVERLAP_MIN), r.currencies)) if (have.add(d.id())) docs.add(d);
+                    lagDone.add(e);
+                } catch (MsAuthException ex) { if (!ex.forbidden()) throw ex; r.forbidden.add(e); }
+            }
+        }
         Set<String> off = cfg.offAccounts();
         if (!off.isEmpty()) docs = docs.stream().filter(d -> !off.contains(d.accountKey())).toList();
         // Sozlamada yoqilgan bo'lsa (standart o'chiq), to'liq yurishda MoySklad'dagi perevod juftlari (chiqim «Перемещение» + kirim)
         // Adesk'da bitta «Перевод между счетами» bo'ladi; ular quyidagi oddiy oqimda o'tkazib yuboriladi.
         // O'chiq bo'lsa hech narsa o'zgarmaydi; avval aylantirilgan perevodlar ham joyida qoladi (isTr — tegilmaydi).
-        Set<String> trSkip = all && cfg.trConvert() ? transfers(r, L, docs) : Set.of();
+        // 403 bilan biror tur o'qilmagan bo'lsa — perevod juftlari to'liq emas, perevodlarga tegilmaydi (aks holda «buzilgan» deb o'chirardi).
+        boolean moneyPartial = AdeskMsReader.MONEY_ENTITIES.stream().anyMatch(r.forbidden::contains);
+        Set<String> trSkip = all && cfg.trConvert() && !moneyPartial ? transfers(r, L, docs) : Set.of();
 
         Map<String, TxWant> wants = new LinkedHashMap<>();
         List<TxWant> create = new ArrayList<>(), update = new ArrayList<>();
@@ -724,10 +1218,18 @@ public class AdeskSyncService {
             TxWant w;
             try { w = want(r, d, l); }
             catch (AdeskException e) { if (e.fatal) throw e; moneyErr(r, d, l, e.getMessage()); continue; }
+            catch (MsAuthException e) { if (!e.forbidden()) throw e; moneyErr(r, d, l, e.getMessage()); continue; }   // 401 — yurish to'xtaydi; 403 (bitta bo'lim, masalan kontragent) — shu hujjat xatosi, qolganlari davom etadi
             catch (Exception e) { moneyErr(r, d, l, e.getMessage()); continue; }
             wants.put(d.id(), w);
-            if (!linked(l)) create.add(w);
-            else if (!w.hash().equals(l.getHash()) || ERROR.equals(l.getStatus())) update.add(w);
+            if (!linked(l)) { create.add(w); continue; }
+            boolean dirty = !w.origAd() && trackCat(r, d, l);   // B5: statya o'zgarishi faqat hisobotga
+            if (!w.origAd() && l.getAdCat() == null && w.legacyCat() != null) { l.setAdCat(w.legacyCat()); dirty = true; }   // V48 dan oldingi bog'lanish
+            if (ERROR.equals(l.getStatus())) update.add(w);
+            else if (!w.hash().equals(l.getHash())) {
+                if (w.legacy() != null && w.legacy().equals(l.getHash())) { l.setHash(w.hash()); dirty = true; r.inc("tx.rehashed"); }   // B5: faqat iz formulasi o'zgardi
+                else update.add(w);
+            }
+            if (dirty) keep(r, l);
         }
         if (!restored.isEmpty() && !r.stopped()) {
             r.progress = "korzinadan tiklanganlar " + restored.size();
@@ -740,22 +1242,55 @@ public class AdeskSyncService {
                     create.add(w);
                 }
                 catch (AdeskException e) { if (e.fatal) throw e; moneyErr(r, d, l, e.getMessage()); }
+                catch (MsAuthException e) { if (!e.forbidden()) throw e; moneyErr(r, d, l, e.getMessage()); }
                 catch (Exception e) { moneyErr(r, d, l, e.getMessage()); }
             }
         }
+        // o'qilmagan (403) turning hujjatlari «MoySklad'da yo'q» degani emas — bog'lanishlari o'chirilmaydi
         if (all) for (AdeskLink l : L.values())
-            if (linked(l) && !isTr(l) && !seen.contains(l.getMsKey())) remove.add(l);
+            if (linked(l) && !isTr(l) && !seen.contains(l.getMsKey()) && readable(r, l, AdeskMsReader.MONEY_ENTITIES)) remove.add(l);
 
+        if (!remove.isEmpty() && !allowRemoval(r, MONEY, remove.size(), linkedCount(L))) remove = List.of();   // B2.7
+        if (all) dropUnusedApproval(r, MONEY);
         r.progress = "o'chirish " + remove.size();
         removeTx(r, remove);
         r.progress = "yaratish " + create.size();
+        List<TxWant> adoptedFix = new ArrayList<>();
+        create = adoptExisting(r, create, adoptedFix);   // B2.3: Adesk'da allaqachon bor — bog'lanadi, yaratilmaydi
         createTx(r, create);
+        updateTx(r, adoptedFix, "tx.fixed");   // topilgani MoySklad'dagidan farq qilsa — MoySklad holatiga
         r.progress = "yangilash " + update.size();
         updateTx(r, update);
         if (only) return;   // MCP resync: kursor, restore va Adesk → MoySklad tegilmaydi
         if (all && !r.stopped()) restore(r, from, to, wants);
         if (!r.stopped() && cfg.reverse()) reverseRecent(r, L, all ? to : null);
-        if (!r.stopped()) setCursor("money", r.startedAt);
+        if (!r.stopped()) advanceCursor(r, "money", cur, AdeskMsReader.MONEY_ENTITIES, lagDone);
+    }
+
+    /**
+     * Bog'lanish o'qilgan turga tegishlimi: 403 bilan o'qilmagan tur (yoki turi noma'lum eski bog'lanish, biror tur o'qilmaganda)
+     * uchun false — u hujjatlar «MoySklad'da o'chirilgan» deb hisoblanmaydi.
+     */
+    private static boolean readable(AdeskRun r, AdeskLink l, java.util.Collection<String> stageEntities) {
+        boolean partial = stageEntities.stream().anyMatch(r.forbidden::contains);
+        if (!partial) return true;
+        return l.getMsType() != null && !r.forbidden.contains(l.getMsType());
+    }
+
+    /**
+     * Bosqich kursori suriladi; 403 bergan tur uchun «orqada qolgan» kursor (adesk.cur.&lt;bosqich&gt;.&lt;tur&gt;) eski joyida saqlanadi —
+     * tiklangach shu tur o'sha joydan o'qiladi. Shu yurishda o'qilgan orqadagi tur — belgisi tozalanadi.
+     */
+    private void advanceCursor(AdeskRun r, String stage, LocalDateTime before, java.util.Collection<String> entities, Set<String> done) {
+        for (String e : entities) {
+            if (r.forbidden.contains(e)) {
+                if (cursor(stage + "." + e) == null) {
+                    LocalDateTime keep = before != null ? before : cfg.start().atStartOfDay();
+                    cfg.set(AdeskConfig.CURSOR + stage + "." + e, keep.toString());
+                }
+            } else if (done.contains(e) && cursor(stage + "." + e) != null) cfg.set(AdeskConfig.CURSOR + stage + "." + e, "");
+        }
+        setCursor(stage, r.startedAt);
     }
 
     /**
@@ -787,6 +1322,7 @@ public class AdeskSyncService {
         reverse.syncEdits(r, txs, today.minusDays(7), today);   // Adesk'da tahrirlangan/o'chirilgan → MoySklad (qo'lda ro'yxatidan OLDIN)
         Set<Long> linkedIds = new HashSet<>();
         for (AdeskLink l : L.values()) if (linked(l)) linkedIds.add(l.getAdeskId());
+        for (AdeskLink l : links(r, ADJUST).values()) if (linked(l)) linkedIds.add(l.getAdeskId());   // B4: korrektirovka — «qo'lda» emas
         if (cfg.reverse()) reverse.clearResolved(txs, today.minusDays(7), today, linkedIds);
         List<AdTx> manual = txs.stream().filter(t -> !t.planned() && !linkedIds.contains(t.id())
                 && t.date() != null && (after == null || t.date().isAfter(after))).toList();
@@ -882,7 +1418,7 @@ public class AdeskSyncService {
                 if (t != null) { legs.add(t.id()); if (t.pairedId() != null) legs.add(t.pairedId()); }
             }
         if (!broken.isEmpty()) {
-            String err = legs.isEmpty() ? null : dropTransfer(new ArrayList<>(new TreeSet<>(legs)), broken);
+            String err = legs.isEmpty() ? null : dropTransfer(new ArrayList<>(new TreeSet<>(legs)), broken, List.of());
             for (AdeskLink l : broken) {
                 if (err == null) { l.setStatus(DELETED); l.setHash(null); l.setError(null); }
                 else { l.setStatus(ERROR); l.setError(err); skip.add(l.getMsKey()); }
@@ -907,15 +1443,46 @@ public class AdeskSyncService {
             long tiyin = p.out().sumTiyin();
             LocalDate date = p.out().date();
             if (linked(lo) && linked(li) && h.equals(lo.getHash()) && h.equals(li.getHash())) {
-                boolean present = byId.containsKey(lo.getAdeskId()) && byId.containsKey(li.getAdeskId());
-                if (!present) {   // umumiy ro'yxatda ko'rinmadi — shu kun alohida tekshiriladi (chala ro'yxat dublikat bermasin)
-                    Set<Long> day = new HashSet<>();
-                    ad.transactions(date, date).forEach(t -> day.add(t.id()));
-                    present = day.contains(lo.getAdeskId()) && day.contains(li.getAdeskId());
+                AdTx co = byId.get(lo.getAdeskId()), ci = byId.get(li.getAdeskId());
+                if (co == null || ci == null) {   // umumiy ro'yxatda ko'rinmadi — shu kun alohida tekshiriladi (chala ro'yxat dublikat bermasin)
+                    Map<Long, AdTx> day = new HashMap<>();
+                    ad.transactions(date, date).forEach(t -> day.put(t.id(), t));
+                    if (co == null) co = day.get(lo.getAdeskId());
+                    if (ci == null) ci = day.get(li.getAdeskId());
                 }
-                if (present) { skip.add(o); skip.add(i); continue; }   // perevod joyida
-                taken.remove(lo.getAdeskId());   // Adesk'da o'chirilgan — qayta yaratiladi
-                taken.remove(li.getAdeskId());
+                try {   // B6.1: boshqa sanaga (davrdan tashqariga ham) surilgan bo'lishi mumkin — id bo'yicha
+                    if (co == null) co = ad.transaction(lo.getAdeskId()).orElse(null);
+                    if (ci == null) ci = ad.transaction(li.getAdeskId()).orElse(null);
+                } catch (RuntimeException e) {   // Adesk xatosi yoki kutilmagan javob — pul bosqichi to'xtamaydi
+                    if (e instanceof AdeskException ae && ae.fatal) throw e;
+                    skip.add(o); skip.add(i);   // o'chirilgan deb hisoblanmaydi — dublikat yaratilmaydi
+                    r.note("Perevod " + p.out().number() + " → " + p.in().number() + " Adesk'da tekshirilmadi (" + e.getMessage() + ") — keyingi to'liq sinxronda");
+                    continue;
+                }
+                if (co == null && ci == null) {   // Adesk'da o'chirilgan — qayta yaratiladi
+                    taken.remove(lo.getAdeskId());
+                    taken.remove(li.getAdeskId());
+                } else {
+                    String drift = co != null && ci != null ? trDrift(co, ci, from, to, tiyin, date) : "bitta legi yo'q";
+                    if (drift == null) { skip.add(o); skip.add(i); continue; }   // perevod joyida
+                    // B6.1 (E5): Adesk'da o'zgartirilgan, manba — MoySklad. Adesk perevod legini tahrirlashga ruxsat bermaydi:
+                    // eskisi o'chiriladi va MoySklad bo'yicha qayta yaratiladi
+                    List<Long> oldLegs = new ArrayList<>();
+                    List<LocalDate> oldDates = new ArrayList<>();
+                    for (AdTx t : new AdTx[]{co, ci}) if (t != null) { oldLegs.add(t.id()); oldDates.add(t.date()); }
+                    String err = dropTransfer(oldLegs, List.of(lo, li), oldDates);
+                    if (err != null) {
+                        for (AdeskLink l : new AdeskLink[]{lo, li}) { l.setStatus(ERROR); l.setError(err); save(r, l); }
+                        skip.add(o); skip.add(i);
+                        r.inc("tr.error");
+                        r.note(err);
+                        continue;
+                    }
+                    for (AdeskLink l : new AdeskLink[]{lo, li}) { l.setStatus(DELETED); l.setHash(null); l.setError(null); save(r, l); }
+                    taken.addAll(oldLegs);
+                    r.inc("tr.fixed");
+                    r.note("Adesk'da o'zgartirilgan perevod MoySklad bo'yicha tiklandi: " + p.out().number() + " → " + p.in().number() + " (" + drift + ")");
+                }
             }
             String desc = trDesc(p);
             // oldingi yurish yaratib, bog'lay olmay qolgan perevod — izoh/hisob/summa/sana bo'yicha qayta bog'lanadi
@@ -1046,7 +1613,17 @@ public class AdeskSyncService {
     }
 
     /** Adesk perevodini (leglarini) o'chiradi va ro'yxatdan tekshiradi. null — o'chdi; aks holda sabab (qo'lda o'chirish kerak). */
-    private String dropTransfer(List<Long> legIds, List<AdeskLink> links) {
+    /** B6.1: Adesk perevod leglari MoySklad juftidan farqi (sana, summa, hisob); null — teng. */
+    static String trDrift(AdTx o, AdTx i, long from, long to, long tiyin, LocalDate date) {
+        List<String> d = new ArrayList<>();
+        if (!date.equals(o.date()) || !date.equals(i.date())) d.add("Adesk sanasi " + o.date());
+        if (tiyin(o.amount()) != tiyin || tiyin(i.amount()) != tiyin) d.add("summa");
+        if (!Objects.equals(o.accountId(), from) || !Objects.equals(i.accountId(), to)) d.add("hisob");
+        return d.isEmpty() ? null : String.join(", ", d);
+    }
+
+    /** extraDates — tekshiruv oynasiga qo'shimcha sanalar (Adesk'da boshqa sanaga surilgan leglar). */
+    private String dropTransfer(List<Long> legIds, List<AdeskLink> links, Collection<LocalDate> extraDates) {
         String what = links.stream().map(l -> l.getName() == null ? l.getMsKey() : l.getName()).distinct().collect(java.util.stream.Collectors.joining(", "));
         try { ad.removeTransactions(legIds); }
         catch (AdeskException e) {
@@ -1054,9 +1631,11 @@ public class AdeskSyncService {
             return "Adesk perevodi o'chirilmadi (" + what + "; Adesk " + legIds + "): " + e.getMessage() + " — Adesk'da qo'lda o'chiring";
         }
         LocalDate lo = null, hi = null;
-        for (AdeskLink l : links) if (l.getDocDate() != null) {
-            if (lo == null || l.getDocDate().isBefore(lo)) lo = l.getDocDate();
-            if (hi == null || l.getDocDate().isAfter(hi)) hi = l.getDocDate();
+        List<LocalDate> dates = new ArrayList<>(extraDates);
+        for (AdeskLink l : links) if (l.getDocDate() != null) dates.add(l.getDocDate());
+        for (LocalDate d : dates) if (d != null) {
+            if (lo == null || d.isBefore(lo)) lo = d;
+            if (hi == null || d.isAfter(hi)) hi = d;
         }
         if (lo != null) {
             Set<Long> left = new HashSet<>();
@@ -1071,15 +1650,19 @@ public class AdeskSyncService {
         if (acc == null) throw new IllegalStateException("hisob Adesk'da bog'lanmagan (" + d.accountKey() + ")");
         String expense = d.income() ? null : r.expenseItems.getOrDefault(d.expenseItemId(), OTHER_EXPENSE);
         if (expense != null && expense.isBlank()) expense = OTHER_EXPENSE;
-        // Chiqim «Перемещение» faqat qabul qiluvchi o'z firmamiz bo'lsa (garov, qarz, kontragentga berilgan pul — o'tkazma emas)
-        if (expense != null && norm(expense).equals(norm(cfg.catTransfer())) && !"organization".equals(d.agentType())) expense = OTHER_EXPENSE;
-        boolean transfer = d.income()
-                ? d.incomeTransfer()
-                : norm(expense).equals(norm(cfg.catTransfer()));
-        String catName = d.income() ? (transfer ? cfg.catTransfer() : cfg.catIncome()) : expense;
-        Map<String, Long> cats = d.income() ? r.catIn : r.catOut;
-        Long cat = cats.get(catName);
-        if (cat == null) cat = category(r, d.income() ? 1 : 2, catName, ad.categories(), null, links(r, CATEGORY));
+        boolean trName = expense != null && norm(expense).equals(norm(cfg.catTransfer()));
+        // Chiqim «Перемещение» o'tkazma faqat qabul qiluvchi o'z firmamiz bo'lsa (garov, qarz, kontragentga berilgan pul — o'tkazma emas)
+        boolean transfer = d.income() ? d.incomeTransfer() : trName && "organization".equals(d.agentType());
+        Long cat, legacyCat;
+        if (d.income()) cat = legacyCat = catByName(r, 1, transfer ? cfg.catTransfer() : cfg.catIncome());
+        else if (transfer) cat = legacyCat = catByName(r, 2, cfg.catTransfer());
+        else {
+            String byName = trName ? OTHER_EXPENSE : expense;   // B5 dan oldingi qoida (jadval bo'lmasa — avvalgidek)
+            // B5: jadvaldagi statya; firma bo'lmagan oluvchiga «Перемещение» — o'z qatori (standart «Прочие расходы»)
+            Long table = r.catTable.get(trName ? NONFIRM_TRANSFER : d.expenseItemId());
+            cat = table != null ? table : catByName(r, 2, byName);
+            legacyCat = table != null ? r.catOut.get(byName) : cat;
+        }
         // majburiyatli statya kontragentsiz qabul qilinmaydi — agent o'z firmamiz bo'lsa ham kontragent sifatida qo'yiladi
         Long ctr = transfer ? null : contractorFor(r, d.agentType(), d.agentId(), d.orgId(), cat != null && cfg.needCtrCategories().contains(cat));
         boolean origAd = l != null && FROM_AD.equals(l.getOrigin());
@@ -1097,9 +1680,16 @@ public class AdeskSyncService {
         n.put("isCommitment", ctr != null);
         n.put("importedId", "ms:" + d.id());
         if (r.projectId != null) n.put("projectId", r.projectId); else n.putNull("projectId");
+        String type = n.path("type").asText();
         String hash = origAd ? sha("AD", String.valueOf(acc), amount, d.date().toString(), String.valueOf(r.projectId))
-                : sha(n.path("type").asText(), String.valueOf(acc), amount, d.date().toString(), desc, String.valueOf(cat), String.valueOf(ctr), String.valueOf(r.projectId));
-        return new TxWant(d, n, hash, acc, cat, ctr, origAd);
+                : txHash(type, acc, amount, d.date(), desc, r.projectId);
+        String legacy = origAd ? null : legacyTxHash(type, acc, amount, d.date(), desc, legacyCat, ctr, r.projectId);
+        return new TxWant(d, n, hash, legacy, acc, cat, ctr, origAd, legacyCat);
+    }
+
+    private Long catByName(AdeskRun r, int type, String name) {
+        Long cat = (type == 1 ? r.catIn : r.catOut).get(name);
+        return cat != null ? cat : category(r, type, name, ad.categories(), null, links(r, CATEGORY));
     }
 
     /** Izoh: MoySklad izohi (bo'lmasa to'lov maqsadi) + hujjat turi va raqami (+ valyuta). Max 510. */
@@ -1122,6 +1712,8 @@ public class AdeskSyncService {
             case "demand" -> "Отгрузка";
             case "salesreturn" -> "Возврат покупателя";
             case "purchasereturn" -> "Возврат поставщику";
+            case "retaildemand" -> "Розничная продажа";
+            case "retailsalesreturn" -> "Розничный возврат";
             default -> entity;
         };
     }
@@ -1137,9 +1729,10 @@ public class AdeskSyncService {
                 Map<String, Long> ids = ad.createTransactions(chunk.stream().map(TxWant::node).toList());
                 for (TxWant w : chunk) {
                     Long id = ids.get(w.importedId());
-                    if (id == null || id == 0) id = existingTx(r, w);   // Adesk importedId takror bo'lsa yangisini yaratmay javobdan tushirib qoldiradi
+                    boolean made = id != null && id != 0;   // shu so'rov yaratdi — statya bizniki
+                    if (!made) id = existingTx(r, w);   // Adesk importedId takror bo'lsa yangisini yaratmay javobdan tushirib qoldiradi
                     if (id == null || id == 0) moneyErr(r, w.d(), links(r, MONEY).get(w.d().id()), "Adesk javobida operatsiya yo'q");
-                    else { moneyOk(r, w, id); r.inc(counter); }
+                    else { moneyOk(r, w, id, made ? w.cat() : null); r.inc(counter); }
                 }
             } catch (AdeskException e) {
                 if (e.fatal) throw e;
@@ -1172,6 +1765,10 @@ public class AdeskSyncService {
             r.inc("tx.ctrAdded");
             log.info("Adesk statya #{} majburiyatli — MS {} kontragent bilan qayta yuboriladi", w.cat(), w.d().number());
             return w2;
+        } catch (MsAuthException ex) {
+            if (!ex.forbidden()) throw ex;   // B1: 401 — yurish to'xtaydi; 403 — shu hujjat xatosi
+            log.warn("Kontragent bilan qayta qurilmadi (MS {}): {}", w.d().number(), ex.getMessage());
+            return null;
         } catch (RuntimeException ex) {
             log.warn("Kontragent bilan qayta qurilmadi (MS {}): {}", w.d().number(), ex.getMessage());
             return null;
@@ -1190,8 +1787,41 @@ public class AdeskSyncService {
                 r.existingTx.putIfAbsent(txKey(t.description(), t.accountId(), tiyin(t.amount()), t.date()), t.id());
         }
         Long id = r.existingTx.get(txKey(w.node().path("description").asText(""), w.acc(), w.d().sumTiyin(), w.d().date()));
+        // 2026-11-29: boshqa MoySklad hujjatiga bog'langan operatsiya olinmaydi (ikki hujjat bitta operatsiyaga bog'lanib qolmasin)
+        if (id != null && usedIds(links(r, MONEY)).contains(id)) id = null;
         if (id != null) r.inc("tx.relinked");
         return id;
+    }
+
+    /**
+     * B2.3 (E10): MS → Adesk yaratishdan OLDIN Adesk'da shu hujjat qidiriladi — importedId «ms:&lt;id&gt;» bo'yicha, Adesk ro'yxatda uni
+     * bermasa izoh («… · MS Приходный ордер №01307») + hisob + summa + sana bo'yicha. Topilsa (va boshqa hujjatga bog'lanmagan bo'lsa) —
+     * bog'lanadi, yaratilmaydi: boshqa nusxa yoki javobi yo'qolgan oldingi so'rov yaratgan operatsiya takrorlanmaydi.
+     * Faqat yaratiladiganlar sanalari oralig'i o'qiladi (inkremental yurishda arzon). Qaytadi — hali yaratilishi kerak bo'lganlar.
+     */
+    private List<TxWant> adoptExisting(AdeskRun r, List<TxWant> list, List<TxWant> fixOut) {
+        if (list.isEmpty() || r.stopped()) return list;
+        LocalDate lo = list.stream().map(w -> w.d().date()).min(Comparator.naturalOrder()).orElseThrow();
+        LocalDate hi = list.stream().map(w -> w.d().date()).max(Comparator.naturalOrder()).orElseThrow();
+        Set<Long> taken = usedIds(links(r, MONEY));
+        Map<String, AdTx> byImported = new HashMap<>(), byKey = new HashMap<>();
+        for (AdTx t : ad.transactions(lo, hi)) {
+            if (t.planned() || t.transfer() || taken.contains(t.id())) continue;
+            if (t.importedId() != null && !t.importedId().isBlank()) byImported.putIfAbsent(t.importedId().trim(), t);
+            byKey.putIfAbsent(txKey(t.description(), t.accountId(), tiyin(t.amount()), t.date()), t);
+        }
+        if (byImported.isEmpty() && byKey.isEmpty()) return list;
+        List<TxWant> rest = new ArrayList<>();
+        for (TxWant w : list) {
+            AdTx t = byImported.get(w.importedId());
+            if (t == null) t = byKey.get(txKey(w.node().path("description").asText(""), w.acc(), w.d().sumTiyin(), w.d().date()));
+            if (t != null && taken.add(t.id())) {
+                moneyOk(r, w, t.id(), t.categoryId());   // statya — Adesk'dagisi
+                r.inc("tx.relinked");
+                if (differs(t, w)) fixOut.add(w);   // importedId mos, lekin summa/sana/hisob boshqa — yashirin qolmasin (statya — Adesk'niki, B5)
+            } else rest.add(w);
+        }
+        return rest;
     }
 
     private static String txKey(String desc, Long acc, long tiyin, LocalDate date) {
@@ -1220,11 +1850,15 @@ public class AdeskSyncService {
         }
     }
 
-    /** Yangilash tanasi. Adesk'da kiritilgan (origin AD) operatsiyada faqat summa/sana/hisob — statya, kontragent, izoh Adesk'dagicha qoladi. */
+    /**
+     * Yangilash tanasi. B5: statya, kontragent va «Учитывать в обязательствах» hech qachon yuborilmaydi — ular faqat yaratishda,
+     * keyin Adesk egasiniki. Adesk'da kiritilgan (origin AD) operatsiyada izoh va loyiha ham Adesk'dagicha qoladi.
+     */
     private static ObjectNode updNode(TxWant w, long id) {
         ObjectNode n = w.node().deepCopy();
         n.remove("importedId");
-        if (w.origAd()) { n.remove("description"); n.remove("categoryId"); n.remove("contractorId"); n.remove("isCommitment"); n.remove("projectId"); }
+        n.remove("categoryId"); n.remove("contractorId"); n.remove("isCommitment");
+        if (w.origAd()) { n.remove("description"); n.remove("projectId"); }
         n.put("id", id);
         return n;
     }
@@ -1238,9 +1872,15 @@ public class AdeskSyncService {
                 for (AdeskLink l : chunk) { l.setStatus(DELETED); l.setError(null); save(r, l); r.inc("tx.removed"); }
             } catch (AdeskException e) {
                 if (e.fatal) throw e;
-                if (chunk.size() == 1) {   // Adesk'da allaqachon yo'q — bog'lanish baribir yopiladi
+                if (chunk.size() == 1) {
                     AdeskLink l = chunk.get(0);
-                    l.setStatus(DELETED); l.setError("Adesk: " + e.getMessage()); save(r, l);
+                    if (notFound(e.getMessage())) {   // Adesk'da allaqachon yo'q — bog'lanish yopiladi
+                        l.setStatus(DELETED); l.setError("Adesk: " + e.getMessage());
+                    } else {   // B2.6 (AUDIT 3.9-5): boshqa xato — Adesk'da hali bor; ERROR, keyingi yurishda qayta uriniladi
+                        l.setStatus(ERROR); l.setError("Adesk'dan o'chirilmadi: " + e.getMessage());
+                        r.inc("tx.error");
+                    }
+                    save(r, l);
                     continue;
                 }
                 for (AdeskLink l : chunk) removeTx(r, List.of(l));
@@ -1278,6 +1918,7 @@ public class AdeskSyncService {
         if (!r.stopped()) reverse.syncEdits(r, txs, from, to);   // Adesk'da tahrirlangan/o'chirilgan (origin AD) → MoySklad
         Set<Long> linkedIds = new HashSet<>();
         for (AdeskLink l : L.values()) if (linked(l)) linkedIds.add(l.getAdeskId());
+        for (AdeskLink l : links(r, ADJUST).values()) if (linked(l)) linkedIds.add(l.getAdeskId());   // B4: korrektirovka — «qo'lda» emas
         if (cfg.reverse()) reverse.clearResolved(txs, from, to, linkedIds);
         List<AdTx> manual = txs.stream().filter(t -> !t.planned() && !linkedIds.contains(t.id())).toList();
         manual = dropBotDupes(r, manual);
@@ -1290,16 +1931,27 @@ public class AdeskSyncService {
         if (tiyin(t.amount()) != w.d().sumTiyin()) return true;
         if (!Objects.equals(t.date(), w.d().date())) return true;
         if (w.origAd()) return false;
+        // B5: statya va kontragent solishtirilmaydi — Adesk'da egasi o'zgartirgan bo'lsa MoySklad'nikiga qaytarilmaydi
         Long wp = w.node().hasNonNull("projectId") ? w.node().path("projectId").asLong() : null;
-        return !Objects.equals(t.categoryId(), w.cat()) || !Objects.equals(t.contractorId(), w.ctr()) || !Objects.equals(t.projectId(), wp);
+        return !Objects.equals(t.projectId(), wp);
     }
 
+    /** Yaratish/bog'lash: adCat — operatsiyaga qo'yilgan statya (noma'lum bo'lsa null). */
+    private void moneyOk(AdeskRun r, TxWant w, long adeskId, Long adCat) {
+        AdeskLink l = links(r, MONEY).get(w.d().id());
+        if (l == null) { l = AdeskLink.builder().kind(MONEY).msKey(w.d().id()).build(); links(r, MONEY).put(w.d().id(), l); }
+        l.setAdCat(adCat);
+        moneyOk(r, w, adeskId);
+    }
+
+    /** Yangilash: statya yuborilmaydi — adCat o'zgarmaydi. */
     private void moneyOk(AdeskRun r, TxWant w, long adeskId) {
         MsMoneyDoc d = w.d();
         AdeskLink l = links(r, MONEY).get(d.id());
         if (l == null) l = AdeskLink.builder().kind(MONEY).msKey(d.id()).build();
         l.setAdeskId(adeskId); l.setHash(w.hash()); l.setStatus(OK); l.setError(null);
         l.setName(d.number()); l.setMsType(d.entity()); l.setDocDate(d.date()); l.setSumTiyin(d.signedTiyin()); l.setAccountKey(d.accountKey());
+        if (!d.income()) l.setMsCat(d.expenseItemId() == null ? "" : d.expenseItemId());   // B5: yuborilgandagi statya (qayta yaratilganda ham)
         save(r, l);
     }
 
@@ -1320,22 +1972,34 @@ public class AdeskSyncService {
         LocalDateTime cur = cursor("commit");
         boolean only = r.only != null;
         boolean all = !only && (r.full || cur == null || L.isEmpty());
+        Map<String, String> ge = AdeskMsReader.goodsEntities(cfg.retail());   // B7: chakana — sozlama bilan
         ProdCtx pc = new ProdCtx();
         List<MsGoodsDoc> docs = new ArrayList<>();
+        Set<String> lagDone = new HashSet<>();
         if (only) {   // 🤖 MCP resync: id bo'yicha; izi tozalanadi — yangisi yaratiladi, eskisi o'chadi (Adesk'da yo'q bo'lsa ham)
             for (var e : r.only.entrySet()) {
-                if (!AdeskMsReader.GOODS_ENTITIES.containsKey(e.getValue())) continue;
+                if (!ge.containsKey(e.getValue())) continue;
                 Optional<MsGoodsDoc> g = msr.goodsDoc(e.getValue(), e.getKey());
                 if (g.isEmpty()) continue;
                 docs.add(g.get());
                 AdeskLink gl = L.get(g.get().id());
                 if (linked(gl)) gl.setHash(null);
             }
-        } else for (String e : AdeskMsReader.GOODS_ENTITIES.keySet())
-            docs.addAll(msr.goodsDocs(e, from, to, all ? null : cur.minusMinutes(OVERLAP_MIN)));
+        } else for (String e : ge.keySet()) {
+            // 403 — faqat shu tur to'xtaydi (kursori joyida qoladi); avval 403 bo'lgan tur o'z (orqadagi) kursoridan o'qiladi
+            LocalDateTime lag = all ? null : cursor("commit." + e);
+            LocalDateTime upd = all ? null : (lag != null && lag.isBefore(cur) ? lag : cur).minusMinutes(OVERLAP_MIN);
+            try { docs.addAll(msr.goodsDocs(e, from, to, upd)); lagDone.add(e); }
+            catch (MsAuthException ex) {
+                if (!ex.forbidden()) throw ex;
+                r.forbidden.add(e);
+                r.note("MoySklad ruxsat bermadi (403): " + ruName(e) + " — shu tur o'tmadi, qolganlari o'tkazildi");
+            }
+        }
         Set<String> seen = new HashSet<>();
         Map<String, Map<String, String>> params = new HashMap<>();
         Map<String, Deque<AdCommit>> free = null;   // yaratishdan oldin bir marta o'qiladi; o'zgarish bo'lmasa so'rov ketmaydi
+        Map<String, MsGoodsDoc> pendingRm = new LinkedHashMap<>();   // MoySklad'da o'tkazilmagan/bo'sh — Adesk'dan olinadi
         int i = 0;
         for (MsGoodsDoc d : docs) {
             if (r.stopped()) return;
@@ -1344,15 +2008,8 @@ public class AdeskSyncService {
             AdeskLink l = L.get(d.id());
             boolean empty = d.sumTiyin() <= 0;   // Adesk «amount ненулевым» talab qiladi — nol summali hujjat (tovarli bo'lsa ham) o'tmaydi
             if (!d.applicable() || empty) {
-                if (linked(l)) removeCommit(r, l);
-                if (d.applicable()) {   // bo'sh hujjat (0 so'm, pozitsiyasiz) — balansga ta'siri yo'q; solishtirishda alohida sanaladi
-                    if (l == null) l = AdeskLink.builder().kind(COMMIT).msKey(d.id()).build();
-                    if (!SKIP.equals(l.getStatus())) {
-                        l.setStatus(SKIP); l.setError("бўш ҳужжат (0 сўм)");
-                        l.setName(d.number()); l.setMsType(d.entity()); l.setDocDate(d.date()); l.setSumTiyin(0L);
-                        save(r, l);
-                    }
-                } else if (l != null && ERROR.equals(l.getStatus())) { l.setStatus(SKIP); save(r, l); }
+                if (linked(l)) { pendingRm.put(l.getMsKey(), d); continue; }   // B2.7: o'chirish ommaviy to'siqdan keyin
+                markInactive(r, l, d);
                 continue;
             }
             try {
@@ -1376,13 +2033,30 @@ public class AdeskSyncService {
             } catch (AdeskException e) {
                 if (e.fatal) throw e;
                 commitErr(r, d, l, e.getMessage());
+            } catch (MsAuthException e) {
+                if (!e.forbidden()) throw e;   // 401 — yurish to'xtaydi; 403 (bitta bo'lim, masalan kontragent) — shu hujjat xatosi, qolganlari davom etadi
+                commitErr(r, d, l, e.getMessage());
             } catch (Exception e) {
                 commitErr(r, d, l, e.getMessage());
             }
         }
-        if (all && !r.stopped()) {
+        // o'chiriladiganlar: MoySklad'da o'tkazilmagan/bo'sh bo'lib qolgan + (to'liq yurishda) MoySklad'da yo'q; o'qilmagan (403) tur — o'chirilmaydi
+        List<AdeskLink> rm = new ArrayList<>();
+        for (String k : pendingRm.keySet()) rm.add(L.get(k));
+        if (all && !r.stopped())
             for (AdeskLink l : new ArrayList<>(L.values()))
-                if (linked(l) && !seen.contains(l.getMsKey())) removeCommit(r, l);
+                // o'qilmagan tur (chakana o'chirilgan) — «MoySklad'da yo'q» emas, Adesk'dagisi qoladi
+                if (linked(l) && !seen.contains(l.getMsKey()) && readable(r, l, ge.keySet())
+                        && (l.getMsType() == null || ge.containsKey(l.getMsType()))) rm.add(l);
+        if (!rm.isEmpty() && !r.stopped() && allowRemoval(r, COMMIT, rm.size(), linkedCount(L)))
+            for (AdeskLink l : rm) {
+                removeCommit(r, l);
+                MsGoodsDoc d = pendingRm.get(l.getMsKey());
+                AdeskLink now = L.get(l.getMsKey());
+                if (d != null && now != null && DELETED.equals(now.getStatus())) markInactive(r, now, d);   // o'chmagan — ERROR, qayta uriniladi
+            }
+        if (all && !r.stopped()) dropUnusedApproval(r, COMMIT);
+        if (all && !r.stopped()) {
             Set<Long> present = new HashSet<>();
             List<AdCommit> listed = ad.commitments(from, to);
             listed.forEach(c -> present.add(c.id()));
@@ -1404,14 +2078,56 @@ public class AdeskSyncService {
                 catch (AdeskException e) { if (e.fatal) throw e; commitErr(r, d, l, e.getMessage()); }
             }
         }
-        if (!r.stopped() && !only) setCursor("commit", r.startedAt);
+        if (!r.stopped() && !only) advanceCursor(r, "commit", cur, ge.keySet(), lagDone);
+    }
+
+    /**
+     * O'tkazilmagan yoki bo'sh hujjat (Adesk'da yo'q yoki endigina o'chirilgan): bo'sh (0 so'm) — SKIP «бўш ҳужжат» (solishtirishda alohida
+     * sanaladi); o'tkazilmagan va oldin xatoli — SKIP (ro'yxatdan chiqadi).
+     */
+    private void markInactive(AdeskRun r, AdeskLink l, MsGoodsDoc d) {
+        if (d.applicable()) {   // bo'sh hujjat (0 so'm, pozitsiyasiz) — balansga ta'siri yo'q; solishtirishda alohida sanaladi
+            if (l == null) l = AdeskLink.builder().kind(COMMIT).msKey(d.id()).build();
+            if (!SKIP.equals(l.getStatus())) {
+                l.setStatus(SKIP); l.setError("бўш ҳужжат (0 сўм)");
+                l.setName(d.number()); l.setMsType(d.entity()); l.setDocDate(d.date()); l.setSumTiyin(0L);
+                save(r, l);
+            }
+        } else if (l != null && ERROR.equals(l.getStatus())) { l.setStatus(SKIP); save(r, l); }
     }
 
     /** Izoh boshi: «MS Отгрузка №14998». Bir xil hujjatni boshqa nusxa yozgan yozuvda ham aniqlash kaliti. */
     static String commitHead(MsGoodsDoc d) { return "MS " + ruName(d.entity()) + " №" + d.number(); }
 
     private static final java.util.regex.Pattern GOODS_HEAD =
-            java.util.regex.Pattern.compile("MS (Отгрузка|Приёмка|Возврат покупателя|Возврат поставщику) №.+");
+            java.util.regex.Pattern.compile("MS (Отгрузка|Приёмка|Возврат покупателя|Возврат поставщику|Розничная продажа|Розничный возврат) №.+");
+
+    /** Chakana savdo yozuvining bosh qismi («MS Розничная продажа №…»). */
+    static boolean retailHead(String head) {
+        return head != null && (head.startsWith("MS Розничная продажа №") || head.startsWith("MS Розничный возврат №"));
+    }
+
+    static final String RETAIL_BUYER = "Розничный покупатель";
+
+    /**
+     * B7: chakana savdo kontragenti — bitta «Розничный покупатель». Avval MoySklad'dagi shu nomli kontragentning Adesk bog'lanishi,
+     * bo'lmasa sozlamadagi (oldin topilgan/yaratilgan), bo'lmasa Adesk'dagi shu nomli, bo'lmasa yangisi. Soxta CONTRACTOR bog'lanishi
+     * yozilmaydi — Adesk → MoySklad bog'lanish kalitini MoySklad kontragenti id deb oladi.
+     */
+    private Long retailBuyer(AdeskRun r) {
+        if (r.retailBuyer != null) return r.retailBuyer;
+        Long id = null;
+        for (AdeskLink l : links(r, CONTRACTOR).values())
+            if (linked(l) && l.getName() != null && norm(l.getName()).equals(norm(RETAIL_BUYER))) { id = l.getAdeskId(); break; }
+        if (id == null) id = cfg.get(AdeskConfig.RETAIL_BUYER).map(v -> { try { return Long.valueOf(v.trim()); } catch (NumberFormatException e) { return null; } }).orElse(null);
+        if (id == null) {
+            for (AdContractor c : ad.contractors()) if (norm(c.name()).equals(norm(RETAIL_BUYER))) { id = c.id(); break; }
+            if (id == null) { id = ad.createContractor(RETAIL_BUYER, "", "", "MoySklad чакана савдо").id(); r.inc("ct.created"); }
+            cfg.set(AdeskConfig.RETAIL_BUYER, String.valueOf(id));
+        }
+        r.retailBuyer = id;
+        return id;
+    }
 
     /** Otgruzka/priyomka formatidagi izohdan bosh qism; boshqa yozuv (pul operatsiyasi asosidagi, qo'lda) — null. */
     static String goodsHead(String description) {
@@ -1461,11 +2177,12 @@ public class AdeskSyncService {
     private Map<String, String> commitParams(AdeskRun r, ProdCtx pc, MsGoodsDoc d) {
         Long le = r.orgLe.get(d.orgId());
         if (le == null) throw new IllegalStateException("yuridik shaxs Adesk'da yo'q");
-        Long ctr = contractorFor(r, d.agentType(), d.agentId(), d.orgId(), true);
+        Long ctr = AdeskMsReader.RETAIL_ENTITIES.containsKey(d.entity()) ? retailBuyer(r)   // B7: bitta umumiy kontragent
+                : contractorFor(r, d.agentType(), d.agentId(), d.orgId(), true);
         if (ctr == null) throw new IllegalStateException("kontragent sifatida tashkilotning o'zi turibdi — MoySklad'da xaridor/yetkazuvchini tanlang");
         Map<String, String> p = new LinkedHashMap<>();
         p.put("amount", som(d.sumTiyin()).toPlainString());
-        p.put("type", AdeskMsReader.GOODS_ENTITIES.get(d.entity()));
+        p.put("type", AdeskMsReader.ALL_GOODS.get(d.entity()));
         p.put("date", d.date().toString());
         p.put("contractor", String.valueOf(ctr));
         p.put("legal_entity", String.valueOf(le));
@@ -1520,6 +2237,13 @@ public class AdeskSyncService {
         if (room <= 1) return s.length() > 510 ? s.substring(0, 510) : s;
         if (note.length() > room) note = note.substring(0, room - 1) + "…";
         return s + " · " + note;
+    }
+
+    /** Adesk «obyekt topilmadi» javobi — o'chirilgan deb hisoblash mumkin bo'lgan yagona xato. */
+    static boolean notFound(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase();
+        return m.contains("не удается найти") || m.contains("не найден");
     }
 
     /** true — o'chdi yoki Adesk'da allaqachon yo'q («Не удается найти»); false — boshqa xato (majburiyat Adesk'da qolgan). */
@@ -1616,6 +2340,8 @@ public class AdeskSyncService {
     /** Davr boshi o'zgarganda — keyingi yurish hammasini qaytadan solishtirsin. */
     public void resetCursors() {
         for (String s : List.of("contractor", "product", "money", "commit")) cfg.set(AdeskConfig.CURSOR + s, "");
+        for (String e : AdeskMsReader.MONEY_ENTITIES) cfg.set(AdeskConfig.CURSOR + "money." + e, "");   // 403 dan qolgan orqadagi kursorlar
+        for (String e : AdeskMsReader.ALL_GOODS.keySet()) cfg.set(AdeskConfig.CURSOR + "commit." + e, "");
     }
 
     /* ==================== yordamchilar ==================== */

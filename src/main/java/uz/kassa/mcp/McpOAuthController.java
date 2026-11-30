@@ -54,10 +54,10 @@ public class McpOAuthController {
     }
 
     @PostMapping(value = "/oauth/register", produces = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<?> register(@RequestBody(required = false) String body) {
+    public ResponseEntity<?> register(@RequestBody(required = false) String body, HttpServletRequest req) {
         if (!cfg.mcpEnabled()) return ResponseEntity.notFound().build();
         try {
-            return ResponseEntity.status(201).body(svc.register(om.readTree(body == null ? "{}" : body)));
+            return ResponseEntity.status(201).body(svc.register(om.readTree(body == null ? "{}" : body), clientIp(req)));
         } catch (McpOAuthService.OAuthException e) {
             return error(e.error, e.getMessage());
         } catch (Exception e) {
@@ -71,10 +71,10 @@ public class McpOAuthController {
                                             @RequestParam(name = "response_type", required = false) String responseType,
                                             @RequestParam(name = "code_challenge", required = false) String challenge,
                                             @RequestParam(name = "code_challenge_method", required = false) String method,
-                                            @RequestParam(name = "state", required = false) String state) {
+                                            @RequestParam(name = "state", required = false) String state, HttpServletRequest req) {
         if (!cfg.mcpEnabled()) return ResponseEntity.notFound().build();
         try {
-            McpOAuthRequest r = svc.authorize(clientId, redirectUri, responseType, challenge, method, state);
+            McpOAuthRequest r = svc.authorize(clientId, redirectUri, responseType, challenge, method, state, clientIp(req));
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(waitPage(r));
         } catch (McpOAuthService.OAuthException e) {
             return ResponseEntity.badRequest().body(page("Ulanib bo'lmadi", esc(e.getMessage()), ""));
@@ -104,6 +104,32 @@ public class McpOAuthController {
     private ResponseEntity<?> error(String code, String desc) {
         return ResponseEntity.badRequest().cacheControl(CacheControl.noStore())
                 .body(om.createObjectNode().put("error", code).put("error_description", desc));
+    }
+
+    /**
+     * B9: mijoz IP. Sarlavhaga faqat ichki proksidan kelganda ishoniladi: Caddy/nginx — X-Real-IP (o'zi qo'yadi), cloudflared
+     * tunnel — CF-Connecting-IP. Tashqi manzildan kelgan sarlavha soxta bo'lishi mumkin — ulanish manzili olinadi. Ichki manzil va
+     * sarlavha yo'q — null (noma'lum: hamma mijoz bitta proksi bo'lib ko'rinmasin, faqat umumiy chegara qo'llanadi).
+     */
+    static String clientIp(HttpServletRequest req) {
+        String remote = req.getRemoteAddr();
+        if (!internal(remote)) return remote;
+        for (String h : new String[]{"X-Real-IP", "CF-Connecting-IP"}) {
+            String v = req.getHeader(h);
+            if (v != null && !v.isBlank()) return v.trim();
+        }
+        return null;
+    }
+
+    static boolean internal(String ip) {
+        if (ip == null || ip.isBlank()) return true;
+        try {
+            java.net.InetAddress a = java.net.InetAddress.getByName(ip.trim());   // faqat raqamli manzil — DNS so'rovi yo'q
+            return a.isLoopbackAddress() || a.isSiteLocalAddress() || a.isLinkLocalAddress()
+                    || (a instanceof java.net.Inet6Address && (a.getAddress()[0] & 0xfe) == 0xfc);   // fc00::/7
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     String base(HttpServletRequest req) {

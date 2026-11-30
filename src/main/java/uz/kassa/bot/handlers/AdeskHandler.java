@@ -15,6 +15,7 @@ import uz.kassa.service.adesk.AdeskConfig;
 import uz.kassa.service.adesk.AdeskClient;
 import uz.kassa.service.adesk.AdeskHttp;
 import uz.kassa.service.adesk.AdeskMsReader;
+import uz.kassa.service.adesk.AdeskOpeningService;
 import uz.kassa.service.adesk.AdeskRunner;
 import uz.kassa.service.adesk.AdeskSyncService;
 
@@ -57,6 +58,8 @@ public class AdeskHandler {
     private final uz.kassa.service.adesk.AdeskFixService fixes;
     private final uz.kassa.mcp.McpOAuthService oauth;
     private final AdeskMcpPanel mcpPanel;
+    private final uz.kassa.service.adesk.AdeskOpeningService opening;
+    private final uz.kassa.service.adesk.AdeskCatTableService catTable;
 
     public boolean adminCallback(AppUser u, Session s, String cmd, String arg, long chatId, int msgId) {
         if (u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin uchun."); return true; }
@@ -103,11 +106,48 @@ public class AdeskHandler {
                 menu(s, chatId, msgId);
             }
             case "ade" -> errors(arg, chatId, msgId);
+            // B4: «🧊 Muzlatish» — boshlang'ich qoldiq
+            case "adz" -> freezeScreen(chatId, msgId);
+            case "adzy" -> askValue(s, "ztot", chatId, msgId);   // avval MoySklad 01.09 «Начальный остаток» jami bilan tekshiruv
+            // B5: «🏷 Statyalar jadvali» — adk:<sahifa>, adke:<msId>.<sahifa>[.<tanlov sahifasi>], adks:<msId>.<Adesk id>
+            case "adk", "adke", "adks" -> {
+                if (!cfg.hasToken()) { sender.send(chatId, "❗️ Avval Adesk tokenini kiriting: 🔑 Token."); return true; }
+                try { catTableCallback(u, cmd, arg == null ? "" : arg, chatId, msgId); }
+                catch (AdeskHttp.AdeskException e) { sender.send(chatId, "⚠️ Adesk statyalari o'qilmadi — " + esc(String.valueOf(e.getMessage()))); }
+            }
+            case "adzx" -> {
+                opening.unfreeze();
+                audit.log(u.getId(), "ADESK_MUZLATISH", "settings", null, "muzlatish bekor qilindi");
+                sender.edit(chatId, msgId, "🔓 Muzlatish bekor qilindi — keyingi to'liq sinxron boshlang'ich qoldiqni avvalgidek qayta hisoblaydi.",
+                        inline(List.of(irow(btn("⬅️ Orqaga", "a:adz")))));
+            }
+            // B2.7: ommaviy o'chirish tasdig'i (AdeskRunner.notifyMassDelete): arg «MONEY.30,COMMIT.25»
+            case "addly" -> {
+                StringBuilder what = new StringBuilder();
+                for (String part : (arg == null ? "" : arg).split(",")) {
+                    int dot = part.lastIndexOf('.');
+                    if (dot <= 0) continue;
+                    String kind = part.substring(0, dot);
+                    if (!AdeskLink.MONEY.equals(kind) && !AdeskLink.COMMIT.equals(kind) && !uz.kassa.service.adesk.AdeskReverseService.MS_FIX.equals(kind)) continue;
+                    int n = idx(part.substring(dot + 1), Integer.MAX_VALUE);
+                    // «son|vaqt» — tasdiq 2 soat amal qiladi va birinchi to'liq sinxronda ishlatiladi/tozalanadi
+                    cfg.set(uz.kassa.service.adesk.AdeskSyncService.MASS_OK + kind, n + "|" + System.currentTimeMillis());
+                    what.append(what.length() == 0 ? "" : ", ").append(kind).append(' ').append(n);
+                }
+                if (what.length() == 0) { sender.send(chatId, "⚠️ Tasdiq eskirgan — keyingi xabarni kuting."); return true; }
+                audit.log(u.getId(), "ADESK_OMMAVIY_OCHIRISH", "settings", null, what.toString());
+                boolean started = runner.requestRun(true, chatId);
+                sender.edit(chatId, msgId, "✅ Tasdiqlandi: " + esc(what.toString()) + ".\n"
+                        + (started ? "⏳ To'liq sinxron boshlandi — natija shu yerga keladi." : "⏳ Sinxron hozir ishlayapti — keyingi to'liq sinxronda o'chiriladi."));
+            }
+            case "addln" -> sender.edit(chatId, msgId, uz.kassa.service.adesk.AdeskReverseService.MS_FIX.equals(arg)
+                    ? "❌ Bekor qilindi — MoySklad'da hech narsa o'zgartirilmadi. Ro'yxat keyingi to'liq sinxronda yana yuboriladi."
+                    : "❌ Bekor qilindi — Adesk'da hech narsa o'chirilmadi. Sababini ⚠️ Xatolar va 🧮 Solishtirish'da tekshiring.");
             // 🤖 MCP tuzatishi: ✅ Tasdiqlash / ❌ Bekor (AdeskFixService.requestApply yuborgan xabar)
             case "adqy", "adqn" -> fixes.onTelegram(arg, cmd.equals("adqy"), u, chatId, msgId);
             // 🤖 claude.ai ulanish so'rovi: ✅ Ruxsat / ❌ Rad (McpOAuthService.authorize yuborgan xabar)
             case "adqo", "adqx" -> oauth.onTelegram(arg, cmd.equals("adqo"), u, chatId);
-            case "adq", "adqt", "adqk", "adqr" -> mcpPanel.callback(u, cmd, arg, chatId, msgId);
+            case "adq", "adqt", "adqk", "adqr", "adqw" -> mcpPanel.callback(u, cmd, arg, chatId, msgId);
             case "ado" -> orgList(chatId, msgId);
             case "ados" -> {
                 List<AdeskMsReader.MsOrg> orgs = msr.orgs();
@@ -141,6 +181,12 @@ public class AdeskHandler {
                 audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "trConvert=1");
                 menu(s, chatId, msgId);
             }
+            // B7: chakana savdo → Adesk majburiyatlari (o'chirilsa avval o'tganlari Adesk'da qoladi)
+            case "adrt" -> {
+                cfg.setRetail(!cfg.retail());
+                audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "retail=" + (cfg.retail() ? 1 : 0));
+                menu(s, chatId, msgId);
+            }
             case "adm", "adme", "adms", "admr", "admc", "admy" -> {
                 if (!cfg.hasToken()) { sender.send(chatId, "❗️ Avval Adesk tokenini kiriting: 🔑 Token."); return true; }
                 try { mapCallback(u, s, cmd, arg, chatId, msgId); }
@@ -154,7 +200,8 @@ public class AdeskHandler {
                 r2.add(irow(btn("🕘 Hisobot vaqti", "a:adv:time"), btn("📣 Hisobot chati", "a:adv:chat")));
                 r2.add(irow(btn("🏷 Kirim statyasi", "a:adv:cin"), btn("🔗 Hisoblarni bog'lash", "a:adm:0")));
                 r2.add(irow(btn("↩️ Adesk → MoySklad", "a:adrv"), btn("🔁 MS perevodlari", "a:adtc")));
-                r2.add(irow(btn("🛡 Nusxa himoyasi", "a:adfo")));
+                r2.add(irow(btn("🛡 Nusxa himoyasi", "a:adfo"), btn("🧊 Muzlatish", "a:adz")));
+                r2.add(irow(btn("🏷 Statyalar jadvali", "a:adk:0"), btn("🛒 Chakana savdo", "a:adrt")));
                 r2.add(irow(btn("⬅️ Orqaga", BACK)));
                 sender.edit(chatId, msgId, "⚙️ <b>Adesk sozlamalari</b>\n\n"
                         + "⏱ Oraliq — MoySklad → Adesk sinxroni: har <b>" + cfg.intervalMin() + "</b> daqiqada\n"
@@ -162,7 +209,8 @@ public class AdeskHandler {
                         + (cfg.reverse() ? "" : " (↩️ Adesk → MoySklad o'chiq — ishlamaydi)") + "\n"
                         + "🔁 MS perevodlari — MoySklad'da kiritilgan perevodlar Adesk'da bitta «Перевод»: "
                         + (cfg.trConvert() ? "<b>yoqiq</b>" : "o'chiq (ikki qator «Перемещение»)") + "\n"
-                        + "🛡 Nusxa himoyasi — baza Adesk'dan orqada qolsa sinxron to'xtaydi: " + (cfg.fenceOff() ? "⚠️ <b>o'chiq</b>" : "<b>yoqiq</b>")
+                        + "🛡 Nusxa himoyasi — baza Adesk'dan orqada qolsa sinxron to'xtaydi: " + (cfg.fenceOff() ? "⚠️ <b>o'chiq</b>" : "<b>yoqiq</b>") + "\n"
+                        + "🛒 Chakana savdo — Розничная продажа / возврат Adesk majburiyatlariga: " + (cfg.retail() ? "<b>yoqiq</b>" : "o'chiq")
                         + "\n\nSozlamani tanlang:", inline(r2));
             }
             case "ads" -> {
@@ -179,6 +227,8 @@ public class AdeskHandler {
 
     public void menu(Session s, long chatId, int msgId) {
         StringBuilder sb = new StringBuilder("📒 <b>Adesk ↔ MoySklad</b> · <i>" + esc(appVersion.text()) + "</i>\n\n");
+        String guard = cfg.hostGuard();   // B2.1: ADESK_HOST — yagona ishlovchi nusxa
+        if (guard != null) sb.append("🛑 <b>Bu nusxada Adesk o'chiq</b> — ").append(esc(guard)).append("\n\n");
         sb.append(cfg.enabled() ? "🟢 Yoqilgan — har " + cfg.intervalMin() + " daqiqada sinxron" : "⚪ O'chirilgan (avtomatik sinxron yurmaydi)").append("\n");
         String tok = cfg.token();
         sb.append("🔑 Token: ").append(tok.isBlank() ? "❗️ kiritilmagan" : "✅ <code>…" + esc(tok.substring(Math.max(0, tok.length() - 4))) + "</code>").append("\n");
@@ -204,6 +254,12 @@ public class AdeskHandler {
         long errs = cnt.values().stream().mapToLong(v -> v[1]).sum();
         if (errs > 0) sb.append("⚠️ Xatolar: <b>").append(errs).append("</b> ta\n");
 
+        // B1: Adesk MoySklad'dan o'qiydi — MoySklad sinxroni to'xtasa (28.11 dagi 401 kabi) shu yerda 🔴 ko'rinadi
+        sb.append("🔗 MoySklad: ").append(uz.kassa.service.moysklad.MoySkladSyncService.lastOkLine(
+                cfg.get(uz.kassa.service.moysklad.MoySkladSyncService.LAST_OK_KEY).orElse(""), java.time.LocalDateTime.now(cfg.zone()))).append("\n");
+        cfg.get(uz.kassa.service.moysklad.MoySkladSyncService.FORBIDDEN_KEY)
+                .ifPresent(f -> sb.append(uz.kassa.service.moysklad.MoySkladSyncService.forbiddenLine(f)).append("\n"));
+        sb.append(fullSyncLine()).append("\n");   // B3
         String st = runner.status();
         sb.append(RULE).append("\n");
         if (st != null) sb.append(esc(st)).append("\n\n");
@@ -261,12 +317,19 @@ public class AdeskHandler {
             case "int" -> "⏱ Avtomatik sinxron oralig'i, daqiqa (2–240).\nHozir: " + cfg.intervalMin() + "\n\nDaqiqani kiriting:";
             case "rint" -> "⚡ Adesk'da kiritilgan kirim/chiqim/perevodlarni MoySklad'ga yozish oralig'i, daqiqa (1–60).\n"
                     + "Faqat ↩️ Adesk → MoySklad yoqiq bo'lsa ishlaydi.\nHozir: " + cfg.reverseIntervalMin() + "\n\nDaqiqani kiriting:";
+            case "zop" -> "✏️ <b>Boshlang'ich qoldiq</b> — " + cfg.start().format(DF) + " boshidagi qiymat.\n"
+                    + "Har qator: «raqam = summa» (raqam — 🧊 ro'yxatidagi). Masalan:\n<code>2 = 54 845 000</code>\n\nQatorlarni yuboring:";
+            case "ztot" -> "🧾 <b>Muzlatishdan oldin tekshiruv</b>\nMoySklad → «Движение денежных средств» hisobotidagi " + cfg.start().format(DF)
+                    + " «Начальный остаток» (jami) ni kiriting.\nBog'langan hisoblar jami (shu ekranda): <b>" + sum(rowsTotal()) + "</b>\n"
+                    + "Teng bo'lsagina muzlatiladi.\n\nJamini kiriting:";
+            case "zadj" -> "📝 <b>Ma'lum korrektirovka</b> — o'sha sana va MoySklad raqami bilan yoziladi. Chiqim — minus bilan.\n"
+                    + "Shakli: «raqam = sana № summa». Masalan:\n<code>2 = 31.10.2026 00009 -54 580 521</code>\n\nYuboring:";
             default -> null;
         };
         if (prompt == null) { menu(s, chatId, msgId); return; }
         s.state = Session.State.ADM_AD_VAL;
         s.data.put("adKey", key);
-        sender.edit(chatId, msgId, prompt, inline(List.of(irow(btn("❌ Bekor", BACK)))));
+        sender.edit(chatId, msgId, prompt, inline(List.of(irow(btn("❌ Bekor", key.startsWith("z") ? "a:adz" : BACK)))));
     }
 
     /** Matn emoji bilan boshlansa — bu menyu tugmasi bosilgani (qiymat emas). «-» va «-100…» chat ID'lari qiymat. */
@@ -280,6 +343,7 @@ public class AdeskHandler {
         String key = s.getStr("adKey");
         s.reset();
         String t = text.trim();
+        if ("zop".equals(key) || "zadj".equals(key) || "ztot".equals(key)) { onFreezeText(u, key, t, chatId); return; }   // B4: 🧊 ekrani
         if (key == null || t.equals("-")) { sender.send(chatId, "❌ Bekor qilindi."); menu(s, chatId, 0); return; }
         try {
             switch (key) {
@@ -392,6 +456,8 @@ public class AdeskHandler {
             case "supply" -> "Приёмка";
             case "salesreturn" -> "Возврат покупателя";
             case "purchasereturn" -> "Возврат поставщику";
+            case "retaildemand" -> "Розничная продажа";
+            case "retailsalesreturn" -> "Розничный возврат";
             default -> l.getMsType();
         };
         return switch (l.getKind()) {
@@ -550,6 +616,186 @@ public class AdeskHandler {
                 + "• perevod Adesk'da topilmasa — eski qatorlar o'chirilmaydi, ⚠️ Xatolar'ga yoziladi\n\n"
                 + "O'chirilsa — yangi aylantirish to'xtaydi, aylantirilganlar joyida qoladi.\n\nYoqilsinmi?",
                 inline(List.of(irow(btn("✅ Ha, yoqilsin", "a:adtcy"), btn("❌ Yo'q", BACK)))));
+    }
+
+    /* ==================== B5: 🏷 Statyalar jadvali ==================== */
+
+    private void catTableCallback(AppUser u, String cmd, String arg, long chatId, int msgId) {
+        String[] p = arg.split("\\.");
+        switch (cmd) {
+            case "adk" -> catTableScreen(chatId, msgId, idx(p[0], Integer.MAX_VALUE), null);
+            case "adke" -> catChoiceScreen(chatId, msgId, p[0], p.length > 1 ? idx(p[1], Integer.MAX_VALUE) : 0, p.length > 2 ? idx(p[2], Integer.MAX_VALUE) : 0);
+            case "adks" -> {
+                if (p.length < 2) { catTableScreen(chatId, msgId, 0, null); return; }
+                long id;
+                try { id = Long.parseLong(p[1]); } catch (NumberFormatException e) { catTableScreen(chatId, msgId, 0, null); return; }
+                try {
+                    uz.kassa.service.adesk.AdeskCatTableService.Row r = catTable.set(p[0], id);
+                    audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "statya: " + r.msName() + " → " + r.adeskName());
+                    catTableScreen(chatId, msgId, pageOfRow(p[0]), "✅ Saqlandi: " + esc(r.msName()) + " → <b>" + esc(r.adeskName()) + "</b>");
+                } catch (IllegalArgumentException e) {
+                    catTableScreen(chatId, msgId, 0, "⚠️ Saqlanmadi — " + esc(e.getMessage()) + ". Ro'yxatni qayta oching.");
+                }
+            }
+            default -> catTableScreen(chatId, msgId, 0, null);
+        }
+    }
+
+    private int pageOfRow(String msId) {
+        List<uz.kassa.service.adesk.AdeskCatTableService.Row> rows = catTable.rows();
+        for (int i = 0; i < rows.size(); i++) if (rows.get(i).msId().equals(msId)) return i / PAGE;
+        return 0;
+    }
+
+    private void catTableScreen(long chatId, int msgId, int page, String notice) {
+        List<uz.kassa.service.adesk.AdeskCatTableService.Row> rows = catTable.rows();
+        int pages = Math.max(1, (rows.size() + PAGE - 1) / PAGE);
+        int p = Math.min(page, pages - 1);
+        StringBuilder t = new StringBuilder();
+        if (notice != null) t.append(notice).append("\n\n");
+        t.append("🏷 <b>Statyalar jadvali</b>").append(pages > 1 ? " (" + (p + 1) + "/" + pages + ")" : "").append("\n\n")
+                .append("<i>MoySklad statyasi → Adesk statyasi. Faqat yangi operatsiya yaratilganda ishlatiladi; mavjud operatsiyalar o'zgarmaydi.</i>\n")
+                .append(RULE).append('\n');
+        List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+        if (rows.isEmpty()) t.append("Jadval bo'sh — birinchi sinxrondan keyin MoySklad statyalari nom bo'yicha to'ladi.\n");
+        List<InlineKeyboardButton> line = new ArrayList<>();
+        for (int i = p * PAGE; i < Math.min(rows.size(), (p + 1) * PAGE); i++) {
+            uz.kassa.service.adesk.AdeskCatTableService.Row r = rows.get(i);
+            t.append(i + 1).append(". ").append(esc(r.msName())).append(" → ")
+                    .append(r.adeskName() != null ? esc(r.adeskName()) : "⚠️ Adesk'da yo'q").append('\n');
+            line.add(btn((i + 1) + ". " + cut(r.msName(), 14), "a:adke:" + r.msId() + "." + p));
+            if (line.size() == 2) { kb.add(line); line = new ArrayList<>(); }
+        }
+        if (!line.isEmpty()) kb.add(line);
+        List<InlineKeyboardButton> nav = new ArrayList<>();
+        if (p > 0) nav.add(btn("⬅️ Oldingi", "a:adk:" + (p - 1)));
+        if (p < pages - 1) nav.add(btn("Keyingi ➡️", "a:adk:" + (p + 1)));
+        if (!nav.isEmpty()) kb.add(nav);
+        kb.add(irow(btn("⬅️ Orqaga", "a:adt")));
+        if (!rows.isEmpty()) t.append("\nO'zgartirish uchun statyani tanlang:");
+        sender.edit(chatId, msgId, t.toString(), inline(kb));
+    }
+
+    private void catChoiceScreen(long chatId, int msgId, String msId, int back, int page) {
+        uz.kassa.service.adesk.AdeskCatTableService.Row row = catTable.rows().stream().filter(r -> r.msId().equals(msId)).findFirst().orElse(null);
+        if (row == null) { catTableScreen(chatId, msgId, back, "⚠️ Bu statya jadvalda topilmadi."); return; }
+        List<AdeskClient.AdCategory> cats = catTable.choices();
+        int pages = Math.max(1, (cats.size() + PAGE - 1) / PAGE);
+        int p = Math.min(page, pages - 1);
+        StringBuilder t = new StringBuilder("🏷 <b>").append(esc(row.msName())).append("</b>").append(pages > 1 ? " (" + (p + 1) + "/" + pages + ")" : "")
+                .append("\n\nHozir: ").append(row.adeskName() != null ? "<b>" + esc(row.adeskName()) + "</b>" : "⚠️ Adesk'da yo'q")
+                .append("\n\nAdesk statyasini tanlang:");
+        List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+        for (AdeskClient.AdCategory c : cats.subList(p * PAGE, Math.min(cats.size(), (p + 1) * PAGE)))
+            kb.add(irow(btn((Objects.equals(c.id(), row.adeskId()) ? "✅ " : "") + cut(c.name(), 30), "a:adks:" + msId + "." + c.id())));
+        List<InlineKeyboardButton> nav = new ArrayList<>();
+        if (p > 0) nav.add(btn("⬅️ Oldingi", "a:adke:" + msId + "." + back + "." + (p - 1)));
+        if (p < pages - 1) nav.add(btn("Keyingi ➡️", "a:adke:" + msId + "." + back + "." + (p + 1)));
+        if (!nav.isEmpty()) kb.add(nav);
+        kb.add(irow(btn("⬅️ Ro'yxat", "a:adk:" + back)));
+        sender.edit(chatId, msgId, t.toString(), inline(kb));
+    }
+
+    /* ==================== B4: 🧊 Muzlatish ==================== */
+
+    /** Qiymat (✏️) yoki ma'lum korrektirovka (📝) matni — qoralamaga; xato — sababi bilan; keyin ekran qayta. */
+    private void onFreezeText(AppUser u, String key, String t, long chatId) {
+        if (t.equals("-")) { sender.send(chatId, "❌ Bekor qilindi."); freezeScreen(chatId, 0); return; }
+        try {
+            if (key.equals("ztot")) {   // 2026-11-29: MoySklad 01.09 «Начальный остаток» jami bilan teng bo'lsagina muzlatiladi
+                AdeskOpeningService.TotalCheck c = opening.checkTotal(AdeskOpeningService.parseSum(t));
+                if (!c.ok()) {
+                    audit.log(u.getId(), "ADESK_MUZLATISH", "settings", null, "rad: jami " + c.sum() + " ≠ MoySklad " + c.expected());
+                    sender.send(chatId, "⚠️ <b>Muzlatilmadi</b> — hisoblar jami <b>" + sum(c.sum()) + "</b>, MoySklad <b>" + sum(c.expected())
+                            + "</b>, farq <b>" + sum(c.diff()) + "</b>" + (c.unknown() > 0 ? ", " + c.unknown() + " ta hisobning qiymati noma'lum" : "")
+                            + ".\nQaysi hisob farq qilayotganini MoySklad hisobotidan toping va «✏️ Qiymatlar» bilan tuzating.");
+                    freezeScreen(chatId, 0);
+                    return;
+                }
+                int n = opening.freeze();
+                audit.log(u.getId(), "ADESK_MUZLATISH", "settings", null, "muzlatildi: " + n + " ta hisob, jami " + c.sum());
+                sender.send(chatId, "✅ <b>Muzlatildi</b> — " + n + " ta hisob, jami <b>" + sum(c.sum()) + "</b> (MoySklad bilan teng).\n\n"
+                        + "Keyingi to'liq sinxron Adesk'dagi boshlang'ich qoldiqlarni shu qiymatlarga tenglaydi va MoySklad qoldig'idagi farqni «"
+                        + esc(cfg.catAdjust()) + "» operatsiyasi bilan yozadi.",
+                        inline(List.of(irow(btn("🔁 To'liq sinxron", "a:adf")), irow(btn("⬅️ Orqaga", "a:adz")))));
+                return;
+            }
+            if (key.equals("zop")) {
+                Map<String, Long> m = opening.parseOpenings(t, opening.rows());
+                opening.saveDraft(m);
+                audit.log(u.getId(), "ADESK_MUZLATISH", "settings", null, "qoralama: " + m.size() + " ta hisob");
+                sender.send(chatId, "✅ Qoralamaga yozildi: " + m.size() + " ta hisob. Tekshirib, «✅ Ha, muzlatilsin» bosing.");
+            } else {
+                AdeskOpeningService.KnownAdj k = opening.parseAdjustment(t, opening.rows());
+                opening.addKnown(k);
+                audit.log(u.getId(), "ADESK_MUZLATISH", "settings", null, "korrektirovka: " + k.accountKey() + " " + k.date() + " №" + k.number() + " " + k.signedTiyin());
+                sender.send(chatId, "✅ Korrektirovka yozib qo'yildi — muzlatilgandan keyingi to'liq sinxron uni shu sana va raqam bilan Adesk'ka yozadi.");
+            }
+        } catch (IllegalArgumentException e) {
+            sender.send(chatId, "⚠️ " + esc(String.valueOf(e.getMessage())) + ". Qaytadan yuboring yoki «-».");
+        }
+        freezeScreen(chatId, 0);
+    }
+
+    /** Ro'yxat: har bog'langan hisob — hozirgi qiymat (→ kiritilgani), ma'lum korrektirovkalar, muzlatish/bekor qilish tugmalari. */
+    private void freezeScreen(long chatId, int msgId) {
+        boolean frozen = cfg.openingFrozen();
+        List<AdeskOpeningService.Row> rows = opening.rows();
+        Map<String, String> names = new HashMap<>();
+        StringBuilder sb = new StringBuilder("🧊 <b>Boshlang'ich qoldiq — ").append(cfg.start().format(DF)).append(" boshi</b>\n\n");
+        sb.append(frozen ? "Holat: 🟢 <b>muzlatilgan</b> — MoySklad korrektirovkalari «" + esc(cfg.catAdjust()) + "» bo'lib yoziladi\n"
+                : "Holat: ⚪ muzlatilmagan — har to'liq sinxronda qayta hisoblanadi, korrektirovka boshlang'ich qoldiqqa singib ketadi\n");
+        sb.append("\n");
+        int shown = 0;
+        for (AdeskOpeningService.Row r : rows) {
+            names.put(r.accountKey(), r.name());
+            if (sb.length() > 3300) continue;
+            sb.append(r.no()).append(". ").append(esc(r.name())).append(" — ").append(r.current() == null ? "—" : sum(r.current()));
+            if (r.draft() != null && !r.draft().equals(r.current())) sb.append(" → <b>").append(sum(r.draft())).append("</b>");
+            sb.append("\n");
+            shown++;
+        }
+        if (shown < rows.size()) sb.append("… yana ").append(rows.size() - shown).append(" ta\n");
+        List<AdeskOpeningService.KnownAdj> known = opening.known();
+        if (!known.isEmpty()) {
+            sb.append(RULE).append("\n<b>Ma'lum korrektirovkalar</b>\n");
+            for (AdeskOpeningService.KnownAdj k : known)
+                sb.append("• ").append(esc(names.getOrDefault(k.accountKey(), k.accountKey()))).append(" · ").append(k.date().format(DF))
+                  .append(" №").append(esc(k.number())).append(" · ").append(sum(k.signedTiyin())).append("\n");
+        }
+        sb.append("\n<i>MoySklad «Движение денежных средств» hisobotidagi ").append(cfg.start().format(DF))
+          .append(" «Начальный остаток» bilan solishtiring.</i>\nAmalni tanlang:");
+        List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+        kb.add(irow(btn("✏️ Qiymatlar", "a:adv:zop"), btn("📝 Korrektirovka", "a:adv:zadj")));
+        boolean draft = rows.stream().anyMatch(r -> r.draft() != null);   // muzlatilgan holatda ham yangi qiymatni qo'llash mumkin
+        if (!frozen) kb.add(irow(btn("✅ Ha, muzlatilsin", "a:adzy")));
+        else if (draft) kb.add(irow(btn("✅ Ha, qo'llansin", "a:adzy"), btn("🔓 Bekor qilish", "a:adzx")));
+        else kb.add(irow(btn("🔓 Bekor qilish", "a:adzx")));
+        kb.add(irow(btn("⬅️ Orqaga", "a:adt")));
+        if (msgId > 0) sender.edit(chatId, msgId, sb.toString(), inline(kb));
+        else sender.send(chatId, sb.toString(), inline(kb));
+    }
+
+    /** 🧊 ro'yxatidagi qiymatlar jami (noma'lumlarsiz). */
+    private long rowsTotal() {
+        long s = 0;
+        for (AdeskOpeningService.Row r : opening.rows()) if (r.value() != null) s += r.value();
+        return s;
+    }
+
+    /** «54 845 000», manfiy — «−54 580 521». */
+    private static String sum(long tiyin) { return (tiyin < 0 ? "−" : "") + fmtTiyin(Math.abs(tiyin)); }
+
+    /** B3: «🟢 Oxirgi to'liq sinxron: 29.11 21:04»; 24 soatdan eski / hali yo'q — 🔴 (bot yonganda o'zi to'liq sinxron qiladi). */
+    private String fullSyncLine() {
+        String v = cfg.get(AdeskConfig.LAST_FULL_OK).orElse("");
+        java.time.LocalDateTime at;
+        try { at = java.time.LocalDateTime.parse(v.trim()); }
+        catch (Exception e) { return "🔴 Oxirgi muvaffaqiyatli to'liq sinxron: hali yo'q"; }
+        boolean stale = java.time.Duration.between(at, java.time.LocalDateTime.now(cfg.zone())).toHours() >= 24;
+        String state = cfg.get(AdeskConfig.RUN_STATE).orElse("");
+        return (stale ? "🔴" : "🟢") + " Oxirgi muvaffaqiyatli to'liq sinxron: " + at.format(java.time.format.DateTimeFormatter.ofPattern("dd.MM HH:mm"))
+                + (state.startsWith("FAILED") ? " · oxirgi yurish xato bilan tugagan" : "");
     }
 
     private static int idx(String arg, int size) {
