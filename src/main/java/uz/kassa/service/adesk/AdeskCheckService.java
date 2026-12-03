@@ -109,6 +109,7 @@ public class AdeskCheckService {
         int accOk = 0;
         long msTotal = 0, adTotal = 0;
         Set<Long> linkedAcc = new HashSet<>();
+        Map<Long, String> linkedName = new LinkedHashMap<>();   // Adesk hisob id → MoySklad nomi (manfiy kunlar uchun)
         for (MsAccount a : accs) {
             String name = AdeskSyncService.accountName(a, orgById.get(a.orgId()), nameCnt);
             long ms = bal.getOrDefault(a.key(), 0L) - msAfter.getOrDefault(a.key(), 0L);
@@ -121,6 +122,7 @@ public class AdeskCheckService {
                 continue;
             }
             linkedAcc.add(aa.id());
+            linkedName.put(aa.id(), name);
             long adv = AdeskSyncService.tiyin(aa.amount()) - adAfter.getOrDefault(aa.id(), 0L);
             msTotal += ms; adTotal += adv;
             accRows.add(new Object[]{name, som(ms), som(adv), som(ms - adv), ms == adv ? "тенг" : "фарқ"});
@@ -148,6 +150,14 @@ public class AdeskCheckService {
         if (!cfg.openingFrozen())
             sb.append("⚠️ 🧊 Бошланғич қолдиқ музлатилмаган — давр ичидаги корректировка бошланғич қолдиққа сингиб кетган бўлиши мумкин. ")
               .append("🧊 Музлатиш экранида MoySklad 01.09 «Начальный остаток» билан солиштиринг.\n");
+        // 2026-12-03 (user): korrektirovka singib ketgani uchun Adesk'da qoldiq minusga tushgan — kunma-kun ko'rsatiladi
+        List<String> neg = negativeDays(adAccById, linkedName, adTx, from, to);
+        if (!neg.isEmpty()) {
+            sb.append("⚠️ Adesk'да манфий қолдиқ кунлари: ").append(neg.size()).append(" та ҳисоб — бошланғич қолдиқ камида энг паст қиймат ")
+              .append("қадар кам (корректировка сингиб кетган ёки MoySklad'да ҳам манфий). 🧊 да MoySklad 01.09 қолдиғи ва корректировкани киритинг:\n");
+            neg.stream().limit(SHOW).forEach(x -> sb.append(x).append("\n"));
+            if (neg.size() > SHOW) sb.append("   … яна ").append(neg.size() - SHOW).append(" та\n");
+        }
 
         /* ---------- 2. pul harakati statyalar bo'yicha ---------- */
         Map<String, long[]> byCat = new TreeMap<>();   // "Кирим · X" → [ms, ad] (davr jami — nomlar to'plami uchun)
@@ -355,15 +365,19 @@ public class AdeskCheckService {
                     catch (uz.kassa.service.moysklad.MsAuthException ex) { if (!ex.forbidden()) throw ex; retailUnread = true; }
                     if (retail != 0) retailParts.add(m.format(MY) + " " + fmtTiyin(retail));
                 }
-                long msRev = mp[0] - retail, adR = adRev.getOrDefault(m, 0L);
+                // 2026-12-03 (user): MS Выручка hujjatlardan — o'tkazilgan otgruzkalar − xaridor qaytarishlari (chakana — faqat Adesk'ka
+                // o'tsa). «Прибыльность» hisoboti (mp[0]) sentabrda hujjatlardan 40 so'm ko'p ko'rsatdi; «Прибыли и убытки» ekrani esa
+                // hujjatlarga tiyinigacha teng (01.12 tekshiruvi). mp[1] (Себестоимость) avvalgidek hisobotdan.
+                long returns = docSum("salesreturn", a, b);
+                long msRev = docSum("demand", a, b) - returns
+                        + (cfg.retail() ? docSum("retaildemand", a, b) - docSum("retailsalesreturn", a, b) : 0);
+                long adR = adRev.getOrDefault(m, 0L);
                 Long adC = adCost == null ? null : adCost.getOrDefault(m, 0L);
                 boolean revOk = Math.abs(msRev - adR) <= PNL_TOL, costOk = true;
                 String mon = m.format(MY), revState = revOk ? "тенг" : "фарқ", revWhy = "";
-                if (!revOk) {   // Adesk xaridor qaytarishini Выручка'dan ayirmaydi — farq «Возврат покупателя» summasiga teng bo'lsa, sababi
-                    long returns = 0;   // yoziladi, lekin farq yashirilmaydi (xavfsiz variant, 2026-11-30)
-                    for (MsGoodsDoc d : msr.goodsDocsLite("salesreturn", a, b)) if (d.applicable()) returns += d.sumTiyin();
-                    if (returns > 0 && Math.abs((adR - msRev) - returns) <= PNL_TOL) { revWhy = " — сабаби: возвратлар"; revState = "фарқ (возвратлар)"; }
-                }
+                // Adesk xaridor qaytarishini Выручка'dan ayirmasa — farq «Возврат покупателя» summasiga teng bo'lsa, sababi
+                // yoziladi, lekin farq yashirilmaydi (xavfsiz variant, 2026-11-30)
+                if (!revOk && returns > 0 && Math.abs((adR - msRev) - returns) <= PNL_TOL) { revWhy = " — сабаби: возвратлар"; revState = "фарқ (возвратлар)"; }
                 String costState;
                 if (adC == null) costState = "солиштирилмади";
                 else if (retail != 0) { costState = "чакана таннархи ажратилмайди"; costSkipped = true; }
@@ -750,6 +764,59 @@ public class AdeskCheckService {
         } catch (AdeskHttp.AdeskException e) {
             if (e.fatal) throw e;   // davr oldidagi ro'yxat o'qilmadi — keyingi kuni
         }
+    }
+
+    /**
+     * 2026-12-03: Adesk'dagi kunlik qoldiq (boshlang'ich qoldiq + uning sanasidan keyingi operatsiyalar) har bog'langan hisob uchun; minusga
+     * tushgan kunlar — «• nom — birinchi – oxirgi (N кун), энг паст −X (sana)». Davrdan oldingi operatsiyalar ham (boshlang'ich sanadan).
+     */
+    private List<String> negativeDays(Map<Long, AdAccount> adAccById, Map<Long, String> names, List<AdTx> adTx, LocalDate from, LocalDate to) {
+        List<String> out = new ArrayList<>();
+        LocalDate earliest = null;
+        for (Long id : names.keySet()) {
+            AdAccount a = adAccById.get(id);
+            if (a != null && a.initialDate() != null && a.initialDate().isBefore(from) && (earliest == null || a.initialDate().isBefore(earliest)))
+                earliest = a.initialDate();
+        }
+        List<AdTx> all = new ArrayList<>(adTx);
+        if (earliest != null) {
+            try { all.addAll(ad.transactions(earliest, from.minusDays(1))); }
+            catch (AdeskHttp.AdeskException e) { if (e.fatal) throw e; }
+        }
+        Map<Long, Map<LocalDate, Long>> byAcc = new HashMap<>();
+        for (AdTx t : all)
+            if (!t.planned() && t.accountId() != null && t.date() != null && names.containsKey(t.accountId()))
+                byAcc.computeIfAbsent(t.accountId(), k -> new HashMap<>()).merge(t.date(), t.signedTiyin(), Long::sum);
+        for (var e : names.entrySet()) {
+            AdAccount a = adAccById.get(e.getKey());
+            if (a == null) continue;
+            LocalDate start = a.initialDate() == null ? from : a.initialDate();
+            long bal = AdeskSyncService.tiyin(a.initialAmount() == null ? java.math.BigDecimal.ZERO : a.initialAmount());
+            Map<LocalDate, Long> m = byAcc.getOrDefault(e.getKey(), Map.of());
+            long min = 0;
+            LocalDate minDay = null, first = null, last = null;
+            int days = 0;
+            for (LocalDate d = start; !d.isAfter(to); d = d.plusDays(1)) {
+                bal += m.getOrDefault(d, 0L);
+                if (bal >= 0) continue;
+                days++;
+                if (first == null) first = d;
+                last = d;
+                if (minDay == null || bal < min) { min = bal; minDay = d; }
+            }
+            if (first != null)
+                out.add("• " + esc(e.getValue()) + " — " + first.format(DF) + " – " + last.format(DF) + " (" + days + " кун), энг паст −"
+                        + fmtTiyin(-min) + " (" + minDay.format(DF) + ")");
+        }
+        return out;
+    }
+
+    /** O'tkazilgan, summasi musbat tovar hujjatlari yig'indisi [a, b] — Toshkent kuni bo'yicha (tiyin). */
+    private long docSum(String entity, LocalDate a, LocalDate b) {
+        long s = 0;
+        for (MsGoodsDoc d : msr.goodsDocsLite(entity, a, b))
+            if (d.applicable() && d.sumTiyin() > 0 && d.date() != null && !d.date().isBefore(a) && !d.date().isAfter(b)) s += d.sumTiyin();
+        return s;
     }
 
     private static boolean adOrigin(MsMoneyDoc d, AdeskLink l) {

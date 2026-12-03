@@ -97,6 +97,8 @@ class AdeskCheckDailyTest {
     /** E5: MoySklad'da 02.10, Adesk'da 03.10 — davr jami teng, lekin ikki kun farqli va «сана силжиган». */
     @Test
     void shiftedDayIsShownWithDocumentNumber() {
+        // qoldiq minusga tushmasin — bu test kunma-kun farq haqida (manfiy kunlar qatori ham sana ko'rsatadi)
+        accounts.set(0, new AdAccount(501, "Касса · 001 NSB", "cash", 1L, BigDecimal.ZERO, BigDecimal.valueOf(1_000_000_00, 2), FROM, "open", "UZS"));
         doc("d2", "cashout", "0002", LocalDate.of(2026, 10, 2), 50_000_00, "counterparty", "cp-1", "ei-zp");
         link(AdeskLink.MONEY, "d2", 9002L, AdeskLink.FROM_MS, "cashout");
         tx(9002, 2, 50_000_00, LocalDate.of(2026, 10, 3), 501, null);
@@ -175,6 +177,29 @@ class AdeskCheckDailyTest {
         StaffIssue b = res.issues().stream().filter(i -> i.type().equals(StaffIssue.AD_BEFORE)).findFirst().orElseThrow(() -> new AssertionError(res.issues()));
         assertTrue(b.what().contains("дубликат") && b.what().contains("№02046"), b.what());
         assertTrue(b.todo().contains("remove_adesk_record") && b.todo().contains("148434783"), b.todo());
+    }
+
+    /**
+     * 2026-12-03 (user): korrektirovka boshlang'ich qoldiqqa singib ketgani uchun Adesk'da qoldiq minusga tushgan (Касса · 001 NSB: 31.08 da
+     * −1 235 521). Hisobot Adesk'dagi kunlik qoldiqni hisoblaydi (boshlang'ich qoldiq + operatsiyalar) va minus kunlarni ko'rsatadi —
+     * eng past qiymat boshlang'ich qoldiq kamida qancha kam ekanini bildiradi.
+     */
+    @Test
+    void negativeAdeskBalanceDaysAreShown() {
+        accounts.set(0, new AdAccount(501, "Касса · 001 NSB", "cash", 1L, BigDecimal.ZERO, BigDecimal.valueOf(100_00, 2), FROM.minusDays(1), "open", "UZS"));
+        tx(9301, 2, 300_00, LocalDate.of(2026, 9, 5), 501, null);     // 100 − 300 = −200 (05.09)
+        tx(9302, 2, 50_00, LocalDate.of(2026, 9, 7), 501, null);      // −250 (07.09) — eng past
+        tx(9303, 1, 1_000_00, LocalDate.of(2026, 9, 10), 501, null);  // +750
+        String h = svc.check().html();
+        assertTrue(h.contains("манфий қолдиқ") && h.contains("Касса · 001 NSB"), h);
+        assertTrue(h.contains("05.09.2026 – 09.09.2026") && h.contains("−250"), h);
+    }
+
+    @Test
+    void noNegativeDaysNoWarning() {
+        accounts.set(0, new AdAccount(501, "Касса · 001 NSB", "cash", 1L, BigDecimal.ZERO, BigDecimal.valueOf(1_000_00, 2), FROM.minusDays(1), "open", "UZS"));
+        tx(9301, 2, 300_00, LocalDate.of(2026, 9, 5), 501, null);
+        assertFalse(svc.check().html().contains("манфий қолдиқ"));
     }
 
     /** 2026-12-03: boshlang'ich qoldiq muzlatilmagan — hisobotda ogohlantirish (korrektirovka unga singib ketgan bo'lishi mumkin). */
@@ -293,6 +318,25 @@ class AdeskCheckDailyTest {
         when(msr.profit(any(), any())).thenAnswer(inv -> m.getOrDefault(java.time.YearMonth.from((LocalDate) inv.getArgument(0)), new long[2]));
     }
 
+    /** 2026-12-03: MS Выручка hujjatlardan — shu oyning o'tkazilgan otgruzkasi (qaytarishlar alohida, salesreturn). */
+    void sales(int month, long tiyin) {
+        when(msr.goodsDocsLite(eq("demand"), any(), any())).thenAnswer(inv -> YearMonthIs(inv.getArgument(1), month)
+                ? List.of(gd("dm-" + month, "demand", "S" + month, LocalDate.of(2026, month, 2), tiyin)) : List.of());
+    }
+
+    /**
+     * 2026-12-03 (user): MS Выручка = o'tkazilgan otgruzkalar − xaridor qaytarishlari (hujjatlardan), «Прибыльность» hisobotidan emas —
+     * u sentabrda hujjatlardan 40 so'm ko'p ko'rsatdi; «Прибыли и убытки» ekrani esa hujjatlarga tiyinigacha teng.
+     */
+    @Test
+    void msRevenueComesFromDocumentsNotTheProfitReport() {
+        when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
+        profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_040_00, 60_000_00}));   // hisobot 40 so'm ko'p
+        sales(10, 100_000_00);
+        String h = svc.check().html();
+        assertFalse(h.contains("10.2026 · Выручка"), h);
+    }
+
     static AdeskClient.Pnl pnl(long revenue, long cost) {
         return new AdeskClient.Pnl(List.of(java.time.YearMonth.of(2026, 10)), List.of(revenue), List.of(cost));
     }
@@ -301,6 +345,7 @@ class AdeskCheckDailyTest {
     void equalPnlIsOk() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_000_00, 60_000_00}));
+        sales(10, 100_000_00);
         AdeskCheckService.Result res = svc.check();
         assertTrue(res.html().contains("✅ Выручка ва себестоимость тенг"), res.html());
         assertTrue(res.equal(), res.html());
@@ -310,6 +355,7 @@ class AdeskCheckDailyTest {
     void pnlDifferenceIsShownPerMonth() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{110_000_00, 60_000_00}));
+        sales(10, 110_000_00);
         AdeskCheckService.Result res = svc.check();
         assertTrue(res.html().contains("10.2026 · Выручка: MS <b>110 000</b> · Adesk <b>100 000</b>"), res.html());
         assertFalse(res.html().contains("10.2026 · Себестоимость"), "тенг — кўрсатилмайди: " + res.html());
@@ -324,6 +370,7 @@ class AdeskCheckDailyTest {
                 new AdeskClient.AdCommit(1, 2, new BigDecimal("100000.00"), LocalDate.of(2026, 10, 5), 900L, "MS Отгрузка №1", true, 967986L),
                 new AdeskClient.AdCommit(2, 2, new BigDecimal("500.00"), LocalDate.of(2026, 10, 6), 901L, "MS Возврат поставщику №2", true, null)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_000_00, 60_000_00}));
+        sales(10, 100_000_00);
         String h = svc.check().html();
         assertFalse(h.contains("10.2026 · Выручка"), h);
         assertTrue(h.contains("Себестоимость солиштирилмади"), h);
@@ -334,6 +381,7 @@ class AdeskCheckDailyTest {
     void retailIsSubtractedWhenItIsOff() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_100_00, 60_050_00}));
+        sales(10, 100_000_00);   // otgruzkalar chakanasiz
         when(msr.goodsDocsLite(eq("retaildemand"), any(), any())).thenAnswer(inv -> YearMonthIs(inv.getArgument(1), 10)
                 ? List.of(new AdeskMsReader.MsGoodsDoc("rd", "retaildemand", "1", LocalDate.of(2026, 10, 3), 150_00, ORG, "cp", "counterparty", "", true, List.of()))
                 : List.of());
@@ -372,6 +420,7 @@ class AdeskCheckDailyTest {
                 new AdeskClient.AdCommit(1, 2, new BigDecimal("100000.00"), LocalDate.of(2026, 10, 5), 900L, "MS Отгрузка №1", true, null),
                 new AdeskClient.AdCommit(2, 2, new BigDecimal("500.00"), LocalDate.of(2026, 10, 6), 901L, "MS Возврат поставщику №2", true, null)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_000_00, 60_000_00}));
+        sales(10, 100_000_00);
         assertFalse(svc.check().html().contains("10.2026 · Выручка"));
     }
 
@@ -381,6 +430,7 @@ class AdeskCheckDailyTest {
     void smallCostDifferenceIsInfoWithItsSum() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_000_00, 60_200_00}));   // 0,33%
+        sales(10, 100_000_00);
         AdeskCheckService.Result res = svc.check();
         assertTrue(res.html().contains("ℹ️ 10.2026 · Себестоимость фарқи +200"), res.html());
         assertTrue(res.equal(), res.html());
@@ -390,6 +440,7 @@ class AdeskCheckDailyTest {
     void bigCostDifferenceIsAWarning() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_000_00, 61_000_00}));   // 1,6%
+        sales(10, 100_000_00);
         AdeskCheckService.Result res = svc.check();
         assertTrue(res.html().contains("• 10.2026 · Себестоимость: MS <b>61 000</b>"), res.html());
         assertFalse(res.equal());
@@ -400,6 +451,7 @@ class AdeskCheckDailyTest {
     void revenueDifferenceEqualToCustomerReturnsIsExplained() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
         profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{99_500_00, 60_000_00}));
+        sales(10, 100_000_00);   // 100 000 − qaytarish 500 = 99 500
         when(msr.goodsDocsLite(eq("salesreturn"), any(), any())).thenAnswer(inv -> YearMonthIs(inv.getArgument(1), 10)
                 ? List.of(new AdeskMsReader.MsGoodsDoc("sr", "salesreturn", "7", LocalDate.of(2026, 10, 9), 500_00, ORG, "cp", "counterparty", "", true, List.of()))
                 : List.of());

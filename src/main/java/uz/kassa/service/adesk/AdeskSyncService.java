@@ -449,6 +449,11 @@ public class AdeskSyncService {
                             if (wantL != null) l.setHash(String.valueOf(wantL));
                             l.setName(name);
                             save(r, l);
+                        } else if (wantL != null && longOrNull(l.getHash()) == null) {
+                            // 2026-12-03: Adesk allaqachon to'g'ri — lekin qiymat izga yozilmagan edi: 🧊 ekranida «—» (noma'lum) turardi
+                            // va muzlatish rad etilardi. Endi to'liq sinxron uni yozib qo'yadi (Adesk'ka so'rov ketmaydi).
+                            l.setHash(String.valueOf(wantL));
+                            save(r, l);
                         }
                     }
                 }

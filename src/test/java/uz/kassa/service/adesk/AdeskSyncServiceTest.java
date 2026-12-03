@@ -573,6 +573,28 @@ class AdeskSyncServiceTest {
         assertEquals(0, r.get("acc.openingDiff"));
     }
 
+    /**
+     * 2026-12-03: Adesk'dagi qoldiq allaqachon to'g'ri bo'lsa ham to'liq sinxron qiymatni izga yozadi — avval yozmasdi va 🧊 ekranida
+     * ko'p hisob «—» (noma'lum) turardi, muzlatish «N ta hisobning qiymati noma'lum» deb rad etilardi.
+     */
+    @Test
+    void fullRunRecordsTheOpeningEvenWhenAdeskAlreadyMatches() {
+        when(msr.accounts(anyList())).thenReturn(List.of(new MsAccount(ORG + ":CASH", ORG, null, "Касса", "", "", true, false)));
+        AdeskLink l = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(l));
+        when(ad.bankAccounts()).thenReturn(List.of(new AdAccount(315663, "Касса · 001 NSB", "Cash", 1L, BigDecimal.ZERO,
+                new BigDecimal("500.00"), START.minusDays(1), "open", "UZS")));
+        AdeskRun r = run(true);
+        r.orgLe.put(ORG, 1L);
+        r.balances = Map.of(ORG + ":CASH", 500_00L);
+        r.allMoney = List.of();
+
+        svc.accounts(r);
+
+        verify(ad, never()).updateBankAccount(anyLong(), anyString(), anyLong(), anyInt(), any(), any());
+        assertEquals("50000", l.getHash(), "🧊 ekranida qiymat ko'rinsin");
+    }
+
     @Test
     void linkedAccountIsRenamedToMoySkladNameKeepingType() {
         when(msr.accounts(anyList())).thenReturn(List.of(new MsAccount(ORG2 + ":acc-2", ORG2, "acc-2", "SHMF р/с: 2020", "", "", false, true)));
