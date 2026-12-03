@@ -80,67 +80,173 @@ public class AdeskDiffService {
 
     /** Hozirgi vaqt (bot vaqti) — testda almashtiriladi. */
     Supplier<LocalDateTime> now = this::zoneNow;
-    private final ExecutorService bg = Executors.newSingleThreadExecutor(r -> {
+    /**
+     * 2026-12-03: har fon ishi o'z oqimida (avval bitta oqim edi — osilgan ish bot qayta ishga tushguncha hamma keyingi davrlarni
+     * to'sardi). Bir vaqtda faqat bitta fon ishi: {@link #job}.
+     */
+    private final ExecutorService bg = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "adesk-diff");
         t.setDaemon(true);
         return t;
     });
-    private volatile DiffReport cache;
-    private volatile Future<?> running;
 
     private LocalDateTime zoneNow() { return LocalDateTime.now(cfg.zone()); }
 
     @PreDestroy
     void shutdown() { bg.shutdownNow(); }
 
-    /* ==================== kesh ==================== */
+    /* ==================== kesh va fon ishi ==================== */
 
-    /** HTTP so'rov hisobni shuncha kutadi (ms); ulgurmasa — «tayyorlanmoqda» qaytadi, hisob fonda davom etadi. */
+    /** HTTP so'rov fon ishini shuncha kutadi (ms); ulgurmasa — «tayyorlanmoqda» qaytadi, hisob fonda davom etadi. */
     volatile long waitMs = 45_000;
-    private LocalDate runFrom, runTo;
-    private volatile String lastError;
 
-    /**
-     * 10 daqiqalik kesh. Hisob doim bitta fon oqimida (bir vaqtda faqat bitta — mijoz qayta so'rasa ikkinchisi boshlanmaydi);
-     * so'rov uni waitMs kutadi, ulgurmasa preparing=true bilan oldingi natija (shu davr bo'lsa) yoki bo'sh javob qaytadi.
-     */
-    public DiffReport cachedOrRefresh(LocalDate from, LocalDate to, boolean refresh) {
-        DiffReport c = cache;
-        boolean same = c != null && c.from().equals(from) && c.to().equals(to);
-        if (same && !refresh && Duration.between(c.builtAt(), Instant.now()).compareTo(CACHE_TTL) <= 0) return c;
-        Future<?> f;
-        boolean mine;
-        synchronized (this) {
-            if (running == null || running.isDone()) {
-                runFrom = from;
-                runTo = to;
-                lastError = null;
-                running = bg.submit(() -> {
-                    try { cache = compute(from, to); }
-                    catch (Exception e) { lastError = String.valueOf(e.getMessage()); log.warn("Adesk solishtirish: {}", e.toString()); }
-                });
-            }
-            f = running;
-            mine = from.equals(runFrom) && to.equals(runTo);
-        }
-        try {
-            f.get(waitMs, TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.TimeoutException e) {
-            if (same) return new DiffReport(c.from(), c.to(), c.builtAt(), c.msDocs(), c.matched(), c.diffs(), c.notTransferredByRule(), true);
-            return new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true);
-        } catch (Exception e) {
-            throw new IllegalStateException("Solishtirish to'xtadi: " + e.getMessage());
-        }
-        DiffReport done = cache;
-        if (mine && lastError != null) throw new IllegalStateException("Solishtirish bajarilmadi: " + lastError);
-        if (done != null && done.from().equals(from) && done.to().equals(to)) return done;
-        return new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true);   // boshqa davr hisoblanayotgan edi — qayta so'ralsin
+    /** ≤ shuncha kunlik davr so'rovning o'zida hisoblanadi (fon ishisiz). */
+    static final long SYNC_DAYS = 31;
+    static final int CACHE_SIZE = 8;
+
+    /** Fon ishining holati (MCP javobida ko'rsatiladi). */
+    public record JobState(LocalDate from, LocalDate to, Instant startedAt, Instant finishedAt, String stage, String error, boolean running) {}
+
+    /** Fon ishi shundan uzoq yursa — osilgan deb bekor qilinadi va so'ralgan davr uchun yangisi boshlanadi. */
+    volatile Duration maxRun = Duration.ofMinutes(10);
+
+    /** Natijalar davr bo'yicha («from|to»), oxirgi {@value #CACHE_SIZE} tasi (avval bitta katak edi — davrlar navbatlashsa qayta hisoblanardi). */
+    private final Map<String, DiffReport> cache = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, DiffReport> e) { return size() > CACHE_SIZE; }
+    });
+
+    private static final class Job {
+        final LocalDate from, to;
+        final Instant startedAt = Instant.now();
+        volatile Future<?> future;
+        volatile String stage = "boshlandi";
+        volatile Instant finishedAt;
+        volatile String error;
+        volatile boolean cancelled;
+        Job(LocalDate from, LocalDate to) { this.from = from; this.to = to; }
+        boolean running() { return finishedAt == null; }
+        boolean is(LocalDate f, LocalDate t) { return from.equals(f) && to.equals(t); }
+        JobState state() { return new JobState(from, to, startedAt, finishedAt, stage, error, running()); }
     }
 
-    /** Testlar uchun: fon hisobi tugashini kutadi. */
+    /** Joriy yoki oxirgi fon ishi. */
+    private volatile Job job;
+
+    /** ≤31 kunlik davr: hozir so'rov ichida hisoblanayotganlari (davr bo'yicha). */
+    private final Map<String, java.util.concurrent.CompletableFuture<DiffReport>> inflight = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Joriy yoki oxirgi fon ishining holati; bo'lmasa null. */
+    public JobState job() {
+        Job j = job;
+        return j == null ? null : j.state();
+    }
+
+    /**
+     * 10 daqiqalik kesh (davr bo'yicha). ≤{@value #SYNC_DAYS} kun — so'rovning o'zida hisoblanadi, xato bo'lsa exception.
+     * Kattarog'i — fon ishida (bir vaqtda bitta): so'rov uni waitMs kutadi, ulgurmasa preparing=true. Boshqa davr hisoblanayotgan
+     * bo'lsa — kutmaydi, darhol preparing (qaysi davr ekani {@link #job()} da). Fon ishi yiqilsa — keyingi so'rov xatoni oladi
+     * (refresh=true yoki 10 daqiqadan keyin qayta boshlanadi). maxRun dan uzoq yurgan ish bekor qilinadi.
+     */
+    public DiffReport cachedOrRefresh(LocalDate from, LocalDate to, boolean refresh) {
+        String key = from + "|" + to;
+        DiffReport c = cache.get(key);
+        if (c != null && !refresh && fresh(c)) return c;
+        if (ChronoUnit.DAYS.between(from, to) + 1 <= SYNC_DAYS) {
+            // shu davr hozir hisoblanayotgan bo'lsa — o'sha natija kutiladi (mijoz qayta urinsa ikkinchi to'liq hisob boshlanmaydi)
+            java.util.concurrent.CompletableFuture<DiffReport> mine = new java.util.concurrent.CompletableFuture<>();
+            java.util.concurrent.CompletableFuture<DiffReport> other = inflight.putIfAbsent(key, mine);
+            if (other != null) {
+                try { return other.join(); }
+                catch (java.util.concurrent.CompletionException | java.util.concurrent.CancellationException e) {
+                    throw new IllegalStateException("Solishtirish bajarilmadi: " + msg(e.getCause() != null ? e.getCause() : e));
+                }
+            }
+            try {
+                DiffReport r = compute(from, to);
+                cache.put(key, r);
+                mine.complete(r);
+                return r;
+            } catch (RuntimeException e) {
+                mine.completeExceptionally(e);
+                log.warn("Adesk solishtirish ({} – {}): {}", from, to, e.toString());
+                throw new IllegalStateException("Solishtirish bajarilmadi: " + msg(e), e);
+            } finally {
+                inflight.remove(key, mine);
+            }
+        }
+        Job j;
+        synchronized (this) {
+            j = job;
+            if (j != null && j.running() && Duration.between(j.startedAt, Instant.now()).compareTo(maxRun) > 0) {
+                j.cancelled = true;
+                if (j.future != null) j.future.cancel(true);
+                j.error = "vaqt tugadi (" + maxRun.toSeconds() + " s dan ortiq) — bekor qilindi";
+                j.stage = "bekor qilindi";
+                j.finishedAt = Instant.now();
+                log.warn("Adesk solishtirish ({} – {}) osilib qoldi — bekor qilindi", j.from, j.to);
+                // shu davrni so'ragan odam xatoni oladi (pastda); boshqa davr — o'z ishini boshlaydi
+            }
+            if (j != null && j.running() && !j.is(from, to)) return preparing(from, to, c);   // boshqa davr — kutmaydi
+            if (j != null && !j.running() && j.is(from, to) && j.error != null && !refresh
+                    && Duration.between(j.finishedAt, Instant.now()).compareTo(CACHE_TTL) <= 0)
+                throw new IllegalStateException("Solishtirish bajarilmadi: " + j.error);
+            if (j == null || !j.running()) j = start(from, to);
+        }
+        try {
+            j.future.get(waitMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.CancellationException e) {
+            return preparing(from, to, c);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return preparing(from, to, c);
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw new IllegalStateException("Solishtirish bajarilmadi: " + msg(e.getCause()));
+        }
+        if (j.error != null) throw new IllegalStateException("Solishtirish bajarilmadi: " + j.error);
+        DiffReport done = cache.get(key);
+        return done != null ? done : preparing(from, to, c);
+    }
+
+    private Job start(LocalDate from, LocalDate to) {
+        Job j = new Job(from, to);
+        job = j;
+        j.future = bg.submit(() -> {
+            try {
+                DiffReport r = compute(from, to, s -> j.stage = s);
+                if (!j.cancelled) cache.put(from + "|" + to, r);
+            } catch (Throwable e) {   // Error ham — aks holda iz qolmaydi
+                if (!j.cancelled) {
+                    j.error = msg(e);
+                    log.warn("Adesk solishtirish ({} – {}): {}", from, to, e.toString());
+                }
+            } finally {
+                if (!j.cancelled) {
+                    j.stage = j.error == null ? "tugadi" : "xato";
+                    j.finishedAt = Instant.now();
+                }
+            }
+        });
+        return j;
+    }
+
+    private static boolean fresh(DiffReport c) {
+        return c.builtAt() != null && Duration.between(c.builtAt(), Instant.now()).compareTo(CACHE_TTL) <= 0;
+    }
+
+    /** Oldingi natija (shu davr bo'lsa) yoki bo'sh — preparing=true bilan. */
+    private static DiffReport preparing(LocalDate from, LocalDate to, DiffReport c) {
+        if (c != null) return new DiffReport(c.from(), c.to(), c.builtAt(), c.msDocs(), c.matched(), c.diffs(), c.notTransferredByRule(), true);
+        return new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true);
+    }
+
+    private static String msg(Throwable e) {
+        return e == null ? "noma'lum xato" : e.getMessage() != null ? e.getMessage() : e.toString();
+    }
+
+    /** Testlar uchun: joriy fon ishi tugashini kutadi. */
     void awaitBackground() throws Exception {
-        Future<?> f = running;
-        if (f != null) f.get(2, TimeUnit.MINUTES);
+        Job j = job;
+        if (j != null && j.future != null) j.future.get(2, TimeUnit.MINUTES);
     }
 
     /* ==================== solishtirish ==================== */
@@ -154,7 +260,11 @@ public class AdeskDiffService {
         String key() { return (commit ? "c:" : "t:") + id; }
     }
 
-    public DiffReport compute(LocalDate from, LocalDate to) {
+    public DiffReport compute(LocalDate from, LocalDate to) { return compute(from, to, st -> { }); }
+
+    /** stage — fon ishining joriy bosqichi (MCP javobida ko'rinadi). */
+    DiffReport compute(LocalDate from, LocalDate to, java.util.function.Consumer<String> stage) {
+        stage.accept("MoySklad pul hujjatlari");
         Map<String, String> cur = msr.currencies();
         List<Doc> docs = new ArrayList<>();
         Map<String, Integer> rule = new TreeMap<>();
@@ -163,6 +273,7 @@ public class AdeskDiffService {
             if (off.contains(d.accountKey())) rule.merge("hisob uzilgan", 1, Integer::sum);   // 🚫 uzilgan hisob — sinxron ataylab yubormaydi
             else docs.add(new Doc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.applicable() && d.sumTiyin() > 0, d.description(),
                     d.agentType(), d.agentId(), d.accountKey(), d.updated(), true));
+        stage.accept("MoySklad tovar hujjatlari");
         for (String e : AdeskMsReader.goodsEntities(cfg.retail()).keySet()) {   // B7: chakana — sozlama yoqiq bo'lsa
             List<MsGoodsDoc> gd;
             try { gd = msr.goodsDocsLite(e, from, to); }
@@ -175,15 +286,18 @@ public class AdeskDiffService {
                 docs.add(new Doc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.applicable() && d.sumTiyin() > 0, d.description(),
                         d.agentType(), d.agentId(), null, d.updated(), false));
         }
+        stage.accept("Adesk operatsiyalari");
         List<Ad> ads = new ArrayList<>();
         for (AdTx t : ad.transactions(from, to))
             if (!t.planned()) ads.add(new Ad(t.id(), false, t.income(), Math.abs(t.signedTiyin()), t.date(), nz(t.description()), t.accountId(),
                     nz(t.accountName()), t.transfer(), t.pairedId(), true));
+        stage.accept("Adesk majburiyatlari");
         for (AdCommit c : ad.commitments(from, to))
             if (c.shipment()) ads.add(new Ad(c.id(), true, c.type() == 1 || AdeskSyncService.tiyin(c.amount()) < 0,   // manfiy otgruzka — qaytarish
                     Math.abs(AdeskSyncService.tiyin(c.amount())), c.date(), nz(c.description()), null, "",
                     false, null, true));
 
+        stage.accept("solishtirish");
         Ctx x = new Ctx();
         for (AdeskLink l : repo.findByKind(MONEY)) x.money.put(l.getMsKey(), l);
         for (AdeskLink l : repo.findByKind(COMMIT)) x.commit.put(l.getMsKey(), l);
@@ -256,7 +370,60 @@ public class AdeskDiffService {
             group.forEach(g -> done.add(g.key()));
             diffs.add(adeskOnly(x, group));
         }
+        if (Objects.equals(from, cfg.start())) diffs.addAll(preStartDuplicates(x, from));
         return new DiffReport(from, to, Instant.now(), msDocs, matched, diffs, rule, false);
+    }
+
+    static final int PRE_DAYS = 366;
+
+    /**
+     * 2026-12-03: davr boshidan oldingi bog'lanmagan Adesk operatsiyasi MoySklad hujjatini (izohdagi «MS … №N», summa, sana) takrorlasa —
+     * DUPLICATE farq va o'chirish taklifi. MS hujjati davr boshidagi qoldiqda allaqachon bor — Adesk'da summa ikki marta sanalgan
+     * (29.08 «Зарплата… MS Расходный ордер №02046 (қўлда киритилди)», 1 500 000).
+     */
+    private List<Diff> preStartDuplicates(Ctx x, LocalDate from) {
+        List<Diff> out = new ArrayList<>();
+        List<AdTx> pre;
+        try { pre = ad.transactions(from.minusDays(PRE_DAYS), from.minusDays(1)); }
+        catch (AdeskHttp.AdeskException e) { if (e.fatal) throw e; return out; }
+        Set<Long> linkedMoney = new HashSet<>();
+        for (AdeskLink l : x.money.values()) if (linked(l)) linkedMoney.add(l.getAdeskId());
+        for (AdTx t : pre) {
+            if (t.planned() || t.transfer() || t.date() == null || !t.date().isBefore(from) || linkedMoney.contains(t.id())) continue;
+            if (!x.canLookup()) break;
+            Optional<MsMoneyDoc> m = preStartTwin(msr, t);
+            if (m.isEmpty()) continue;
+            MsMoneyDoc d = m.get();
+            ObjectNode target = JN.objectNode();
+            target.withArray("transactions").add(t.id());
+            out.add(new Diff(DiffKind.DUPLICATE, d.entity(), d.id(), d.number(), d.date(), d.sumTiyin(), List.of(t.id()), t.date(),
+                    Math.abs(t.signedTiyin()), nz(t.accountName()), "",
+                    "Davr boshidan (" + from.format(D) + ") oldingi Adesk operatsiyasi MoySklad " + RU.getOrDefault(d.entity(), d.entity()) + " №"
+                            + d.number() + " ni takrorlaydi — u " + from.format(D) + " boshlang'ich qoldig'ida allaqachon bor, Adesk'da summa ikki marta "
+                            + "sanalgan. Adesk yozuvi o'chiriladi",
+                    "", "remove_adesk_record", target));
+        }
+        return out;
+    }
+
+    /** Adesk izohidagi «MS <pul hujjati> №N» bo'yicha MoySklad hujjati — o'tkazilgan, summa (tiyin) va sana mos bo'lsa. O'qilmasa — bo'sh. */
+    static Optional<MsMoneyDoc> preStartTwin(AdeskMsReader msr, AdTx t) {
+        Matcher mt = MONEY_REF.matcher(t.description() == null ? "" : t.description());
+        if (!mt.find() || t.date() == null) return Optional.empty();
+        String entity = null;
+        for (var e : RU.entrySet()) if (e.getValue().equals(mt.group(1))) entity = e.getKey();
+        if (entity == null) return Optional.empty();
+        long abs = Math.abs(t.signedTiyin());
+        try {
+            for (AdeskMsReader.MsDocRef r : msr.findByNumber(entity, mt.group(2))) {
+                if (r.date() != null && !r.date().equals(t.date())) continue;
+                Optional<MsMoneyDoc> d = msr.moneyDoc(entity, r.id());
+                if (d.isPresent() && d.get().applicable() && d.get().sumTiyin() == abs && t.date().equals(d.get().date())) return d;
+            }
+        } catch (RuntimeException e) {
+            return Optional.empty();   // o'qilmadi — dublikat deb aytilmaydi
+        }
+        return Optional.empty();
     }
 
     /** Diagnoz uchun umumiy holat: bog'lanishlar, hisoblar, tashqi so'rovlar soni (≤ MAX_LOOKUPS). */

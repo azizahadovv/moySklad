@@ -258,13 +258,23 @@ public class AdeskSyncService {
     /** Yuridik shaxs Adesk'da yaratilmay asosiy yuridik shaxsga biriktirilgan bog'lanish belgisi (hash). */
     static final String LE_FALLBACK = "fallback";
 
-    /** «Asosiy» proyekt id'si (nom bo'yicha); topilmasa — eslatma va proyektsiz. */
+    /**
+     * «Asosiy» proyekt id'si (nom bo'yicha); ro'yxatda bunday nom bo'lmasa — eslatma va proyektsiz.
+     * 2026-12-03: ro'yxatning o'zi o'qilmasa (5xx / tarmoq, qayta urinishlardan keyin) — yurish to'xtaydi, hech narsa yozilmaydi.
+     * Avval xato yutilardi: projectId=null → har hujjat xeshi o'zgarib, hamma otgruzka «Asosiy»siz qayta yaratilardi (Adesk Выручка ≈ 0).
+     */
     private Long resolveProject(AdeskRun r) {
         String name = cfg.project();
         if (name == null || name.equals("-")) return null;
-        try {
-            for (AdeskClient.AdProject p : ad.projects()) if (norm(p.name()).equals(norm(name))) return p.id();
-        } catch (AdeskException e) { if (e.fatal) throw e; }
+        List<AdeskClient.AdProject> list;
+        try { list = ad.projects(); }
+        catch (AdeskException e) {
+            if (e.fatal) throw e;   // token / obuna / ADESK_HOST — o'z matni bilan
+            throw new AdeskException(e.http, e.code, "Adesk proyektlari o'qilmadi (" + e.getMessage() + ") — «" + name
+                    + "»siz yozilmasin deb sinxron to'xtatildi, keyingi yurishda qayta uriniladi. Proyektsiz ishlash kerak bo'lsa: sozlama adesk.project = -",
+                    false);
+        }
+        for (AdeskClient.AdProject p : list) if (norm(p.name()).equals(norm(name))) return p.id();
         r.note("Adesk'da «" + name + "» proyekti topilmadi — operatsiyalar proyektsiz yoziladi");
         return null;
     }
@@ -417,6 +427,18 @@ public class AdeskSyncService {
                     if (rename || r.full) {
                         if (!opTried) { opening = openings(r); opTried = true; }
                         Long wantL = openingOf(opening, a.key(), r);   // null — 403: qoldiqqa tegilmaydi
+                        // 2026-12-03: muzlatilmagan holatda farq boshlang'ich qoldiq bilan YOPILMAYDI — bot avval yozgan qiymat (iz) saqlanadi,
+                        // qayta hisob boshqacha bo'lsa ⚠️ eslatma (davr ichidagi korrektirovka yoki davrdan chiqqan hujjat). Avval har to'liq
+                        // sinxronda qayta yozilardi: «Касса · 001 NSB» 54 845 000 → 264 479 (31.10 dagi −54 580 521 korrektirovkasi singib ketdi).
+                        Long kept = cfg.openingFrozen() ? null : longOrNull(l.getHash());
+                        if (wantL != null && kept != null && !kept.equals(wantL)) {
+                            r.inc("acc.openingDiff");
+                            long d = wantL - kept;
+                            r.note("⚠️ «" + name + "»: boshlang'ich qoldiq qayta hisobda " + uz.kassa.bot.TextUtil.fmtTiyin(wantL) + ", Adesk'da "
+                                    + uz.kassa.bot.TextUtil.fmtTiyin(kept) + " — farq " + (d < 0 ? "−" : "+") + uz.kassa.bot.TextUtil.fmtTiyin(Math.abs(d))
+                                    + " so'm (davr ichidagi korrektirovka yoki davrdan chiqqan hujjat). Qoldiq o'zgartirilmadi — 🧊 Muzlatish kerak");
+                            wantL = kept;
+                        }
                         boolean openDiff = wantL != null && (tiyin(cur.initialAmount()) != wantL || !od.equals(cur.initialDate()));
                         if (rename || openDiff) {
                             BigDecimal amt = wantL != null ? som(wantL) : cur.initialAmount() == null ? BigDecimal.ZERO : cur.initialAmount();
@@ -489,6 +511,34 @@ public class AdeskSyncService {
     }
 
     /** Hisobning boshlang'ich qoldig'i: ro'yxatda bor — o'sha; yo'q — 0 (to'liq hisoblangan bo'lsa) yoki noma'lum (403, faqat muzlatilganlar). */
+    /**
+     * 7-band: davr boshidan oldinga ko'chirilgan pul hujjati Adesk'dan olindi — bu tushuntirilgan farq: 31.08 qoldig'i hujjat summasiga
+     * o'zgaradi. Muzlatilmagan holatda hisob izi (bot yozgan boshlang'ich qoldiq) shu summaga suriladi — keyingi to'liq yurishda Adesk'ka
+     * yoziladi va «🧊 Muzlatish kerak» ogohlantirishi chiqmaydi. Muzlatilganda tegilmaydi — farqni korrektirovka bosqichi yozadi.
+     */
+    private void shiftOpenings(AdeskRun r, List<MsMoneyDoc> moved) {
+        if (moved.isEmpty() || cfg.openingFrozen()) return;
+        Map<String, AdeskLink> A = links(r, ACCOUNT);
+        for (MsMoneyDoc d : moved) {
+            AdeskLink a = A.get(d.accountKey());
+            Long kept = a == null ? null : longOrNull(a.getHash());
+            if (kept == null) continue;
+            long s = d.signedTiyin();
+            a.setHash(String.valueOf(kept + s));
+            save(r, a);
+            r.inc("acc.openingShift");
+            r.note("«" + (a.getName() == null ? d.accountKey() : a.getName()) + "»: MS " + ruName(d.entity()) + " №" + d.number() + " davr boshidan oldinga ko'chirildi ("
+                    + d.date().format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy")) + ") — boshlang'ich qoldiq "
+                    + (s < 0 ? "−" : "+") + uz.kassa.bot.TextUtil.fmtTiyin(Math.abs(s)) + " so'mga o'zgaradi (keyingi to'liq sinxronda)");
+        }
+    }
+
+    /** Hisob bog'lanishi izi — bot oxirgi yozgan boshlang'ich qoldiq (tiyin); izsiz yoki son emas — null. */
+    static Long longOrNull(String s) {
+        if (s == null || s.isBlank()) return null;
+        try { return Long.parseLong(s.trim()); } catch (NumberFormatException e) { return null; }
+    }
+
     private static Long openingOf(Map<String, Long> opening, String key, AdeskRun r) {
         if (opening == null) return null;
         Long v = opening.get(key);
@@ -562,6 +612,7 @@ public class AdeskSyncService {
             Long opening = frozen.get(k);
             if (off.contains(k) || opening == null) continue;
             long delta = r.balances.getOrDefault(k, 0L) - opening - docs.getOrDefault(k, 0L) - done.getOrDefault(k, 0L);
+            delta = syncKnownChanges(r, e.getValue(), k, J, known, delta);
             if (delta == 0) continue;
             for (AdeskOpeningService.KnownAdj ka : known) {
                 if (!ka.accountKey().equals(k) || linked(J.get(ka.key())) || pendingAdj(J.get(ka.key()))) continue;
@@ -578,6 +629,73 @@ public class AdeskSyncService {
             for (int n = 2; linked(J.get(key)); n++) key = "msadj:" + k + ":" + cfg.today() + ":" + n;
             writeAdjustment(r, e.getValue(), k, cfg.today(), "", delta, key, true);
         }
+    }
+
+    /**
+     * 2026-12-03 (1-band): MoySklad JSON API'da «Корректировка остатков в кассе / на счете» hujjati yo'q (hujjat turlari ro'yxatida
+     * faqat counterpartyadjustment) — korrektirovka qoldiq farqidan topiladi. Uning MoySklad'dagi o'zgarishi 🧊 ro'yxati orqali yetadi:
+     * yozilgan ma'lum korrektirovkaning summasi yoki raqami ro'yxatda o'zgarsa — Adesk'dagi yozuv yangilanadi; ro'yxatdan olib tashlansa
+     * (summa 0) — o'chiriladi. Faqat MoySklad qoldig'idagi farqqa mos kelsa (ishorasi bir xil, farqdan katta emas) — aks holda eslatma.
+     * Avval bunday o'zgarish yangi bugungi «farq» yozuvi bo'lib qo'shilardi. Qaytadi — qolgan farq.
+     */
+    private long syncKnownChanges(AdeskRun r, long accId, String accKey, Map<String, AdeskLink> J, List<AdeskOpeningService.KnownAdj> known,
+                                  long delta) {
+        Map<String, AdeskOpeningService.KnownAdj> byKey = new HashMap<>();
+        for (AdeskOpeningService.KnownAdj ka : known) if (ka.accountKey().equals(accKey)) byKey.put(ka.key(), ka);
+        // faqat raqamli (ma'lum) korrektirovka — farqdan aniqlangani (raqamsiz) ro'yxatda bo'lmaydi
+        List<AdeskLink> mine = new ArrayList<>();
+        for (AdeskLink l : J.values())
+            if (linked(l) && accKey.equals(l.getAccountKey()) && l.getSumTiyin() != null && l.getHash() != null && !l.getHash().isBlank()) mine.add(l);
+        // birgalikda tekshiruv: o'zgarishlar + hali yozilmagan ro'yxat qatorlari jami farqqa teng bo'lsa — hammasi qo'llanadi
+        // (sana o'zgarishi: eski sana 0, yangi sana bilan qayta — qoldiq o'zgarmaydi, juftlik farqni nolga keltiradi)
+        long pairSum = 0;
+        Set<String> written = new HashSet<>();
+        for (AdeskLink l : mine) {
+            written.add(l.getMsKey());
+            AdeskOpeningService.KnownAdj ka = byKey.get(l.getMsKey());
+            pairSum += (ka == null ? 0 : ka.signedTiyin()) - l.getSumTiyin();
+        }
+        for (AdeskOpeningService.KnownAdj ka : byKey.values())
+            if (!written.contains(ka.key()) && !linked(J.get(ka.key())) && !pendingAdj(J.get(ka.key()))) pairSum += ka.signedTiyin();
+        boolean together = pairSum == delta;
+        for (AdeskLink l : mine) {
+            if (r.stopped()) break;
+            AdeskOpeningService.KnownAdj ka = byKey.get(l.getMsKey());
+            long want = ka == null ? 0 : ka.signedTiyin();
+            String num = ka == null ? l.getHash() : ka.number();
+            long diff = want - l.getSumTiyin();
+            if (diff == 0 && num.equals(l.getHash())) continue;   // o'zgarmagan
+            if (diff != 0 && !together && (Long.signum(diff) != Long.signum(delta) || Math.abs(diff) > Math.abs(delta))) {
+                r.note("Korrektirovka №" + l.getHash() + ": 🧊 ro'yxatida " + (ka == null ? "olib tashlangan" : som(want).toPlainString())
+                        + ", Adesk'da " + som(l.getSumTiyin()).toPlainString() + ", lekin MoySklad qoldig'idagi farq (" + som(delta).toPlainString()
+                        + ") mos emas — Adesk'dagi yozuvga tegilmadi");
+                continue;
+            }
+            try {
+                if (ka == null) {
+                    ad.removeTransactions(List.of(l.getAdeskId()));
+                    l.setStatus(DELETED);
+                    r.inc("adj.removed");
+                    r.note("Korrektirovka №" + l.getHash() + " (" + som(l.getSumTiyin()).toPlainString() + ") MoySklad'da yo'q — Adesk'dan o'chirildi");
+                } else {
+                    ObjectNode n = adjNode(r, accId, l.getDocDate(), num, want, l.getMsKey());
+                    n.remove("importedId");
+                    n.put("id", l.getAdeskId());
+                    ad.updateTransactions(List.of(n));
+                    r.note("Korrektirovka №" + num + ": " + som(l.getSumTiyin()).toPlainString() + " → " + som(want).toPlainString() + " — Adesk'da yangilandi");
+                    l.setSumTiyin(want);
+                    l.setHash(num);
+                    l.setName("Корректировка №" + num);
+                    r.inc("adj.updated");
+                }
+                save(r, l);
+                delta -= diff;
+            } catch (AdeskException ex) {
+                if (ex.fatal) throw ex;
+                r.note("Korrektirovka №" + l.getHash() + " Adesk'da o'zgartirilmadi: " + ex.getMessage());
+            }
+        }
+        return delta;
     }
 
     /**
@@ -1139,6 +1257,7 @@ public class AdeskSyncService {
         boolean only = r.only != null;
         boolean all = !only && (r.full || cur == null || L.isEmpty());
         List<MsMoneyDoc> docs;
+        List<MsMoneyDoc> movedOut = List.of();   // 7-band: davr boshidan oldinga ko'chirilgan (inkremental yurishda)
         Set<String> lagDone = new HashSet<>();   // orqada qolgan (avval 403) turlardan shu yurishda o'qilganlari
         if (only) docs = forcedMoney(r, L);
         else if (all) {
@@ -1163,6 +1282,14 @@ public class AdeskSyncService {
                     lagDone.add(e);
                 } catch (MsAuthException ex) { if (!ex.forbidden()) throw ex; r.forbidden.add(e); }
             }
+        }
+        // 2026-12-03 (7-band): davr boshidan oldinga ko'chirilgan hujjat (masalan birlashtirishda) — inkremental yurishda ham Adesk'dan
+        // olinadi (avval faqat 21:00 dagi to'liq yurishda); to'liq yurishda ham kursordan beri ko'chirilganlari o'qiladi — qoldiq izi
+        // surilishi uchun (bot o'chiq paytida ko'chirilgani ham). O'qilmasa — bu yurish to'xtamaydi.
+        if (!only && cur != null) {
+            try { movedOut = msr.moneyMovedBefore(from, cur.minusMinutes(OVERLAP_MIN), r.currencies); }
+            catch (MsAuthException ex) { if (!ex.forbidden()) throw ex; }
+            catch (RuntimeException ex) { log.warn("Adesk: davrdan oldinga ko'chirilgan pul hujjatlari o'qilmadi: {}", ex.toString()); }
         }
         Set<String> off = cfg.offAccounts();
         if (!off.isEmpty()) docs = docs.stream().filter(d -> !off.contains(d.accountKey())).toList();
@@ -1249,11 +1376,21 @@ public class AdeskSyncService {
         // o'qilmagan (403) turning hujjatlari «MoySklad'da yo'q» degani emas — bog'lanishlari o'chirilmaydi
         if (all) for (AdeskLink l : L.values())
             if (linked(l) && !isTr(l) && !seen.contains(l.getMsKey()) && readable(r, l, AdeskMsReader.MONEY_ENTITIES)) remove.add(l);
+        List<MsMoneyDoc> moved = new ArrayList<>();   // qoldiq izi suriladiganlar
+        for (MsMoneyDoc d : movedOut) {
+            AdeskLink l = L.get(d.id());
+            // Adesk'da kiritilgan (manba Adesk) yozuvga bu yo'l tegmaydi — B6: Adesk manba
+            if (!linked(l) || isTr(l) || FROM_AD.equals(l.getOrigin()) || seen.contains(d.id())) continue;
+            if (!remove.contains(l)) remove.add(l);
+            // проведён emas (birlashtirilgan asl hujjat) — MoySklad uni hech qayerda sanamaydi: 31.08 qoldig'i o'zgarmaydi
+            if (d.applicable() && d.sumTiyin() > 0) moved.add(d);
+        }
 
         if (!remove.isEmpty() && !allowRemoval(r, MONEY, remove.size(), linkedCount(L))) remove = List.of();   // B2.7
         if (all) dropUnusedApproval(r, MONEY);
         r.progress = "o'chirish " + remove.size();
         removeTx(r, remove);
+        shiftOpenings(r, moved.stream().filter(d -> DELETED.equals(L.get(d.id()).getStatus())).toList());
         r.progress = "yaratish " + create.size();
         List<TxWant> adoptedFix = new ArrayList<>();
         create = adoptExisting(r, create, adoptedFix);   // B2.3: Adesk'da allaqachon bor — bog'lanadi, yaratilmaydi
@@ -1975,6 +2112,7 @@ public class AdeskSyncService {
         Map<String, String> ge = AdeskMsReader.goodsEntities(cfg.retail());   // B7: chakana — sozlama bilan
         ProdCtx pc = new ProdCtx();
         List<MsGoodsDoc> docs = new ArrayList<>();
+        Set<String> movedOut = new LinkedHashSet<>();   // 7-band: davr boshidan oldinga ko'chirilgan (inkremental yurishda)
         Set<String> lagDone = new HashSet<>();
         if (only) {   // 🤖 MCP resync: id bo'yicha; izi tozalanadi — yangisi yaratiladi, eskisi o'chadi (Adesk'da yo'q bo'lsa ham)
             for (var e : r.only.entrySet()) {
@@ -1994,6 +2132,13 @@ public class AdeskSyncService {
                 if (!ex.forbidden()) throw ex;
                 r.forbidden.add(e);
                 r.note("MoySklad ruxsat bermadi (403): " + ruName(e) + " — shu tur o'tmadi, qolganlari o'tkazildi");
+                continue;
+            }
+            // 2026-12-03 (7-band): davr boshidan oldinga ko'chirilgan otgruzka/priyomka — inkremental yurishda ham Adesk'dan olinadi
+            if (!all) {
+                try { movedOut.addAll(msr.goodsMovedBefore(e, from, upd)); }
+                catch (MsAuthException ex) { if (!ex.forbidden()) throw ex; }
+                catch (RuntimeException ex) { log.warn("Adesk: davrdan oldinga ko'chirilgan {} o'qilmadi: {}", e, ex.toString()); }
             }
         }
         Set<String> seen = new HashSet<>();
@@ -2043,6 +2188,10 @@ public class AdeskSyncService {
         // o'chiriladiganlar: MoySklad'da o'tkazilmagan/bo'sh bo'lib qolgan + (to'liq yurishda) MoySklad'da yo'q; o'qilmagan (403) tur — o'chirilmaydi
         List<AdeskLink> rm = new ArrayList<>();
         for (String k : pendingRm.keySet()) rm.add(L.get(k));
+        for (String id : movedOut) {
+            AdeskLink l = L.get(id);
+            if (linked(l) && !seen.contains(id) && !rm.contains(l)) rm.add(l);
+        }
         if (all && !r.stopped())
             for (AdeskLink l : new ArrayList<>(L.values()))
                 // o'qilmagan tur (chakana o'chirilgan) — «MoySklad'da yo'q» emas, Adesk'dagisi qoladi
@@ -2186,17 +2335,29 @@ public class AdeskSyncService {
                 sb.append("❌ ").append(label).append(" — Adesk rad etdi: ").append(uz.kassa.bot.TextUtil.esc(e.getMessage())).append("\n");
                 continue;
             }
+            // 2026-12-03: yaratilgan sinov yozuvi har qanday holatda o'chiriladi — qayta o'qish qanday xato bersa ham
+            // (avval faqat AdeskException ushlanardi: «ro'yxat to'liq o'qilmadi» yoki ⏹ o'chirishni chetlab o'tib, manfiy «out» Adesk'da qolardi)
             AdCommit back = null;
+            boolean readFailed = false;
+            AdeskException fatal = null;
             try { back = ad.commitments(d.date(), d.date()).stream().filter(c -> c.id() == id).findFirst().orElse(null); }
-            catch (AdeskException e) { if (e.fatal) throw e; }
+            catch (AdeskException e) { readFailed = true; if (e.fatal) fatal = e; }
+            catch (RuntimeException e) { readFailed = true; }
             String clean;
-            try { ad.removeCommitment(id); clean = "sinov yozuvi o'chirildi"; }
-            catch (AdeskException e) { if (e.fatal) throw e; clean = "⚠️ sinov yozuvi #" + id + " o'chmadi — Adesk'da qo'lda o'chiring"; }
+            boolean removed = false;
+            try { ad.removeCommitment(id); removed = true; clean = "sinov yozuvi o'chirildi"; }
+            catch (RuntimeException e) {
+                if (fatal == null && e instanceof AdeskException ae && ae.fatal) fatal = ae;
+                clean = "⚠️ sinov yozuvi #" + id + " o'chmadi — Adesk'da qo'lda o'chiring";
+            }
+            if (fatal != null)
+                throw new AdeskException(fatal.http, fatal.code, fatal.getMessage()
+                        + (removed ? " · sinov yozuvi #" + id + " o'chirildi" : " · ⚠️ sinov yozuvi #" + id + " Adesk'da qoldi — qo'lda o'chiring"), true);
             sb.append("✅ ").append(label).append(" — qabul qilindi: Adesk #").append(id);
             if (back != null) {
                 long t = tiyin(back.amount());
                 sb.append(" · ").append(back.type() == 2 ? "out" : "in").append(" · ").append(t < 0 ? "−" : "").append(uz.kassa.bot.TextUtil.fmtTiyin(Math.abs(t)));
-            } else sb.append(" · ro'yxatda ko'rinmadi");
+            } else sb.append(readFailed ? " · qayta o'qilmadi" : " · ro'yxatda ko'rinmadi");
             sb.append(" · ").append(clean).append("\n");
             r.inc("ret.test");
         }

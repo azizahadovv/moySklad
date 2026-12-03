@@ -401,6 +401,178 @@ class AdeskSyncServiceTest {
         assertFalse(AdeskSyncService.leMatches(new AdLegal(1, "NSB", ""), r.orgs.get(1)));
     }
 
+    /**
+     * 2026-12-03: muzlatilmagan holatda farq boshlang'ich qoldiq bilan YOPILMAYDI. Bot avval yozgan qiymat (bog'lanish izi) saqlanadi;
+     * qayta hisob boshqacha chiqsa — ⚠️ eslatma, Adesk'dagi qoldiq o'zgarmaydi. (Avval har to'liq sinxronda qayta yozilardi:
+     * «Касса · 001 NSB» 54 845 000 → 264 479, 31.10 dagi −54 580 521 korrektirovkasi boshlang'ich qoldiqqa singib ketdi.)
+     */
+    @Test
+    void unfrozenRecalculationDoesNotRewriteAKnownOpening() {
+        when(msr.accounts(anyList())).thenReturn(List.of(new MsAccount(ORG + ":CASH", ORG, null, "Касса", "", "", true, false)));
+        AdeskLink l = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        l.setHash(String.valueOf(54_845_000_00L));
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(l));
+        when(ad.bankAccounts()).thenReturn(List.of(new AdAccount(315663, "Касса · 001 NSB", "Cash", 1L, BigDecimal.ZERO,
+                new BigDecimal("54845000.00"), START.minusDays(1), "open", "UZS")));
+        AdeskRun r = run(true);
+        r.orgLe.put(ORG, 1L);
+        r.balances = Map.of(ORG + ":CASH", 264_479_00L);   // korrektirovka −54 580 521 pul hujjati emas — qayta hisob 264 479
+        r.allMoney = List.of();
+
+        svc.accounts(r);
+
+        verify(ad, never()).updateBankAccount(anyLong(), anyString(), anyLong(), anyInt(), any(), any());
+        assertEquals(1, r.get("acc.openingDiff"));
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("Касса · 001 NSB") && n.contains("54 580 521") && n.contains("🧊")), r.notes.toString());
+    }
+
+    /* ---------- 2026-12-03 (7-band): davr boshidan oldinga ko'chirilgan hujjat (masalan birlashtirishda) Adesk'da qolib ketmaydi ---------- */
+
+    static MsMoneyDoc movedCashout(String id, long tiyin) {
+        return new MsMoneyDoc(id, "cashout", "02046", LocalDate.of(2026, 8, 30), LocalDateTime.of(2026, 12, 3, 9, 0),
+                tiyin, tiyin, "", 1, ORG, ORG + ":CASH", "cp", "counterparty", "", "izoh", "", true);
+    }
+
+    /** Inkremental yurish: ko'chirilgan pul hujjati darhol Adesk'dan olinadi; muzlatilmagan — boshlang'ich qoldiq izi shu summaga suriladi. */
+    @Test
+    void movedBeforeStartMoneyDocIsRemovedInIncrementalRunAndOpeningShifts() {
+        when(cfg.get(AdeskConfig.CURSOR + "money")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink ml = link(AdeskLink.MONEY, "m-1", 9300);
+        ml.setMsType("cashout");
+        AdeskLink al = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        al.setHash(String.valueOf(54_845_000_00L));
+        al.setName("Касса · 001 NSB");
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(ml));
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(al));
+        when(msr.moneyMovedBefore(eq(START), any(), any())).thenReturn(List.of(movedCashout("m-1", 1_500_000_00L)));
+        AdeskRun r = run(false);
+
+        svc.money(r);
+
+        verify(ad).removeTransactions(List.of(9300L));
+        assertEquals(AdeskLink.DELETED, ml.getStatus());
+        assertEquals(String.valueOf(54_845_000_00L - 1_500_000_00L), al.getHash(), "chiqim davrdan oldin — 31.08 qoldig'i shuncha kam");
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("№02046") && n.contains("oldinga ko'chirildi")), r.notes.toString());
+    }
+
+    /** Birlashtirishda asl hujjat проведён emas qilinadi — MoySklad uni hech qayerda sanamaydi: Adesk'dan olinadi, qoldiq izi surilmaydi. */
+    @Test
+    void movedAndUnconductedDocIsRemovedWithoutShift() {
+        when(cfg.get(AdeskConfig.CURSOR + "money")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink ml = link(AdeskLink.MONEY, "m-1", 9300);
+        AdeskLink al = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        al.setHash(String.valueOf(54_845_000_00L));
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(ml));
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(al));
+        MsMoneyDoc d = movedCashout("m-1", 1_500_000_00L);
+        MsMoneyDoc unconducted = new MsMoneyDoc(d.id(), d.entity(), d.number(), d.date(), d.updated(), d.sumTiyin(), d.sumTiyin(), "", 1, ORG,
+                ORG + ":CASH", "cp", "counterparty", "", "izoh", "", false);
+        when(msr.moneyMovedBefore(eq(START), any(), any())).thenReturn(List.of(unconducted));
+        svc.money(run(false));
+        verify(ad).removeTransactions(List.of(9300L));
+        assertEquals(String.valueOf(54_845_000_00L), al.getHash());
+    }
+
+    /** Adesk'da kiritilgan (manba Adesk) yozuvga yangi yo'l tegmaydi — Adesk manba (B6 qoidasi). */
+    @Test
+    void movedAdeskOriginDocIsNotRemovedByTheIncrementalPath() {
+        when(cfg.get(AdeskConfig.CURSOR + "money")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink ml = link(AdeskLink.MONEY, "m-1", 9300);
+        ml.setOrigin(AdeskLink.FROM_AD);
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(ml));
+        when(msr.moneyMovedBefore(eq(START), any(), any())).thenReturn(List.of(movedCashout("m-1", 1_500_000_00L)));
+        svc.money(run(false));
+        verify(ad, never()).removeTransactions(anyList());
+        assertEquals(AdeskLink.OK, ml.getStatus());
+    }
+
+    /** Kursor 15 daqiqa ustma-ust — hujjat ikki marta o'qiladi: bir marta o'chiriladi, iz bir marta suriladi. */
+    @Test
+    void movedDocReadTwiceIsRemovedAndShiftedOnce() {
+        when(cfg.get(AdeskConfig.CURSOR + "money")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink ml = link(AdeskLink.MONEY, "m-1", 9300);
+        AdeskLink al = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        al.setHash(String.valueOf(54_845_000_00L));
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(ml));
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(al));
+        when(msr.moneyMovedBefore(eq(START), any(), any())).thenReturn(List.of(movedCashout("m-1", 1_500_000_00L)));
+        svc.money(run(false));
+        svc.money(run(false));
+        verify(ad, times(1)).removeTransactions(anyList());
+        assertEquals(String.valueOf(54_845_000_00L - 1_500_000_00L), al.getHash());
+    }
+
+    /** To'liq yurish (kursor bor): ko'chirilgan hujjat olinadi va iz suriladi — bot o'chiq paytida ko'chirilgani ham. */
+    @Test
+    void fullRunAlsoShiftsForDocsMovedSinceTheCursor() {
+        when(cfg.get(AdeskConfig.CURSOR + "money")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink ml = link(AdeskLink.MONEY, "m-1", 9300);
+        ml.setMsType("cashout");
+        AdeskLink al = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        al.setHash(String.valueOf(54_845_000_00L));
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(ml));
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(al));
+        when(msr.moneyMovedBefore(eq(START), any(), any())).thenReturn(List.of(movedCashout("m-1", 1_500_000_00L)));
+        AdeskRun r = run(true);
+        r.allMoney = List.of();   // davrda yo'q
+        svc.money(r);
+        verify(ad, times(1)).removeTransactions(List.of(9300L));
+        assertEquals(String.valueOf(54_845_000_00L - 1_500_000_00L), al.getHash());
+    }
+
+    /** Muzlatilgan holatda iz surilmaydi — farqni korrektirovka bosqichi yozadi (balans tenglashadi). */
+    @Test
+    void movedBeforeStartWithFrozenOpeningDoesNotShiftTheFrozenValue() {
+        when(cfg.openingFrozen()).thenReturn(true);
+        when(cfg.get(AdeskConfig.CURSOR + "money")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink ml = link(AdeskLink.MONEY, "m-1", 9300);
+        AdeskLink al = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        al.setHash(String.valueOf(54_845_000_00L));
+        when(repo.findByKind(AdeskLink.MONEY)).thenReturn(List.of(ml));
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(al));
+        when(msr.moneyMovedBefore(eq(START), any(), any())).thenReturn(List.of(movedCashout("m-1", 1_500_000_00L)));
+        svc.money(run(false));
+        verify(ad).removeTransactions(List.of(9300L));
+        assertEquals(String.valueOf(54_845_000_00L), al.getHash());
+    }
+
+    /** Inkremental yurish: ko'chirilgan otgruzka ham darhol Adesk'dan olinadi (avval faqat 21:00 dagi to'liq yurishda). */
+    @Test
+    void movedBeforeStartGoodsDocIsRemovedInIncrementalRun() {
+        when(cfg.get(AdeskConfig.CURSOR + "commit")).thenReturn(Optional.of("2026-10-05T11:00"));
+        AdeskLink cl = link(AdeskLink.COMMIT, "d-9", 4009);
+        cl.setMsType("demand");
+        when(repo.findByKind(AdeskLink.COMMIT)).thenReturn(List.of(cl));
+        when(msr.goodsDocs(anyString(), any(), any(), any())).thenReturn(List.of());
+        when(msr.goodsMovedBefore(eq("demand"), eq(START), any())).thenReturn(List.of("d-9"));
+        AdeskRun r = run(false);
+        r.orgLe.put(ORG, 1L);
+
+        svc.commitments(r);
+
+        verify(ad).removeCommitment(4009L);
+        assertEquals(AdeskLink.DELETED, cl.getStatus());
+    }
+
+    /** Bot hali yozmagan (izsiz) hisob — avvalgidek qayta hisob yoziladi. */
+    @Test
+    void unfrozenOpeningIsWrittenWhenNeverSetBefore() {
+        when(msr.accounts(anyList())).thenReturn(List.of(new MsAccount(ORG + ":CASH", ORG, null, "Касса", "", "", true, false)));
+        AdeskLink l = link(AdeskLink.ACCOUNT, ORG + ":CASH", 315663);
+        when(repo.findByKind(AdeskLink.ACCOUNT)).thenReturn(List.of(l));
+        when(ad.bankAccounts()).thenReturn(List.of(new AdAccount(315663, "Касса · 001 NSB", "Cash", 1L, BigDecimal.ZERO,
+                BigDecimal.ZERO, START.minusDays(1), "open", "UZS")));
+        AdeskRun r = run(true);
+        r.orgLe.put(ORG, 1L);
+        r.balances = Map.of(ORG + ":CASH", 500_00L);
+        r.allMoney = List.of();
+
+        svc.accounts(r);
+
+        verify(ad).updateBankAccount(315663L, "Касса · 001 NSB", 1L, 1, new BigDecimal("500.00"), START.minusDays(1));
+        assertEquals(0, r.get("acc.openingDiff"));
+    }
+
     @Test
     void linkedAccountIsRenamedToMoySkladNameKeepingType() {
         when(msr.accounts(anyList())).thenReturn(List.of(new MsAccount(ORG2 + ":acc-2", ORG2, "acc-2", "SHMF р/с: 2020", "", "", false, true)));
@@ -938,6 +1110,40 @@ class AdeskSyncServiceTest {
         assertNotNull(r.fatal);
         assertTrue(r.staleDb);
         verifyNoInteractions(msr);
+        verify(ad, never()).createCommitment(anyMap());
+    }
+
+    /**
+     * 2026-12-03: Adesk proyektlar ro'yxatini bermasa (5xx / tarmoq, qayta urinishlardan keyin) — yurish to'xtaydi, hech narsa yozilmaydi.
+     * Avval xato yutilardi: projectId=null → har hujjat xeshi o'zgarib, hamma otgruzka «Asosiy»siz qayta yaratilardi (Выручка ≈ 0).
+     */
+    @Test
+    void projectListErrorStopsTheRunBeforeAnyWrite() {
+        when(cfg.project()).thenReturn("Asosiy");
+        when(ad.projects()).thenThrow(new AdeskHttp.AdeskException(503, 0, "HTTP 503", false));
+        AdeskRun r = run(false);
+
+        AdeskHttp.AdeskException e = assertThrows(AdeskHttp.AdeskException.class, () -> svc.run(r));
+
+        assertTrue(e.getMessage().contains("Asosiy"), e.getMessage());
+        assertEquals("ma'lumotnomalar", r.stage, "keyingi bosqichlarga o'tilmadi");
+        assertNull(r.projectId);
+        verify(ad, never()).createCommitment(anyMap());
+        verify(ad, never()).removeCommitment(anyLong());
+        verifyNoInteractions(reverse);
+    }
+
+    /** Fatal xato (token / obuna / ADESK_HOST) proyektlar so'rovida — o'zgarmay chiqadi: «adesk.project» maslahati token xatosiga yopishmasin. */
+    @Test
+    void fatalProjectListErrorPassesThroughUnchanged() {
+        when(cfg.project()).thenReturn("Asosiy");
+        AdeskHttp.AdeskException fatal = new AdeskHttp.AdeskException(401, 401, "Adesk token yaroqsiz (Auth required)", true);
+        when(ad.projects()).thenThrow(fatal);
+        AdeskRun r = run(false);
+
+        AdeskHttp.AdeskException e = assertThrows(AdeskHttp.AdeskException.class, () -> svc.run(r));
+
+        assertSame(fatal, e);
         verify(ad, never()).createCommitment(anyMap());
     }
 

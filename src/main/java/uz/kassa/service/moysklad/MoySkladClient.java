@@ -5,10 +5,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import uz.kassa.config.AppProps;
-import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
@@ -431,12 +429,8 @@ public class MoySkladClient {
     public DocStatus fetchDocStatus(String entity, String id) {
         try {
             String url = props.getMoysklad().getBaseUrl() + "/entity/" + entity + "/" + id;
-            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                    .header("Authorization", "Bearer " + api.currentToken())
-                    .header("Accept", "application/json;charset=utf-8")
-                    .header("Accept-Encoding", "gzip")
-                    .GET().build();
-            HttpResponse<byte[]> resp = api.http.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            // 2026-12-03: umumiy darvoza va 429 qayta urinishi orqali (avval to'g'ridan-to'g'ri — limitni hisobga olmasdi, 429 da UNKNOWN)
+            HttpResponse<byte[]> resp = api.exchangeGet(url);
             if (resp.statusCode() == 404 || resp.statusCode() == 410) return DocStatus.DELETED;
             if (resp.statusCode() != 200) return DocStatus.UNKNOWN;
             JsonNode r = api.om.readTree(api.decodeBody(resp));

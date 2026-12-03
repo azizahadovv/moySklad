@@ -39,6 +39,7 @@ class AdeskMcpToolsTest {
     AdeskClient ad;
     MsAuditReader audit;
     AdeskMcpTools tools;
+    AdeskCheckJob checkJob;
     Map<String, McpTool> byName = new LinkedHashMap<>();
 
     @BeforeEach
@@ -57,7 +58,8 @@ class AdeskMcpToolsTest {
         when(cfg.effectiveEnd()).thenReturn(LocalDate.of(2026, 11, 9));
         when(cfg.token()).thenReturn("SECRET-ADESK-TOKEN");
         when(cfg.get(anyString())).thenReturn(Optional.empty());
-        tools = new AdeskMcpTools(cfg, runner, mock(AdeskCheckService.class), diff, fixes, repo, msr, ad, audit, OM);
+        checkJob = mock(AdeskCheckJob.class);
+        tools = new AdeskMcpTools(cfg, runner, checkJob, diff, fixes, repo, msr, ad, audit, OM);
         tools.all().forEach(t -> byName.put(t.name(), t));
     }
 
@@ -75,6 +77,37 @@ class AdeskMcpToolsTest {
         assertTrue(byName.get("adesk_fix_apply").annotations().path("destructiveHint").asBoolean());
         assertTrue(byName.get("adesk_fix_apply").description().contains("Telegram"));
         assertEquals(List.of("action", "target"), OM.convertValue(byName.get("adesk_fix_preview").inputSchema().path("required"), List.class));
+    }
+
+    @Test
+    void checkRunsInBackgroundAndReturnsPreparing() throws Exception {
+        when(checkJob.get(false)).thenReturn(new AdeskCheckJob.Outcome(null, null, new AdeskCheckJob.State(Instant.now(), null, null, true)));
+        JsonNode r = call("adesk_check", "{}");
+        assertTrue(r.path("preparing").asBoolean());
+        assertTrue(r.path("job").path("running").asBoolean());
+        assertTrue(r.path("summary").asText().contains("fonda"), r.path("summary").asText());
+        when(checkJob.get(true)).thenReturn(new AdeskCheckJob.Outcome(
+                new AdeskCheckService.Result("<b>✅ тенг</b>", List.of(), true, "✅ тенг"), Instant.now(), new AdeskCheckJob.State(Instant.now(), Instant.now(), null, false)));
+        JsonNode done = call("adesk_check", "{\"refresh\":true}");
+        assertFalse(done.path("preparing").asBoolean());
+        assertTrue(done.path("equal").asBoolean());
+        assertEquals("✅ тенг", done.path("report").asText());
+        when(checkJob.get(false)).thenThrow(new IllegalStateException("Tekshiruv bajarilmadi: vaqt tugadi"));
+        McpToolException e = assertThrows(McpToolException.class, () -> call("adesk_check", "{}"));
+        assertTrue(e.getMessage().contains("vaqt tugadi"));
+    }
+
+    @Test
+    void findDifferencesShowsTheRunningJob() throws Exception {
+        LocalDate from = LocalDate.of(2026, 9, 1), to = LocalDate.of(2026, 11, 9);
+        when(diff.cachedOrRefresh(from, to, false)).thenReturn(new DiffReport(from, to, null, 0, 0, List.of(), Map.of(), true));
+        when(diff.job()).thenReturn(new AdeskDiffService.JobState(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 11, 9), Instant.now(), null,
+                "Adesk operatsiyalari", null, true));
+        JsonNode r = call("adesk_find_differences", "{\"from\":\"2026-09-01\",\"to\":\"2026-11-09\"}");
+        assertTrue(r.path("preparing").asBoolean());
+        assertEquals("01.10.2026", r.path("job").path("from").asText());
+        assertEquals("Adesk operatsiyalari", r.path("job").path("stage").asText());
+        assertTrue(r.path("summary").asText().contains("Boshqa davr"), r.path("summary").asText());
     }
 
     @Test

@@ -144,6 +144,10 @@ public class AdeskCheckService {
         if (!adExtra.isEmpty()) sb.append("⚠️ Adesk'да ортиқча ҳисоблар: ").append(adExtra.size()).append(" та — ")
                 .append(esc(String.join(", ", adExtra.stream().limit(5).toList()))).append(adExtra.size() > 5 ? " …" : "").append("\n");
         if (!accBad.isEmpty() || !adExtra.isEmpty()) equal = false;
+        // 2026-12-03: muzlatilmagan boshlang'ich qoldiq davr ichidagi korrektirovkani yutib yuborishi mumkin (264 479 = 54 845 000 − 54 580 521)
+        if (!cfg.openingFrozen())
+            sb.append("⚠️ 🧊 Бошланғич қолдиқ музлатилмаган — давр ичидаги корректировка бошланғич қолдиққа сингиб кетган бўлиши мумкин. ")
+              .append("🧊 Музлатиш экранида MoySklad 01.09 «Начальный остаток» билан солиштиринг.\n");
 
         /* ---------- 2. pul harakati statyalar bo'yicha ---------- */
         Map<String, long[]> byCat = new TreeMap<>();   // "Кирим · X" → [ms, ad] (davr jami — nomlar to'plami uchun)
@@ -727,13 +731,21 @@ public class AdeskCheckService {
                     "«" + name + "» (боғланмаган ҳисоб) Adesk операциялари: " + e.getValue()[0] + " та · " + fmtTiyin(e.getValue()[1]) + " сўм",
                     "Операцияларни MoySklad'га боғланган ҳисобга ўтказинг ёки ҳисобни боғланг", false));
         }
-        // davr boshidan oldingi Adesk operatsiyalari
+        // davr boshidan oldingi Adesk operatsiyalari; MoySklad hujjatini (raqam, summa, sana) takrorlasa — «дубликат» (2026-12-03)
         try {
+            int lookups = 0;
             for (AdTx t : ad.transactions(from.minusDays(PRE_DAYS), from.minusDays(1))) {
                 if (t.planned() || t.date() == null || !t.date().isBefore(from) || moneyIds.contains(t.id())) continue;
-                out.add(new StaffIssue(StaffIssue.AD_BEFORE, null, null, "Adesk #" + t.id(), t.date(),
-                        "Adesk операцияси давр бошидан (" + from.format(DF) + ") олдин · " + fmtTiyin(Math.abs(t.signedTiyin())) + " сўм",
-                        "Санасини текширинг ёки ўчиринг", false));
+                String what = "Adesk операцияси давр бошидан (" + from.format(DF) + ") олдин · " + fmtTiyin(Math.abs(t.signedTiyin())) + " сўм";
+                String todo = "Санасини текширинг ёки ўчиринг";
+                Optional<MsMoneyDoc> twin = lookups++ < 10 ? AdeskDiffService.preStartTwin(msr, t) : Optional.empty();
+                if (twin.isPresent()) {
+                    MsMoneyDoc d = twin.get();
+                    what += " — дубликат: MoySklad " + AdeskSyncService.ruName(d.entity()) + " №" + d.number() + " (" + d.date().format(DF)
+                            + ") " + from.format(DF) + " бошланғич қолдиғида бор, Adesk'да икки марта ҳисобланган";
+                    todo = "Adesk'да ўчиринг (adesk_fix_preview: remove_adesk_record #" + t.id() + ")";
+                }
+                out.add(new StaffIssue(StaffIssue.AD_BEFORE, null, null, "Adesk #" + t.id(), t.date(), what, todo, false));
             }
         } catch (AdeskHttp.AdeskException e) {
             if (e.fatal) throw e;   // davr oldidagi ro'yxat o'qilmadi — keyingi kuni

@@ -279,6 +279,40 @@ public class AdeskMsReader {
         return out;
     }
 
+    /**
+     * 2026-12-03 (7-band): davr boshidan oldinga ko'chirilgan (moment &lt; start) va updatedFrom dan keyin o'zgargan pul hujjatlari —
+     * inkremental yurish ularni Adesk'dan oladi (avval faqat kunlik to'liq yurishda). 403 bo'lgan tur o'tkazib yuboriladi.
+     */
+    public List<MsMoneyDoc> moneyMovedBefore(LocalDate start, LocalDateTime updatedFrom, Map<String, String> currencies) {
+        List<MsMoneyDoc> out = new ArrayList<>();
+        String base = currencies == null ? "" : currencies.getOrDefault("BASE", "");
+        for (String e : MONEY_ENTITIES) {
+            try {
+                for (JsonNode r : ms.listAll("entity/" + e + "?limit=1000&filter=" + enc(movedFilter(start, updatedFrom)), 20))
+                    out.add(toMoney(r, e, currencies == null ? Map.of() : currencies, base, start));
+            } catch (uz.kassa.service.moysklad.MsAuthException ex) {
+                if (!ex.forbidden()) throw ex;
+            }
+        }
+        return out;
+    }
+
+    /** 2026-12-03 (7-band): davr boshidan oldinga ko'chirilgan va updatedFrom dan keyin o'zgargan tovar hujjatlari id'lari. */
+    public List<String> goodsMovedBefore(String entity, LocalDate start, LocalDateTime updatedFrom) {
+        List<String> out = new ArrayList<>();
+        try {
+            for (JsonNode r : ms.listAll("entity/" + entity + "?limit=1000&filter=" + enc(movedFilter(start, updatedFrom)), 20))
+                out.add(r.path("id").asText());
+        } catch (uz.kassa.service.moysklad.MsAuthException ex) {
+            if (!ex.forbidden()) throw ex;
+        }
+        return out;
+    }
+
+    private String movedFilter(LocalDate start, LocalDateTime updatedFrom) {
+        return "moment<" + ms.filterTime(start.atStartOfDay()) + ";updated>=" + ms.filterTime(updatedFrom);
+    }
+
     /** Bitta tur pul hujjatlari (masalan 403 dan keyin orqada qolgan tur o'z kursoridan o'qilganda). */
     public List<MsMoneyDoc> moneyDocs(String entity, LocalDate from, LocalDate to, LocalDateTime updatedFrom, Map<String, String> currencies) {
         List<MsMoneyDoc> out = new ArrayList<>();
@@ -321,7 +355,7 @@ public class AdeskMsReader {
     /** 🤖 Bitta tovar hujjati (pozitsiyalari bilan) id bo'yicha; korzinadagi — applicable=false. */
     public Optional<MsGoodsDoc> goodsDoc(String entity, String id) {
         JsonNode r = fetchOne("entity/" + entity + "/" + id + "?expand=positions,state");
-        return r == null ? Optional.empty() : Optional.of(toGoods(r, entity, null, null));
+        return r == null ? Optional.empty() : Optional.of(toGoods(r, entity, null, null, true));
     }
 
     /** Hujjat havolasi: raqam bo'yicha qidiruvda (raqam takrorlanishi mumkin: 14729, FK-1-321, 16044 2025/2026). */
@@ -375,13 +409,13 @@ public class AdeskMsReader {
         List<MsGoodsDoc> out = new ArrayList<>();
         Map<String, String>[] cache = new Map[1];
         for (JsonNode r : ms.listAll("entity/" + entity + "?limit=100&expand=positions,state&filter=" + enc(period(from, to, updatedFrom)), 2000))
-            out.add(toGoods(r, entity, from, cache));
+            out.add(toGoods(r, entity, from, cache, true));
         return out;
     }
 
     /** Tovar hujjati JSON → MsGoodsDoc. cache — valyutalar (bir marta o'qiladi); null — shu chaqiruvning o'zida o'qiladi. */
     @SuppressWarnings("unchecked")
-    private MsGoodsDoc toGoods(JsonNode r, String entity, LocalDate fallback, Map<String, String>[] cache) {
+    private MsGoodsDoc toGoods(JsonNode r, String entity, LocalDate fallback, Map<String, String>[] cache, boolean withPositions) {
         if (cache == null) cache = new Map[1];
         // valyuta: pul hujjatlaridagidek hujjatning o'z kursi bilan asosiy valyutaga (so'm) o'giriladi
         String cur = ms.idOf(r.path("rate").path("currency"));
@@ -396,7 +430,8 @@ public class AdeskMsReader {
         JsonNode pos = r.path("positions");
         List<JsonNode> rows = new ArrayList<>();
         pos.path("rows").forEach(rows::add);
-        if (pos.path("meta").path("size").asInt(rows.size()) > rows.size())   // 1000+ pozitsiya — alohida o'qiladi
+        // 2026-12-03: yengil o'qish (faqat summa) pozitsiyalarni alohida so'ramaydi — N+1 (3 oyda ~6 000 so'rov) solishtirishni to'xtatardi
+        if (withPositions && pos.path("meta").path("size").asInt(rows.size()) > rows.size())   // 1000+ pozitsiya — alohida o'qiladi
             rows = ms.listAll("entity/" + entity + "/" + r.path("id").asText() + "/positions?limit=1000", 20);
         List<MsPos> ps = new ArrayList<>();
         for (JsonNode p : rows) {
@@ -420,7 +455,7 @@ public class AdeskMsReader {
         List<MsGoodsDoc> out = new ArrayList<>();
         Map<String, String>[] cache = new Map[1];
         for (JsonNode r : ms.listAll("entity/" + entity + "?limit=1000&filter=" + enc(period(from, to, null)), 400))
-            out.add(toGoods(r, entity, from, cache));
+            out.add(toGoods(r, entity, from, cache, false));
         return out;
     }
 

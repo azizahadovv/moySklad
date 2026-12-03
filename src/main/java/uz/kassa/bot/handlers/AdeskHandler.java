@@ -349,7 +349,8 @@ public class AdeskHandler {
                     + " «Начальный остаток» (jami) ni kiriting.\nBog'langan hisoblar jami (shu ekranda): <b>" + sum(rowsTotal()) + "</b>\n"
                     + "Teng bo'lsagina muzlatiladi.\n\nJamini kiriting:";
             case "zadj" -> "📝 <b>Ma'lum korrektirovka</b> — o'sha sana va MoySklad raqami bilan yoziladi. Chiqim — minus bilan.\n"
-                    + "Shakli: «raqam = sana № summa». Masalan:\n<code>2 = 31.10.2026 00009 -54 580 521</code>\n\nYuboring:";
+                    + "Shakli: «raqam = sana № summa». Masalan:\n<code>2 = 31.10.2026 00009 -54 580 521</code>\n"
+                    + "MoySklad'da summasi o'zgargan bo'lsa — yangi summa bilan qayta yuboring; o'chirilgan bo'lsa — summa <code>0</code>.\n\nYuboring:";
             default -> null;
         };
         if (prompt == null) { menu(s, chatId, msgId); return; }
@@ -786,7 +787,10 @@ public class AdeskHandler {
                 AdeskOpeningService.KnownAdj k = opening.parseAdjustment(t, opening.rows());
                 opening.addKnown(k);
                 audit.log(u.getId(), "ADESK_MUZLATISH", "settings", null, "korrektirovka: " + k.accountKey() + " " + k.date() + " №" + k.number() + " " + k.signedTiyin());
-                sender.send(chatId, "✅ Korrektirovka yozib qo'yildi — muzlatilgandan keyingi to'liq sinxron uni shu sana va raqam bilan Adesk'ka yozadi.");
+                sender.send(chatId, k.signedTiyin() == 0
+                        ? "✅ Korrektirovka ro'yxatdan olib tashlandi — keyingi to'liq sinxron Adesk'dagi yozuvni ham o'chiradi (MoySklad qoldig'i tasdiqlasa)."
+                        : "✅ Korrektirovka yozib qo'yildi — muzlatilgandan keyingi to'liq sinxron uni shu sana va raqam bilan Adesk'ka yozadi "
+                        + "(yozilgan bo'lsa — yangilaydi).");
             }
         } catch (IllegalArgumentException e) {
             sender.send(chatId, "⚠️ " + esc(String.valueOf(e.getMessage())) + ". Qaytadan yuboring yoki «-».");

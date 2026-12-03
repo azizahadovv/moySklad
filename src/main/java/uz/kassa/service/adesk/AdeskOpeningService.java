@@ -98,8 +98,7 @@ public class AdeskOpeningService {
         if (p.length < 3) throw new IllegalArgumentException("sana, raqam va summa kerak: «31.10.2026 00009 -54 580 521»");
         LocalDate d;
         try { d = LocalDate.parse(p[0], RU); } catch (Exception e) { throw new IllegalArgumentException("sana dd.MM.yyyy bo'lsin"); }
-        long t = tiyin(p[2]);
-        if (t == 0) throw new IllegalArgumentException("summa nol");
+        long t = tiyin(p[2]);   // 2026-12-03: 0 — MoySklad'da o'chirilgan/проведён emas: ro'yxatdan olib tashlanadi (addKnown)
         return new KnownAdj(r.accountKey(), d, p[1].replace("№", "").trim(), t);
     }
 
@@ -113,11 +112,14 @@ public class AdeskOpeningService {
 
     public void clearDraft() { cfg.set(AdeskConfig.OPENING_DRAFT, ""); }
 
-    /** Ma'lum korrektirovka qo'shiladi (o'sha hisob va sana bo'lsa — almashtiriladi). */
+    /**
+     * Ma'lum korrektirovka qo'shiladi (o'sha hisob va sana bo'lsa — almashtiriladi). Summa 0 — ro'yxatdan olib tashlanadi: keyingi to'liq
+     * sinxron Adesk'dagi yozuvni ham o'chiradi (MoySklad qoldig'i tasdiqlasa).
+     */
     public void addKnown(KnownAdj k) {
         List<KnownAdj> all = new ArrayList<>(known());
         all.removeIf(x -> x.key().equals(k.key()));
-        all.add(k);
+        if (k.signedTiyin() != 0) all.add(k);
         StringJoiner sj = new StringJoiner(";");
         for (KnownAdj x : all) sj.add(x.accountKey() + "|" + x.date() + "|" + x.number() + "|" + x.signedTiyin());
         cfg.set(AdeskConfig.KNOWN_ADJ, sj.toString());

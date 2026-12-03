@@ -140,6 +140,81 @@ class AdeskCustomerReturnTest {
         assertTrue(text.contains("✅") && text.contains("−500") && text.contains("o'chirildi"), text);
     }
 
+    /** Sinov uchun bitta xaridor qaytarishi (sr-1, 500 so'm) va 001 firma bog'lanishi. */
+    void returnDocFixture() {
+        db.put("sr-1", AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("sr-1").msType("salesreturn").adeskId(4000L).hash("eski-in")
+                .status(AdeskLink.OK).build());
+        when(msr.goodsDoc("salesreturn", "sr-1")).thenReturn(Optional.of(new MsGoodsDoc("sr-1", "salesreturn", "00007", DAY, 500_00, ORG, "cp-1",
+                "counterparty", "", true, List.of(new MsPos("p-1", "product", 2, 250_00)))));
+        when(msr.orgs()).thenReturn(List.of(new MsOrg(ORG, "001 NSB", "", "", "001 NSB")));
+        db.put("ORG|" + ORG, AdeskLink.builder().kind(AdeskLink.ORG).msKey(ORG).adeskId(1L).status(AdeskLink.OK).build());
+    }
+
+    /** 2026-12-03: qayta o'qish boshqa turdagi xato bersa ham («ro'yxat to'liq o'qilmadi») sinov yozuvi o'chiriladi — Adesk'da qolmaydi. */
+    @Test
+    void returnTestRemovesRecordEvenWhenReadBackFails() {
+        returnDocFixture();
+        when(ad.createCommitment(anyMap())).thenReturn(4300L, 4301L);
+        when(ad.commitments(any(), any())).thenThrow(new IllegalStateException("Adesk ro'yxati (commitments) to'liq o'qilmadi: 1 / 9"));
+        AdeskRun r = new AdeskRun(false, LocalDateTime.of(2026, 12, 3, 10, 0), new AtomicBoolean(false));
+
+        String text = svc.testReturnVariants(r, "sr-1");
+
+        verify(ad).removeCommitment(4300L);
+        verify(ad).removeCommitment(4301L);
+        assertTrue(text.contains("o'chirildi"), text);
+        assertEquals(4000L, db.get("sr-1").getAdeskId(), "bog'lanish o'zgarmadi");
+    }
+
+    /** Fatal xato (⏹ / token) qayta o'qishda — avval o'chirishga urinadi; o'chmasa xabarda yozuv raqami bo'ladi (qo'lda o'chirish uchun). */
+    @Test
+    void returnTestTriesRemovalAndNamesLeftoverOnFatalError() {
+        returnDocFixture();
+        when(ad.createCommitment(anyMap())).thenReturn(4300L);
+        when(ad.commitments(any(), any())).thenThrow(new AdeskHttp.AdeskException(0, 0, "to'xtatildi", true));
+        doThrow(new AdeskHttp.AdeskException(0, 0, "to'xtatildi", true)).when(ad).removeCommitment(4300L);
+        AdeskRun r = new AdeskRun(false, LocalDateTime.of(2026, 12, 3, 10, 0), new AtomicBoolean(false));
+
+        AdeskHttp.AdeskException e = assertThrows(AdeskHttp.AdeskException.class, () -> svc.testReturnVariants(r, "sr-1"));
+
+        verify(ad).removeCommitment(4300L);
+        assertTrue(e.fatal);
+        assertTrue(e.getMessage().contains("#4300"), e.getMessage());
+        verify(ad, times(1)).createCommitment(anyMap());
+    }
+
+    /** 2026-12-03: proyektlar ro'yxati o'qilmasa — sinov yozuvi umuman yaratilmaydi (proyektsiz «out» Выручка'ni buzmasin). */
+    @Test
+    void returnTestStopsWhenProjectListFails() {
+        returnDocFixture();
+        when(cfg.project()).thenReturn("Asosiy");
+        when(ad.projects()).thenThrow(new AdeskHttp.AdeskException(503, 0, "HTTP 503", false));
+        AdeskRun r = new AdeskRun(false, LocalDateTime.of(2026, 12, 3, 10, 0), new AtomicBoolean(false));
+
+        assertThrows(AdeskHttp.AdeskException.class, () -> svc.testReturnVariants(r, "sr-1"));
+
+        verify(ad, never()).createCommitment(anyMap());
+    }
+
+    /** Eski xatti-harakat saqlanadi: ro'yxat o'qildi, lekin bunday nomli proyekt yo'q — eslatma va proyektsiz. */
+    @SuppressWarnings("unchecked")
+    @Test
+    void missingProjectNameStillWritesWithoutProject() {
+        returnDocFixture();
+        when(cfg.project()).thenReturn("Asosiy");
+        when(ad.projects()).thenReturn(List.of(new AdProject(5L, "Boshqa")));
+        when(ad.createCommitment(anyMap())).thenReturn(4300L, 4301L);
+        AdeskRun r = new AdeskRun(false, LocalDateTime.of(2026, 12, 3, 10, 0), new AtomicBoolean(false));
+
+        svc.testReturnVariants(r, "sr-1");
+
+        assertNull(r.projectId);
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("proyekti topilmadi")), r.notes.toString());
+        ArgumentCaptor<Map<String, String>> cap = ArgumentCaptor.forClass(Map.class);
+        verify(ad, times(2)).createCommitment(cap.capture());
+        assertTrue(cap.getAllValues().stream().noneMatch(p -> p.containsKey("project")));
+    }
+
     @Test
     void returnTestRefusesOtherDocuments() {
         when(msr.goodsDoc("demand", "d-1")).thenReturn(Optional.of(new MsGoodsDoc("d-1", "demand", "1", DAY, 100, ORG, "cp-1", "counterparty", "",

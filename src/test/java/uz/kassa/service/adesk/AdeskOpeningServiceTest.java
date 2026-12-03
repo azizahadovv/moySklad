@@ -74,6 +74,15 @@ class AdeskOpeningServiceTest {
         assertEquals(List.of(k), AdeskOpeningService.parseKnown(store.get(AdeskConfig.KNOWN_ADJ)));
     }
 
+    /** 2026-12-03 (1-band): summa 0 — MoySklad'da o'chirilgan korrektirovka ro'yxatdan chiqadi (sinxron Adesk'dagisini ham oladi). */
+    @Test
+    void zeroAmountRemovesAKnownCorrection() {
+        List<AdeskOpeningService.Row> rows = svc.rows();
+        svc.addKnown(svc.parseAdjustment("2 = 31.10.2026 00009 -54 580 521", rows));
+        svc.addKnown(svc.parseAdjustment("2 = 31.10.2026 00009 0", rows));
+        assertEquals(List.of(), AdeskOpeningService.parseKnown(store.get(AdeskConfig.KNOWN_ADJ)));
+    }
+
     @Test
     void freezeWritesDraftValuesAndFlag() {
         List<AdeskOpeningService.Row> rows = svc.rows();

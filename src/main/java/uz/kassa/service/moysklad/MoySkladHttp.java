@@ -31,7 +31,10 @@ public class MoySkladHttp {
     private final AppProps props;
     private final uz.kassa.service.SettingsService settings;
     final ObjectMapper om = new ObjectMapper();
-    final HttpClient http = HttpClient.newHttpClient();
+    /** 2026-12-03: timeout'siz edi — bitta osilgan so'rov 🤖 solishtirish fon ishini va darvozadagi joyni abadiy band qilardi. */
+    final HttpClient http = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(20)).build();
+    /** Bitta so'rov javobini kutish chegarasi (katta hisobotlar ham shunga sig'adi). */
+    static final java.time.Duration REQUEST_TIMEOUT = java.time.Duration.ofSeconds(120);
 
     /** Joriy token keshi (settings o'zgarganda null qilinadi). */
     private volatile String cachedToken = null;
@@ -103,8 +106,9 @@ public class MoySkladHttp {
                     .header("Authorization", "Bearer " + token)
                     .header("Accept", "application/json;charset=utf-8")
                     .header("Accept-Encoding", "gzip")
+                    .timeout(REQUEST_TIMEOUT)
                     .GET().build();
-            HttpResponse<byte[]> resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = exchange(req, true, "entity/currency");   // 2026-12-03: darvoza orqali
             return resp.statusCode() == 200;
         } catch (Exception e) {
             return false;
@@ -216,8 +220,10 @@ public class MoySkladHttp {
      * Click hisobot) bir vaqtda so'rov yuborib 429 «bo'roni»ga tushardi — bitta 429 dan keyin qolgan hamma
      * ish ham 429 olar, ombor sinxroni to'xtab qolardi. Endi BARCHA so'rovlar shu darvozadan o'tadi:
      * oynada 36 tadan ko'p emas, 4 paralleldan ko'p emas; 429 kelsa X-Lognex-Retry-After qadar hamma
-     * kutadi va so'rov 2 martagacha qaytariladi. */
-    private static final int WINDOW_MS = 3000, WINDOW_MAX = 36, PARALLEL = 4, RETRY_429 = 2, RETRY_5XX = 3;
+     * kutadi va so'rov qaytariladi.
+     * 2026-12-03: 429 uchun alohida hisoblagich (5 marta) — avval 5xx/tarmoq urinishlari bilan bitta edi va 429 butunlay
+     * chaqiruvchiga (🤖 adesk_document) chiqib ketardi. */
+    private static final int WINDOW_MS = 3000, WINDOW_MAX = 36, PARALLEL = 4, RETRY_429 = 5, RETRY_5XX = 3;
     private final java.util.ArrayDeque<Long> stamps = new java.util.ArrayDeque<>();
     private final java.util.concurrent.Semaphore parallel = new java.util.concurrent.Semaphore(PARALLEL, true);
     /** 429 dan keyin shu vaqtgacha (epoch ms) hech kim so'ramaydi. */
@@ -238,12 +244,68 @@ public class MoySkladHttp {
         }
     }
 
-    /** 429 javobidan kutish vaqti (ms): X-Lognex-Retry-After, bo'lmasa 1500; 500…5000 oralig'ida. */
-    private static long retryAfterMs(HttpResponse<?> resp) {
+    /**
+     * 429 javobidan kutish vaqti (ms): X-Lognex-Retry-After (ms), bo'lmasa standart Retry-After (soniya), bo'lmasa 1500;
+     * 500…10 000 oralig'ida.
+     */
+    static long retryAfterMs(HttpResponse<?> resp) {
         long v = 1500;
-        try { v = Long.parseLong(resp.headers().firstValue("X-Lognex-Retry-After").orElse("1500").trim()); }
-        catch (NumberFormatException ignored) { }
-        return Math.max(500, Math.min(v, 5000));
+        try {
+            var lognex = resp.headers().firstValue("X-Lognex-Retry-After");
+            var std = resp.headers().firstValue("Retry-After");
+            if (lognex.isPresent()) v = Long.parseLong(lognex.get().trim());
+            else if (std.isPresent()) v = Long.parseLong(std.get().trim()) * 1000;
+        } catch (NumberFormatException ignored) { }
+        return Math.max(500, Math.min(v, 10_000));
+    }
+
+    /** GET so'rovi (joriy token, gzip, timeout) — darvoza va qayta urinishlar orqali; javob xom holda (holati chaqiruvchida). */
+    HttpResponse<byte[]> exchangeGet(String url) throws java.io.IOException, InterruptedException {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .header("Authorization", "Bearer " + currentToken())
+                .header("Accept", "application/json;charset=utf-8")
+                .header("Accept-Encoding", "gzip")
+                .timeout(REQUEST_TIMEOUT)
+                .GET().build();
+        return exchange(req, true, url);
+    }
+
+    /**
+     * Darvoza (oyna + parallel) va qayta urinishlar: tarmoq xatosi (faqat GET, 2 marta), 502/503/504 (faqat GET, 3 marta),
+     * 429 (hamma usul — so'rov bajarilmagan, 5 marta, hamma kutadi). Har turning hisoblagichi alohida.
+     */
+    HttpResponse<byte[]> exchange(HttpRequest req, boolean get, String url) throws java.io.IOException, InterruptedException {
+        HttpResponse<byte[]> resp;
+        int netTry = 0, srvTry = 0, limTry = 0;
+        while (true) {
+            acquireSlot();
+            parallel.acquire();
+            try { resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray()); }
+            catch (java.io.IOException io) {
+                // 2026-10-06: «Connection reset» bir soatlik Adesk yuklashini butunlay to'xtatardi. GET o'qish — takrorlash xavfsiz:
+                // 2 martagacha qayta. POST qaytarilmaydi (yaratish so'rovi serverga yetgan bo'lsa dublikat bo'ladi).
+                if (!get || netTry >= 2) throw io;
+                netTry++;
+                log.info("MoySklad tarmoq xatosi ({}) — qayta {}/2: {}", io.getMessage(), netTry, url);
+                Thread.sleep(1000L * netTry * netTry);
+                continue;
+            }
+            finally { parallel.release(); }
+            // 2026-11-04: MoySklad'ning qisqa 502/503/504 uzilishi butun sinxronni yiqitardi. O'qish qaytariladi; POST/PUT — yo'q (dublikat xavfi)
+            int code = resp.statusCode();
+            if (get && (code == 502 || code == 503 || code == 504) && srvTry < RETRY_5XX) {
+                srvTry++;
+                log.info("MoySklad HTTP {} — qayta {}/{}: {}", code, srvTry, RETRY_5XX, url);
+                Thread.sleep(1500L * srvTry);
+                continue;
+            }
+            if (code != 429) return resp;
+            long ms = retryAfterMs(resp);
+            synchronized (stamps) { pauseUntil = Math.max(pauseUntil, System.currentTimeMillis() + ms); }
+            if (limTry >= RETRY_429) return resp;
+            limTry++;
+            log.info("MoySklad 429 (limit) — {} ms kutib qayta ({}/{}): {}", ms, limTry, RETRY_429, url);
+        }
     }
 
     private JsonNode request(String url, String postBody, boolean nullOn404) {
@@ -257,41 +319,12 @@ public class MoySkladHttp {
             HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url))
                     .header("Authorization", "Bearer " + currentToken())
                     .header("Accept", "application/json;charset=utf-8")
-                    .header("Accept-Encoding", "gzip");
+                    .header("Accept-Encoding", "gzip")
+                    .timeout(REQUEST_TIMEOUT);
             if (get) b.GET();
             else b.header("Content-Type", "application/json")
                   .method(method, HttpRequest.BodyPublishers.ofString(reqBody == null ? "" : reqBody, StandardCharsets.UTF_8));
-            HttpRequest req = b.build();
-            HttpResponse<byte[]> resp;
-            int netTry = 0, srvTry = 0;
-            for (int attempt = 0; ; attempt++) {
-                acquireSlot();
-                parallel.acquire();
-                try { resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray()); }
-                catch (java.io.IOException io) {
-                    // 2026-10-06: «Connection reset» bir soatlik Adesk yuklashini butunlay to'xtatardi. GET o'qish — takrorlash xavfsiz:
-                    // 2 martagacha qayta. POST qaytarilmaydi (yaratish so'rovi serverga yetgan bo'lsa dublikat bo'ladi).
-                    if (!get || netTry >= 2) throw io;
-                    netTry++;
-                    log.info("MoySklad tarmoq xatosi ({}) — qayta {}/2: {}", io.getMessage(), netTry, url);
-                    Thread.sleep(1000L * netTry * netTry);
-                    continue;
-                }
-                finally { parallel.release(); }
-                // 2026-11-04: MoySklad'ning qisqa 502/503/504 uzilishi butun sinxronni yiqitardi. O'qish qaytariladi; POST/PUT — yo'q (dublikat xavfi)
-                int code = resp.statusCode();
-                if (get && (code == 502 || code == 503 || code == 504) && srvTry < RETRY_5XX) {
-                    srvTry++;
-                    log.info("MoySklad HTTP {} — qayta {}/{}: {}", code, srvTry, RETRY_5XX, url);
-                    Thread.sleep(1500L * srvTry);
-                    continue;
-                }
-                if (code != 429) break;
-                long ms = retryAfterMs(resp);
-                synchronized (stamps) { pauseUntil = Math.max(pauseUntil, System.currentTimeMillis() + ms); }
-                if (attempt >= RETRY_429) break;
-                log.info("MoySklad 429 (limit) — {} ms kutib qayta ({}/{}): {}", ms, attempt + 1, RETRY_429, url);
-            }
+            HttpResponse<byte[]> resp = exchange(b.build(), get, url);
             String body = decodeBody(resp);
             if (resp.statusCode() == 401 || resp.statusCode() == 403) {
                 // B1 (E1): null emas — «bo'sh ro'yxat» kursorlarni surib hujjatlarni yo'qotardi (28.11 09:51 dan)

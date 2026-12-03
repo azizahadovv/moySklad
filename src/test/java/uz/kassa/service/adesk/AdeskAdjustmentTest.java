@@ -274,6 +274,79 @@ class AdeskAdjustmentTest {
         assertTrue(sent.isEmpty());
     }
 
+    /* ---------- 2026-12-03 (1-band): MoySklad API'da korrektirovka hujjati yo'q — o'zgarishi 🧊 ro'yxati orqali Adesk yozuviga yetadi ---------- */
+
+    void adeskHasWrittenCorrection() {
+        db.put(AdeskLink.ADJUST + "/msadj:" + CASH + ":2026-10-31", writtenAdj());
+        when(ad.transactions(any(), any())).thenReturn(List.of(new AdTx(9100L, 2, new BigDecimal("54580521.00"), LocalDate.of(2026, 10, 31),
+                501L, 32L, null, "MS Корректировка остатков №00009 · 31.10.2026", false, false, "", "Корректировка остатков", "", null, "Касса", null)));
+    }
+
+    /** MoySklad'da summasi o'zgargan (🧊 da yangilangan) korrektirovka — Adesk'dagi yozuv yangilanadi, yangi «farq» yozuvi yaratilmaydi. */
+    @Test
+    void changedKnownCorrectionUpdatesTheWrittenRecord() {
+        long now = -54_000_000_00L;
+        adeskHasWrittenCorrection();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(CASH + "|2026-10-31|00009|" + now));
+        AdeskRun r = fullRun(OPENING + DOCS + now);
+        svc.adjustments(r);
+        assertTrue(sent.isEmpty(), "yangi yozuv yo'q: " + sent);
+        verify(ad).updateTransactions(argThat(l -> l.size() == 1 && l.get(0).path("id").asLong() == 9100L
+                && "54000000.00".equals(l.get(0).path("amount").asText()) && "outcome".equals(l.get(0).path("type").asText())));
+        assertEquals(now, db.get(AdeskLink.ADJUST + "/msadj:" + CASH + ":2026-10-31").getSumTiyin());
+        assertEquals(1, r.get("adj.updated"));
+    }
+
+    /** Ro'yxatda yangilangan, lekin MoySklad qoldig'i o'zgarmagan — yozuvga tegilmaydi, eslatma. */
+    @Test
+    void changedKnownCorrectionNotSeenInMsIsNotApplied() {
+        adeskHasWrittenCorrection();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(CASH + "|2026-10-31|00009|" + (-54_000_000_00L)));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        svc.adjustments(r);
+        verify(ad, never()).updateTransactions(anyList());
+        assertTrue(sent.isEmpty());
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("00009")), r.notes.toString());
+    }
+
+    /** MoySklad'da o'chirilgan/проведён emas qilingan korrektirovka (🧊 ro'yxatidan olib tashlangan) — Adesk'dagi yozuv ham o'chiriladi. */
+    @Test
+    void removedKnownCorrectionIsDeletedWhenMsNoLongerHasIt() {
+        adeskHasWrittenCorrection();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(""));
+        AdeskRun r = fullRun(OPENING + DOCS);
+        svc.adjustments(r);
+        verify(ad).removeTransactions(List.of(9100L));
+        assertEquals(AdeskLink.DELETED, db.get(AdeskLink.ADJUST + "/msadj:" + CASH + ":2026-10-31").getStatus());
+        assertTrue(sent.isEmpty(), "teskari «farq» yozuvi yaratilmaydi: " + sent);
+    }
+
+    /**
+     * MoySklad'da sanasi o'zgargan korrektirovka: 🧊 da eski sana 0, yangi sana bilan qayta. Qoldiq o'zgarmaydi (farq 0), lekin juftlik
+     * birgalikda farqqa teng — eski yozuv o'chiriladi, yangisi yangi sana bilan yoziladi.
+     */
+    @Test
+    void movedCorrectionDateIsAppliedAsAPair() {
+        adeskHasWrittenCorrection();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(CASH + "|2026-10-30|00009|" + CORR));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        svc.adjustments(r);
+        verify(ad).removeTransactions(List.of(9100L));
+        assertEquals(1, sent.size(), sent.toString());
+        assertEquals("2026-10-30", sent.get(0).path("date").asText());
+        assertEquals("54580521.00", sent.get(0).path("amount").asText());
+    }
+
+    /** Ro'yxatdan olib tashlangan, lekin MoySklad'da hali bor — o'chirilmaydi. */
+    @Test
+    void removedFromListButStillInMsIsKept() {
+        adeskHasWrittenCorrection();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(""));
+        svc.adjustments(fullRun(OPENING + DOCS + CORR));
+        verify(ad, never()).removeTransactions(anyList());
+        assertTrue(sent.isEmpty());
+    }
+
     @Test
     void untouchedCorrectionIsLeftAlone() {
         db.put(AdeskLink.ADJUST + "/msadj:" + CASH + ":2026-10-31", writtenAdj());

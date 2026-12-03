@@ -596,7 +596,11 @@ public class AdeskRunner {
         sb.append(head).append(" · ").append(r.startedAt.format(java.time.format.DateTimeFormatter.ofPattern("dd.MM HH:mm")))
           .append(" · ").append(sec / 60).append(" daq ").append(sec % 60).append(" s\n");
         part(sb, r, "Yuridik shaxslar", "le.created", "yangi", "le.linked", "bog'landi");
-        part(sb, r, "Hisoblar", "acc.created", "yangi", "acc.linked", "bog'landi", "acc.renamed", "nomi o'zgartirildi", "acc.opening", "qoldiq yangilandi");
+        part(sb, r, "Hisoblar", "acc.created", "yangi", "acc.linked", "bog'landi", "acc.renamed", "nomi o'zgartirildi", "acc.opening", "qoldiq yangilandi",
+                "acc.openingDiff", "qoldiq farqi (🧊 kerak)", "acc.openingShift", "qoldiq surildi");
+        // 2026-12-03: korrektirovka hisoblagichlari avval xulosada yo'q edi — o'chirilgan yurish «O'zgarish yo'q» derdi
+        part(sb, r, "Korrektirovka", "adj.created", "yangi", "adj.updated", "yangilandi", "adj.removed", "o'chirildi",
+                "adj.restored", "tiklandi", "adj.fixed", "to'g'rilandi");
         part(sb, r, "Statyalar", "cat.created", "yangi", "cat.linked", "bog'landi");
         part(sb, r, "Kontragentlar", "ct.created", "yangi", "ct.linked", "bog'landi", "ct.updated", "yangilandi", "ct.error", "xato");
         part(sb, r, "Tovar/xizmat", "pr.created", "yangi", "pr.batch", "boshlang'ich partiya", "pr.linked", "bog'landi", "pr.updated", "yangilandi", "pr.error", "xato");

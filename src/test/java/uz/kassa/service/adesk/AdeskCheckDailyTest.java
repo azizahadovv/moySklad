@@ -160,6 +160,32 @@ class AdeskCheckDailyTest {
         assertEquals("02296", nf.number());
     }
 
+    /**
+     * 2026-12-03: davr boshidan oldingi Adesk operatsiyasi MoySklad hujjatini (raqam, summa, sana) takrorlasa — «дубликат»: MS hujjati
+     * 01.09 boshlang'ich qoldig'ida bor, Adesk'da summa ikki marta sanalgan (29.08 «MS Расходный ордер №02046 (қўлда киритилди)», 1,5 mln).
+     */
+    @Test
+    void preStartAdeskOperationDuplicatingMsDocumentIsMarked() {
+        before.add(new AdTx(148434783L, 2, BigDecimal.valueOf(1_500_000_00L, 2), LocalDate.of(2026, 8, 29), 501L, null, null,
+                "Зарплата август MS Расходный ордер №02046 (қўлда киритилди)", false, false, "", "", "", null, "acc"));
+        when(msr.findByNumber("cashout", "02046")).thenReturn(List.of(new AdeskMsReader.MsDocRef("cashout", "m-2046", "02046", LocalDate.of(2026, 8, 29))));
+        when(msr.moneyDoc("cashout", "m-2046")).thenReturn(Optional.of(new MsMoneyDoc("m-2046", "cashout", "02046", LocalDate.of(2026, 8, 29),
+                LocalDate.of(2026, 8, 29).atTime(10, 0), 1_500_000_00L, 1_500_000_00L, "", 1, ORG, CASH, "cp-1", "counterparty", "ei-zp", "", "", true)));
+        AdeskCheckService.Result res = svc.check();
+        StaffIssue b = res.issues().stream().filter(i -> i.type().equals(StaffIssue.AD_BEFORE)).findFirst().orElseThrow(() -> new AssertionError(res.issues()));
+        assertTrue(b.what().contains("дубликат") && b.what().contains("№02046"), b.what());
+        assertTrue(b.todo().contains("remove_adesk_record") && b.todo().contains("148434783"), b.todo());
+    }
+
+    /** 2026-12-03: boshlang'ich qoldiq muzlatilmagan — hisobotda ogohlantirish (korrektirovka unga singib ketgan bo'lishi mumkin). */
+    @Test
+    void unfrozenOpeningIsWarned() {
+        when(cfg.openingFrozen()).thenReturn(false);
+        assertTrue(svc.check().html().contains("музлатилмаган"));
+        when(cfg.openingFrozen()).thenReturn(true);
+        assertFalse(svc.check().html().contains("музлатилмаган"));
+    }
+
     /** Bir to'lov ikki tizimda: MoySklad'da kiritilgan va Adesk'da kiritilib MoySklad'ga yozilgan — summa, sana, hisob, kontragent bir xil. */
     @Test
     void crossOriginDuplicateIsFlagged() {

@@ -40,7 +40,7 @@ public class AdeskMcpTools {
 
     private final AdeskConfig cfg;
     private final AdeskRunner runner;
-    private final AdeskCheckService check;
+    private final AdeskCheckJob checkJob;
     private final AdeskDiffService diff;
     private final AdeskFixService fixes;
     private final AdeskLinkRepo repo;
@@ -49,9 +49,9 @@ public class AdeskMcpTools {
     private final MsAuditReader audit;
     private final ObjectMapper om;
 
-    public AdeskMcpTools(AdeskConfig cfg, AdeskRunner runner, AdeskCheckService check, AdeskDiffService diff, AdeskFixService fixes,
+    public AdeskMcpTools(AdeskConfig cfg, AdeskRunner runner, AdeskCheckJob checkJob, AdeskDiffService diff, AdeskFixService fixes,
                          AdeskLinkRepo repo, AdeskMsReader msr, AdeskClient ad, MsAuditReader audit, ObjectMapper om) {
-        this.cfg = cfg; this.runner = runner; this.check = check; this.diff = diff; this.fixes = fixes; this.repo = repo;
+        this.cfg = cfg; this.runner = runner; this.checkJob = checkJob; this.diff = diff; this.fixes = fixes; this.repo = repo;
         this.msr = msr; this.ad = ad; this.audit = audit; this.om = om;
     }
 
@@ -128,11 +128,29 @@ public class AdeskMcpTools {
     }
 
     @Bean McpTool adeskCheck() {
-        return tool("adesk_check", "Run the bot's own Adesk <-> MoySklad reconciliation (account balances, cash-flow categories, document counts, "
-                + "errors). Slow: 1-3 minutes. For per-document causes use adesk_find_differences instead.", schema(), true, false, (a, p) -> {
-            if (runner.running()) throw new McpToolException("Sinxron yurmoqda: " + runner.status() + " — tugagach qayta urining");
-            AdeskCheckService.Result res = check.check();
+        ObjectNode s = schema("refresh", "boolean", "Start a new check even if a result from the last 10 minutes exists");
+        return tool("adesk_check", "Run the bot's own Adesk <-> MoySklad reconciliation (account balances, cash-flow categories, P&L, document "
+                + "counts, errors). It runs as one background job (1-3 minutes): if preparing=true, call again in 1-2 minutes. The result "
+                + "is kept for 10 minutes; a failed or stuck check returns an error, refresh=true starts a new one. For per-document causes "
+                + "use adesk_find_differences instead.", s, true, false, (a, p) -> {
+            // 2026-12-03: avval so'rov ichida 1–3 daqiqa yurardi — claude.ai «502 Bad Gateway»
+            AdeskCheckJob.Outcome o;
+            try { o = checkJob.get(a.path("refresh").asBoolean(false)); }
+            catch (IllegalStateException e) { throw new McpToolException(e.getMessage()); }
             ObjectNode r = om.createObjectNode();
+            r.put("preparing", o.result() == null);
+            if (o.state() != null) {
+                ObjectNode jo = r.putObject("job");
+                jo.put("running", o.state().running())
+                        .put("startedAt", o.state().startedAt() == null ? "" : o.state().startedAt().toString())
+                        .put("finishedAt", o.state().finishedAt() == null ? "" : o.state().finishedAt().toString());
+            }
+            if (o.result() == null) {
+                r.put("summary", "Tekshiruv fonda yurmoqda — 1–2 daqiqadan keyin qayta so'rang");
+                return r;
+            }
+            AdeskCheckService.Result res = o.result();
+            r.put("builtAt", o.builtAt() == null ? "" : o.builtAt().toString());
             r.put("equal", res.equal());
             r.put("summary", res.shortLine());
             r.put("report", res.html().replaceAll("<[^>]+>", ""));
@@ -147,8 +165,10 @@ public class AdeskMcpTools {
                 "refresh", "boolean", "Recompute even if a fresh (<10 min) result is cached");
         return tool("adesk_find_differences", "Document-level comparison of MoySklad and Adesk for a period: documents missing on either side, "
                 + "amount/date mismatches, duplicates. Every difference has a cause (in Uzbek), evidence (who/when from the MoySklad audit) and a "
-                + "suggested fixAction with a ready fixTarget for adesk_fix_preview. Periods over 31 days are computed in the background: if "
-                + "preparing=true, call again in 2-4 minutes.", s, true, false, (a, p) -> {
+                + "suggested fixAction with a ready fixTarget for adesk_fix_preview. Periods up to 31 days are computed within the request. "
+                + "Longer periods run as one background job at a time: if preparing=true, see `job` (period, stage, startedAt) and call again "
+                + "in 2-4 minutes. A failed or stuck job returns an error instead of staying preparing; refresh=true starts it again.",
+                s, true, false, (a, p) -> {
             LocalDate to = date(a, "to", cfg.today());
             LocalDate from = date(a, "from", to.minusDays(30));
             // sinxron davri bilan chegaralanadi: davrdan tashqaridagi hujjat Adesk'ka ataylab o'tmaydi — «farq» emas
@@ -170,7 +190,20 @@ public class AdeskMcpTools {
             list.stream().limit(MAX_ROWS).forEach(d -> arr.add(diffJson(d)));
             Map<String, Long> byKind = new TreeMap<>();
             rep.diffs().forEach(d -> byKind.merge(d.kind().name(), 1L, Long::sum));
-            r.put("summary", rep.preparing() && rep.builtAt() == null ? "Katta davr — fonda hisoblanmoqda, 2–4 daqiqadan keyin qayta so'rang"
+            AdeskDiffService.JobState js = diff.job();
+            // job — faqat «tayyorlanmoqda» yoki shu davr bo'lsa (boshqa davrning eski xatosi shu so'rovniki bo'lib ko'rinmasin)
+            if (js != null && (rep.preparing() || (js.from().equals(rep.from()) && js.to().equals(rep.to())))) {
+                ObjectNode jo = r.putObject("job");
+                jo.put("from", fmt(js.from())).put("to", fmt(js.to())).put("running", js.running()).put("stage", nz(js.stage()))
+                        .put("startedAt", js.startedAt() == null ? "" : js.startedAt().toString())
+                        .put("finishedAt", js.finishedAt() == null ? "" : js.finishedAt().toString())
+                        .put("error", nz(js.error()));
+            }
+            boolean other = js != null && js.running() && !(js.from().equals(rep.from()) && js.to().equals(rep.to()));
+            r.put("summary", rep.preparing() && other ? "Boshqa davr (" + fmt(js.from()) + " – " + fmt(js.to()) + ") hisoblanmoqda, bosqich: "
+                    + nz(js.stage()) + " — tugagach qayta so'rang"
+                    : rep.preparing() && rep.builtAt() == null ? "Katta davr — fonda hisoblanmoqda" + (js != null ? " (bosqich: " + nz(js.stage()) + ")" : "")
+                    + ", 2–4 daqiqadan keyin qayta so'rang"
                     : rep.diffs().size() + " ta farq " + byKind + "; MoySklad'da " + rep.msDocs() + " ta hujjat, " + rep.matched() + " tasi Adesk'da bor"
                     + (list.size() > MAX_ROWS ? "; ro'yxatda birinchi " + MAX_ROWS + " tasi" : ""));
             return r;

@@ -220,6 +220,134 @@ class AdeskDiffServiceTest {
         verify(ad, times(1)).transactions(from, TO);   // qayta so'rov ikkinchi parallel hisobni boshlamaydi
     }
 
+    /**
+     * 2026-12-03: davr boshidan so'ralganda — davrdan oldingi Adesk operatsiyasi MoySklad hujjatini (raqam, summa, sana) takrorlasa
+     * DUPLICATE farq va o'chirish taklifi (adesk_fix_preview remove_adesk_record). MS hujjati boshlang'ich qoldiqda allaqachon bor.
+     */
+    @Test
+    void preStartDuplicateOfMsDocumentIsOfferedForRemoval() {
+        when(cfg.start()).thenReturn(FROM);
+        LocalDate d = FROM.minusDays(2);
+        when(ad.transactions(FROM.minusDays(366), FROM.minusDays(1))).thenReturn(List.of(
+                tx(148434783L, 2, "1500000.00", d, 501, "Зарплата август MS Расходный ордер №02046 (қўлда киритилди)", false)));
+        when(msr.findByNumber("cashout", "02046")).thenReturn(List.of(new AdeskMsReader.MsDocRef("cashout", "m-2046", "02046", d)));
+        when(msr.moneyDoc("cashout", "m-2046")).thenReturn(Optional.of(md("m-2046", "cashout", "02046", d, 1_500_000_00L, "counterparty", "")));
+
+        DiffReport r = svc.compute(FROM, TO);
+
+        Diff x = only(r);
+        assertEquals(DiffKind.DUPLICATE, x.kind());
+        assertEquals("02046", x.msNumber());
+        assertEquals(List.of(148434783L), x.adeskIds());
+        assertEquals("remove_adesk_record", x.fixAction());
+        assertEquals(148434783L, x.fixTarget().path("transactions").get(0).asLong());
+        assertTrue(x.cause().contains("boshlang'ich qoldig'ida") && x.cause().contains("ikki marta"), x.cause());
+    }
+
+    /** Summasi mos kelmasa — dublikat emas (taklif yo'q). */
+    @Test
+    void preStartOperationWithDifferentAmountIsNotADuplicate() {
+        when(cfg.start()).thenReturn(FROM);
+        LocalDate d = FROM.minusDays(2);
+        when(ad.transactions(FROM.minusDays(366), FROM.minusDays(1))).thenReturn(List.of(
+                tx(148434783L, 2, "1400000.00", d, 501, "MS Расходный ордер №02046", false)));
+        when(msr.findByNumber("cashout", "02046")).thenReturn(List.of(new AdeskMsReader.MsDocRef("cashout", "m-2046", "02046", d)));
+        when(msr.moneyDoc("cashout", "m-2046")).thenReturn(Optional.of(md("m-2046", "cashout", "02046", d, 1_500_000_00L, "counterparty", "")));
+        assertEquals(List.of(), svc.compute(FROM, TO).diffs());
+    }
+
+    /* ---------- 2026-12-03: fon ishi — kesh, xato, osilish (production'da 40+ daqiqa «tayyorlanmoqda» edi) ---------- */
+
+    static final LocalDate S_FROM = LocalDate.of(2026, 11, 1), S_TO = LocalDate.of(2026, 11, 3);
+
+    /** ≤31 kun — so'rovning o'zida hisoblanadi («tayyorlanmoqda» qaytmaydi). */
+    @Test
+    void shortPeriodIsComputedWithinTheRequest() {
+        svc.waitMs = 0;
+        DiffReport r = svc.cachedOrRefresh(S_FROM, S_TO, false);
+        assertFalse(r.preparing());
+        assertNotNull(r.builtAt());
+    }
+
+    /** Fon ishi yiqilsa — keyingi so'rov xatoni oladi (avval xato keyingi so'rovda o'chib, javob abadiy «tayyorlanmoqda» edi). */
+    @Test
+    void backgroundFailureIsReportedNotPreparingForever() throws Exception {
+        when(ad.transactions(FROM, TO)).thenAnswer(inv -> { Thread.sleep(200); throw new IllegalStateException("Adesk ro'yxati (transactions) to'liq o'qilmadi: 5 / 9"); });
+        svc.waitMs = 0;
+        assertTrue(svc.cachedOrRefresh(FROM, TO, false).preparing());
+        svc.awaitBackground();
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> svc.cachedOrRefresh(FROM, TO, false));
+        assertTrue(e.getMessage().contains("to'liq o'qilmadi"), e.getMessage());
+        assertTrue(svc.job().error().contains("to'liq o'qilmadi"), String.valueOf(svc.job()));
+    }
+
+    /**
+     * Osilgan fon ishi maxRun dan keyin bekor qilinadi va shu davrni so'ragan odam XATO oladi (jimgina qayta boshlanmaydi — aks holda
+     * sekin ish har so'rovda qayta boshlanib, yana abadiy «tayyorlanmoqda» bo'lardi). refresh=true yangisini boshlaydi.
+     */
+    @Test
+    void stuckRunIsCancelledAfterMaxRuntime() throws Exception {
+        java.util.concurrent.CountDownLatch never = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        when(ad.transactions(FROM, TO)).thenAnswer(inv -> { if (calls.getAndIncrement() == 0) never.await(); return txs; });
+        try {
+            svc.waitMs = 0;
+            svc.maxRun = java.time.Duration.ofMillis(100);
+            assertTrue(svc.cachedOrRefresh(FROM, TO, false).preparing());
+            Thread.sleep(300);
+            IllegalStateException e = assertThrows(IllegalStateException.class, () -> svc.cachedOrRefresh(FROM, TO, false));
+            assertTrue(e.getMessage().contains("vaqt tugadi"), e.getMessage());
+            assertEquals(1, calls.get(), "o'zi qayta boshlanmadi");
+            svc.cachedOrRefresh(FROM, TO, true);   // qo'lda qayta
+            for (int i = 0; i < 60 && calls.get() < 2; i++) Thread.sleep(50);
+            assertEquals(2, calls.get(), "refresh yangi hisobni boshladi");
+            svc.awaitBackground();
+            assertFalse(svc.cachedOrRefresh(FROM, TO, false).preparing());
+        } finally { never.countDown(); }
+    }
+
+    /** Qisqa davr: bir vaqtdagi ikkita so'rov bitta hisobni bo'lishadi (mijoz qayta urinsa ikkinchi to'liq hisob boshlanmaydi). */
+    @Test
+    void concurrentShortRequestsShareOneComputation() throws Exception {
+        when(ad.transactions(S_FROM, S_TO)).thenAnswer(inv -> { Thread.sleep(300); return txs; });
+        java.util.concurrent.CompletableFuture<DiffReport> other =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> svc.cachedOrRefresh(S_FROM, S_TO, true));
+        Thread.sleep(50);
+        DiffReport mine = svc.cachedOrRefresh(S_FROM, S_TO, true);
+        assertFalse(mine.preparing());
+        assertFalse(other.get(5, java.util.concurrent.TimeUnit.SECONDS).preparing());
+        verify(ad, times(1)).transactions(S_FROM, S_TO);
+    }
+
+    /** Boshqa davr hisoblanayotganda yangi so'rov kutib qolmaydi — darhol band ekanini va qaysi davr ekanini aytadi. */
+    @Test
+    void otherPeriodDoesNotWaitForTheRunningJob() throws Exception {
+        java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+        when(ad.transactions(FROM, TO)).thenAnswer(inv -> { gate.await(); return txs; });
+        LocalDate bFrom = LocalDate.of(2026, 9, 1), bTo = LocalDate.of(2026, 10, 15);
+        try {
+            svc.waitMs = 0;
+            svc.cachedOrRefresh(FROM, TO, false);
+            svc.waitMs = 3000;
+            long t0 = System.currentTimeMillis();
+            DiffReport r = svc.cachedOrRefresh(bFrom, bTo, false);
+            assertTrue(System.currentTimeMillis() - t0 < 1000, "band — kutmaydi");
+            assertTrue(r.preparing());
+            assertEquals(FROM, svc.job().from(), "qaysi davr hisoblanayotgani ko'rinadi");
+            assertTrue(svc.job().running());
+        } finally { gate.countDown(); }
+    }
+
+    /** Kesh har davr uchun alohida: A, B, A — A qayta hisoblanmaydi (avval bitta katak edi). */
+    @Test
+    void resultsAreCachedPerPeriod() {
+        LocalDate b1 = LocalDate.of(2026, 11, 4), b2 = LocalDate.of(2026, 11, 6);
+        svc.cachedOrRefresh(S_FROM, S_TO, false);
+        svc.cachedOrRefresh(b1, b2, false);
+        svc.cachedOrRefresh(S_FROM, S_TO, false);
+        verify(ad, times(1)).transactions(S_FROM, S_TO);
+    }
+
     /** I7: 🚫 uzilgan hisobdagi hujjat farq emas (sinxron uni ataylab yubormaydi). */
     @Test
     void offAccountDocsAreNotDiffs() {

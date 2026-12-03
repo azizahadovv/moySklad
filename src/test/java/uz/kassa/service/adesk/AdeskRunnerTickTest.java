@@ -40,6 +40,21 @@ class AdeskRunnerTickTest {
                 mock(ExcelReportService.class), mock(AdeskCleanupService.class));
     }
 
+    /** 2026-12-03: korrektirovka va boshlang'ich qoldiq hisoblagichlari xulosada ko'rinadi («O'zgarish yo'q» demaydi). */
+    @Test
+    void summaryShowsCorrectionAndOpeningCounters() {
+        AdeskRun r = new AdeskRun(true, java.time.LocalDateTime.now(ZoneId.of("Asia/Tashkent")), new java.util.concurrent.atomic.AtomicBoolean(false));
+        r.stage = "tugadi";
+        r.inc("adj.removed");
+        r.inc("adj.updated");
+        r.inc("acc.openingDiff");
+        r.inc("acc.openingShift");
+        String s = runner.summary(r);
+        org.junit.jupiter.api.Assertions.assertFalse(s.contains("O'zgarish yo'q"), s);
+        org.junit.jupiter.api.Assertions.assertTrue(s.contains("Korrektirovka") && s.contains("1 o'chirildi") && s.contains("1 yangilandi"), s);
+        org.junit.jupiter.api.Assertions.assertTrue(s.contains("qoldiq farqi") && s.contains("qoldiq surildi"), s);
+    }
+
     @Test
     void otherMachineDoesNothing() {
         when(cfg.hostGuard()).thenReturn("Bu nusxa Adesk'ni boshqarmaydi: ADESK_HOST=nsb-prod, bu mashina — docker-desktop.");
