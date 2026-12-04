@@ -109,6 +109,13 @@ public class AdeskHandler {
             // B4: «🧊 Muzlatish» — boshlang'ich qoldiq
             case "adz" -> freezeScreen(chatId, msgId);
             case "adzy" -> askValue(s, "ztot", chatId, msgId);   // avval MoySklad 01.09 «Начальный остаток» jami bilan tekshiruv
+            // 2026-12-04: 🤖 avtomat 📝 — o'chiq → sinov → yoqiq → o'chiq
+            case "adza" -> {
+                String next = switch (cfg.autoAdj() == null ? "off" : cfg.autoAdj()) { case "off" -> "preview"; case "preview" -> "on"; default -> "off"; };
+                cfg.setAutoAdj(next);
+                audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "autoAdj=" + next);
+                freezeScreen(chatId, msgId);
+            }
             // B5: «🏷 Statyalar jadvali» — adk:<sahifa>, adke:<msId>.<sahifa>[.<tanlov sahifasi>], adks:<msId>.<Adesk id>
             case "adk", "adke", "adks" -> {
                 if (!cfg.hasToken()) { sender.send(chatId, "❗️ Avval Adesk tokenini kiriting: 🔑 Token."); return true; }
@@ -825,10 +832,17 @@ public class AdeskHandler {
                 sb.append("• ").append(esc(names.getOrDefault(k.accountKey(), k.accountKey()))).append(" · ").append(k.date().format(DF))
                   .append(" №").append(esc(k.number())).append(" · ").append(sum(k.signedTiyin())).append("\n");
         }
+        String auto = cfg.autoAdj() == null ? "off" : cfg.autoAdj();
+        if (frozen) sb.append(RULE).append("\n🤖 <b>Avto korrektirovka: ").append(autoLabel(auto)).append("</b>\n<i>").append(switch (auto) {
+            case "on" -> "Yangi korrektirovkaning sanasi va raqamini bot MoySklad'dan o'zi oladi va 📝 ro'yxatiga yozadi.";
+            case "preview" -> "Bot faqat nima qilishini yozib boradi, hech narsani o'zgartirmaydi.";
+            default -> "Korrektirovka bot aniqlagan kun bilan yoziladi; sanasini 📝 orqali o'zingiz kiritasiz.";
+        }).append("</i>\n");
         sb.append("\n<i>MoySklad «Движение денежных средств» hisobotidagi ").append(cfg.start().format(DF))
           .append(" «Начальный остаток» bilan solishtiring.</i>\nAmalni tanlang:");
         List<List<InlineKeyboardButton>> kb = new ArrayList<>();
         kb.add(irow(btn("✏️ Qiymatlar", "a:adv:zop"), btn("📝 Korrektirovka", "a:adv:zadj")));
+        if (frozen) kb.add(irow(btn("🤖 Avto: " + autoLabel(auto), "a:adza")));
         boolean draft = rows.stream().anyMatch(r -> r.draft() != null);   // muzlatilgan holatda ham yangi qiymatni qo'llash mumkin
         if (!frozen) kb.add(irow(btn("✅ Ha, muzlatilsin", "a:adzy")));
         else if (draft) kb.add(irow(btn("✅ Ha, qo'llansin", "a:adzy"), btn("🔓 Bekor qilish", "a:adzx")));
@@ -836,6 +850,10 @@ public class AdeskHandler {
         kb.add(irow(btn("⬅️ Orqaga", "a:adt")));
         if (msgId > 0) sender.edit(chatId, msgId, sb.toString(), inline(kb));
         else sender.send(chatId, sb.toString(), inline(kb));
+    }
+
+    private static String autoLabel(String mode) {
+        return switch (mode) { case "on" -> "yoqiq"; case "preview" -> "sinov"; default -> "o'chiq"; };
     }
 
     /** 🧊 ro'yxatidagi qiymatlar jami (noma'lumlarsiz). */

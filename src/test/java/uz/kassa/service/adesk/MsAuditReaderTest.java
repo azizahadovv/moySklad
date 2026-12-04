@@ -9,6 +9,7 @@ import uz.kassa.service.moysklad.MoySkladClient;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -173,6 +174,80 @@ class MsAuditReaderTest {
         assertTrue(del.diff().contains("\"moment\"") && del.diff().contains("-25147537482"), del.diff());
         assertTrue(create.raw().contains("objectCount"), create.raw());
         assertTrue(create.raw().length() <= 1500);
+    }
+
+    /**
+     * 2026-12-04 jonli: hodisaning additionalInfo'si «от <Moskva vaqti> <summa> сум» — hodisadan keyingi hujjat sanasi va summasi.
+     * Sana Toshkent vaqtiga o'tkaziladi (Moskva 22:00 dan keyin — ertangi kun), summa so'mda va ba'zan E-ko'rinishda.
+     */
+    @Test
+    void correctionEventsCarryDocumentDateAndSumFromAdditionalInfo() throws Exception {
+        LocalDateTime since = LocalDateTime.of(2026, 9, 1, 0, 0);
+        when(ms.filterTime(since)).thenReturn("2026-08-31 22:00:00");
+        when(ms.fetchJsonQuiet(startsWith("audit?"))).thenReturn(null);
+        when(ms.fetchJsonQuiet("audit?limit=100&offset=0&filter=" + enc("entityType=cashboxadjustment;moment>=2026-08-31 22:00:00")))
+                .thenReturn(OM.readTree("{\"rows\":[{\"id\":\"c1\"}]}"));
+        when(ms.fetchJsonQuiet("audit/c1/events")).thenReturn(OM.readTree("""
+                {"rows":[
+                 {"name":"00009","eventType":"create","moment":"2026-11-03 19:12:05.666","entityType":"cashboxadjustment",
+                  "additionalInfo":"от 2026-10-31 21:59:00 -5.1515521E7 сум"},
+                 {"name":"00009","eventType":"update","moment":"2026-11-05 17:25:00.000","entityType":"cashboxadjustment",
+                  "diff":{"sum":{"oldValue":-51515521,"newValue":-52645521}},"additionalInfo":"от 2026-10-31 21:59:00 -5.2645521E7 сум"},
+                 {"name":"00012","eventType":"create","moment":"2026-11-06 10:00:00.000","entityType":"cashboxadjustment",
+                  "additionalInfo":"от 2026-10-31 22:30:00 1189244.52 сум"},
+                 {"name":"00013","eventType":"create","moment":"2026-11-06 11:00:00.000","entityType":"cashboxadjustment",
+                  "additionalInfo":"noma'lum matn"}]}"""));
+        List<MsAuditReader.MsAdjEvent> l = new MsAuditReader(ms).corrections(since);
+        assertEquals(4, l.size(), l.toString());
+        assertEquals(LocalDate.of(2026, 10, 31), l.get(0).docDate(), "21:59 Moskva = 23:59 Toshkent");
+        assertEquals(-5151552100L, l.get(0).docSumTiyin());
+        assertNull(l.get(0).oldSumTiyin());
+        assertEquals(-5151552100L, l.get(1).oldSumTiyin());
+        assertEquals(-5264552100L, l.get(1).docSumTiyin());
+        assertEquals(LocalDate.of(2026, 11, 1), l.get(2).docDate(), "22:30 Moskva = 00:30 Toshkent, ertangi kun");
+        assertEquals(118924452L, l.get(2).docSumTiyin());
+        assertNull(l.get(3).docDate(), "o'qib bo'lmagan matn — sana yo'q");
+        assertNull(l.get(3).docSumTiyin());
+    }
+
+    static MsAuditReader.MsAdjEvent ev(String type, String num, String event, LocalDateTime at, String date, Long sum, Long old) {
+        return new MsAuditReader.MsAdjEvent(type, event, num, at, "u", "app", "", "", "", date == null ? null : LocalDate.parse(date), sum, old);
+    }
+
+    /**
+     * Korrektirovkaning hozirgi holati (oxirgi hodisa), since dan beri yaratilganmi, since dan beri summasi qanchaga o'zgargani.
+     * Raqam — hujjat kimligi emas: o'chirilgandan keyin shu raqam bilan yangi hodisa yoki zanjir uzilsa (eski summa ≠ oldingisi) —
+     * ishonchsiz (consistent=false), avtomat ishlatilmaydi.
+     */
+    @Test
+    void correctionStatesTellCurrentValuesAndChangeSinceTheLastReconciliation() {
+        String C = "cashboxadjustment", A = "accountadjustment";
+        LocalDateTime since = LocalDateTime.of(2026, 12, 3, 21, 0);
+        List<MsAuditReader.MsAdjEvent> events = List.of(
+                ev(C, "00009", "create", LocalDateTime.of(2026, 11, 3, 21, 12), "2026-10-31", -5151552100L, null),
+                ev(C, "00009", "update", LocalDateTime.of(2026, 11, 9, 19, 29), "2026-10-31", -5458052100L, -5151552100L),
+                ev(A, "00040", "create", LocalDateTime.of(2026, 12, 4, 10, 0), "2026-12-04", 100000000L, null),
+                ev(A, "00029", "update", LocalDateTime.of(2026, 11, 20, 10, 0), "2026-05-31", -21759374135L, -21000000000L),
+                ev(A, "00029", "update", LocalDateTime.of(2026, 12, 4, 11, 0), "2026-05-31", -21690284135L, -21759374135L),
+                ev(A, "00031", "update", LocalDateTime.of(2026, 12, 4, 12, 0), "2026-05-31", -250924452L, -118924452L),
+                ev(C, "00008", "delete", LocalDateTime.of(2026, 9, 3, 5, 13), "2026-08-25", -22038737482L, null),
+                ev(C, "00008", "update", LocalDateTime.of(2026, 9, 29, 7, 2), "2026-08-25", -25077537482L, -25147537482L),
+                ev(C, "00011", "create", LocalDateTime.of(2026, 12, 4, 9, 0), "2026-12-01", 500000L, null),
+                ev(C, "00011", "puttorecyclebin", LocalDateTime.of(2026, 12, 4, 9, 30), "2026-12-01", 500000L, null));
+        Map<String, MsAuditReader.MsAdjState> s = new LinkedHashMap<>();
+        for (MsAuditReader.MsAdjState x : MsAuditReader.states(events, since)) s.put(x.number(), x);
+        MsAuditReader.MsAdjState n9 = s.get("00009");
+        assertTrue(n9.cash() && n9.consistent() && !n9.deleted() && !n9.createdSince());
+        assertEquals(LocalDate.of(2026, 10, 31), n9.date());
+        assertEquals(-5458052100L, n9.sumTiyin(), "oxirgi hodisa summasi");
+        assertEquals(0L, n9.changeSince());
+        MsAuditReader.MsAdjState n40 = s.get("00040");
+        assertTrue(n40.createdSince() && !n40.cash());
+        assertEquals(100000000L, n40.changeSince());
+        assertEquals(69090000L, s.get("00029").changeSince(), "since gacha −217 593 741,35, keyin −216 902 841,35");
+        assertEquals(-132000000L, s.get("00031").changeSince(), "since gacha hodisa yo'q — birinchi o'zgarishning eski summasidan");
+        assertFalse(s.get("00008").consistent(), "o'chirilgandan keyin shu raqam bilan boshqa hujjat");
+        assertTrue(s.get("00011").deleted());
     }
 
     /** Kunlik pul harakati (report/money/plotseries) — bitta yuridik shaxs, kunlar MoySklad (Moskva) sanasi bilan. */

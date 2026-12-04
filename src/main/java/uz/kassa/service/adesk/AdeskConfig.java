@@ -97,6 +97,20 @@ public class AdeskConfig {
     /** B5: MoySklad'da o'zgargan statyalar (kunlik hisobot uchun, yuborilgach tozalanadi): «msId|№|sana|eski|yangi» qatorlari. */
     public static final String CAT_CHANGES = "adesk.catChanges";
 
+    /**
+     * 2026-12-04 (🤖 avtomat 📝): «off» (asl — korrektirovka aniqlangan kun bilan), «preview» (faqat eslatma: nima qilardi), «on»
+     * (MoySklad audit'idan sana va raqam olib 📝 ro'yxatiga yozadi). AUTO_ADJ_FROM — oxirgi tugagan korrektirovka bosqichi boshlangan
+     * vaqt (audit oynasi shundan), AUTO_ADJ_LOG — o'sha bosqich eslatmalari (MCP adesk_ms_corrections ko'rsatadi).
+     */
+    public static final String AUTO_ADJ = "adesk.autoAdj", AUTO_ADJ_FROM = "adesk.autoAdjFrom", AUTO_ADJ_LOG = "adesk.autoAdjLog";
+
+    public String autoAdj() {
+        String v = settings.get(AUTO_ADJ).orElse("").trim();
+        return "preview".equals(v) || "on".equals(v) ? v : "off";
+    }
+
+    public void setAutoAdj(String mode) { settings.set(AUTO_ADJ, "preview".equals(mode) || "on".equals(mode) ? mode : "off"); }
+
     public boolean openingFrozen() { return "1".equals(settings.get(OPENING_FROZEN).orElse("0").trim()); }
 
     public String catAdjust() { return cleanCat(settings.get(CAT_ADJUST).orElse(""), "Корректировка остатков"); }

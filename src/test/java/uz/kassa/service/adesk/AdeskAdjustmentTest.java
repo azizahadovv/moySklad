@@ -486,4 +486,225 @@ class AdeskAdjustmentTest {
         verify(reverse, atLeastOnce()).handle(any(), manual.capture());
         assertTrue(manual.getAllValues().stream().flatMap(List::stream).noneMatch(t -> t.id() == 9100L));
     }
+
+    /* ==================== 🤖 avtomat 📝 (2026-12-04, 3-qism) ==================== */
+    // MoySklad audit'i korrektirovka raqami, sanasi va summasini beradi; bot qoldiq farqi qaysi hisob ekanini va qancha ekanini aytadi.
+    // Avtomat faqat 📝 ro'yxatiga yozadi (aniq, yagona moslik bo'lsa) — Adesk'ka yozish avvalgi kod orqali. Sozlama: off (asl) / preview / on.
+
+    static final LocalDateTime SINCE = LocalDateTime.of(2026, 11, 28, 21, 0);   // oldingi to'liq sinxron
+    static final String CB = "cashboxadjustment", AC = "accountadjustment";
+    MsAuditReader audit;
+
+    void auto(String mode, MsAuditReader.MsAdjEvent... events) {
+        audit = mock(MsAuditReader.class);
+        when(audit.corrections(START.atStartOfDay())).thenReturn(List.of(events));
+        when(cfg.autoAdj()).thenReturn(mode);
+        when(cfg.get(AdeskConfig.AUTO_ADJ_FROM)).thenReturn(Optional.of(SINCE.toString()));
+        svc.setAudit(audit);
+    }
+
+    static MsAuditReader.MsAdjEvent ev(String type, String num, String event, LocalDateTime at, String date, long sum, Long old) {
+        return new MsAuditReader.MsAdjEvent(type, event, num, at, "jaxongir", "app", "", "", "", LocalDate.parse(date), sum, old);
+    }
+
+    String savedKnown() {
+        ArgumentCaptor<String> c = ArgumentCaptor.forClass(String.class);
+        verify(cfg, atLeastOnce()).set(eq(AdeskConfig.KNOWN_ADJ), c.capture());
+        return c.getValue();
+    }
+
+    /** Adesk yozilgan korrektirovkalarni o'zgarmagan holda qaytaradi (keyingi yurishda «tiklash» bo'lmasin). */
+    void adeskMirrorsDb() {
+        when(ad.transactions(any(), any())).thenAnswer(inv -> db.values().stream()
+                .filter(l -> AdeskLink.ADJUST.equals(l.getKind()) && AdeskLink.OK.equals(l.getStatus()) && l.getSumTiyin() != null)
+                .map(l -> new AdTx(l.getAdeskId(), l.getSumTiyin() > 0 ? 1 : 2, BigDecimal.valueOf(Math.abs(l.getSumTiyin()), 2), l.getDocDate(),
+                        501L, l.getSumTiyin() > 0 ? 31L : 32L, null, "x", false, false, "", "Корректировка остатков", "", null, "Касса", null))
+                .toList());
+    }
+
+    @Test
+    void autoOffNeverReadsTheAudit() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("off", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        svc.adjustments(fullRun(OPENING + DOCS + CORR));
+        assertEquals(1, sent.size());
+        assertEquals(TODAY.toString(), sent.get(0).path("date").asText(), "o'chiq — avvalgidek aniqlangan kun");
+        verify(audit, never()).corrections(any());
+    }
+
+    @Test
+    void autoOnWritesANewCorrectionWithItsAuditDateAndNumber() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null),
+                ev(AC, "00040", "create", SINCE.plusHours(14), "2026-11-02", CORR, null));   // hisob korrektirovkasi — kassaga emas
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        svc.adjustments(r);
+        assertEquals(1, sent.size(), sent.toString());
+        assertEquals("2026-10-31", sent.get(0).path("date").asText());
+        assertTrue(sent.get(0).path("description").asText().contains("№00009"), sent.get(0).path("description").asText());
+        assertEquals(CASH + "|2026-10-31|00009|" + CORR, savedKnown());
+        assertEquals(1, r.get("adj.auto"));
+        verify(cfg).set(AdeskConfig.AUTO_ADJ_FROM, r.startedAt.toString());
+        verify(cfg).set(eq(AdeskConfig.AUTO_ADJ_LOG), contains("00009"));
+    }
+
+    @Test
+    void autoRerunChangesNothing() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        svc.adjustments(fullRun(OPENING + DOCS + CORR));
+        String saved = savedKnown();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(saved));
+        adeskMirrorsDb();
+        sent.clear();
+        svc.adjustments(fullRun(OPENING + DOCS + CORR));
+        assertTrue(sent.isEmpty(), sent.toString());
+        verify(ad, never()).updateTransactions(anyList());
+        verify(audit, times(1)).corrections(any());   // farq 0 — audit o'qilmaydi
+    }
+
+    @Test
+    void autoFallsBackWhenTwoCorrectionsFit() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null),
+                ev(CB, "00010", "create", SINCE.plusHours(14), "2026-11-15", CORR, null));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        svc.adjustments(r);
+        assertEquals(TODAY.toString(), sent.get(0).path("date").asText());
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("audit") && n.contains("2 ta")), r.notes.toString());
+        verify(cfg, never()).set(eq(AdeskConfig.KNOWN_ADJ), anyString());
+    }
+
+    @Test
+    void autoFallsBackWhenTheDifferenceHasAnotherCauseToo() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        svc.adjustments(fullRun(OPENING + DOCS + CORR + 5_000_00L));
+        assertEquals(1, sent.size());
+        assertEquals(TODAY.toString(), sent.get(0).path("date").asText());
+        verify(cfg, never()).set(eq(AdeskConfig.KNOWN_ADJ), anyString());
+    }
+
+    @Test
+    void autoUpdatesAListedCorrectionEditedInMoySklad() {
+        long corr2 = CORR - 1_000_000_00L;
+        db.put(AdeskLink.ADJUST + "/msadj:" + CASH + ":2026-10-31", AdeskLink.builder().kind(AdeskLink.ADJUST).msKey("msadj:" + CASH + ":2026-10-31")
+                .adeskId(9100L).status(AdeskLink.OK).accountKey(CASH).sumTiyin(CORR).docDate(LocalDate.of(2026, 10, 31)).hash("00009")
+                .name("Корректировка №00009").updatedAt(Instant.now().minusSeconds(3600)).build());
+        adeskMirrorsDb();
+        auto("on", ev(CB, "00009", "create", LocalDateTime.of(2026, 11, 3, 21, 12), "2026-10-31", CORR, null),
+                ev(CB, "00009", "update", SINCE.plusHours(13), "2026-10-31", corr2, CORR));
+        svc.adjustments(fullRun(OPENING + DOCS + corr2));
+        assertTrue(sent.isEmpty(), "yangi yozuv emas: " + sent);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ObjectNode>> up = ArgumentCaptor.forClass(List.class);
+        verify(ad).updateTransactions(up.capture());
+        assertEquals("55580521.00", up.getValue().get(0).path("amount").asText());
+        assertEquals(CASH + "|2026-10-31|00009|" + corr2, savedKnown());
+    }
+
+    @Test
+    void autoMergesPreStartChangesIntoOneStartRecord() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        long d1 = 690_900_00L, d2 = 100_000_00L;
+        MsAuditReader.MsAdjEvent e1 = ev(CB, "00029", "update", SINCE.plusHours(13), "2026-05-31", -217_000_000_00L + d1, -217_000_000_00L);
+        auto("on", e1);
+        AdeskRun r1 = fullRun(OPENING + DOCS + d1);
+        svc.adjustments(r1);
+        assertEquals(1, sent.size(), sent.toString());
+        assertEquals(START.toString(), sent.get(0).path("date").asText(), "Б: 01.09 dan oldingi korrektirovka o'zgarishi — 01.09 sanasi bilan");
+        assertEquals(CASH + "|2026-09-01|00029|" + d1, savedKnown());
+        // ikkinchi to'liq sinxron: yana bir 01.09 dan oldingi korrektirovka o'zgardi — o'sha 01.09 yozuvi yangilanadi (ustiga yozilmaydi)
+        String saved = savedKnown();
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.of(saved));
+        adeskMirrorsDb();
+        LocalDateTime since2 = SINCE.plusDays(1);
+        when(audit.corrections(START.atStartOfDay())).thenReturn(List.of(e1,
+                ev(CB, "00031", "update", since2.plusHours(2), "2026-05-31", -1_189_244_52L + d2, -1_189_244_52L)));
+        when(cfg.get(AdeskConfig.AUTO_ADJ_FROM)).thenReturn(Optional.of(since2.toString()));
+        sent.clear();
+        svc.adjustments(fullRun(OPENING + DOCS + d1 + d2));
+        assertTrue(sent.isEmpty(), sent.toString());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ObjectNode>> up = ArgumentCaptor.forClass(List.class);
+        verify(ad).updateTransactions(up.capture());
+        assertEquals("790900.00", up.getValue().get(0).path("amount").asText());
+        assertEquals(CASH + "|2026-09-01|00029,00031|" + (d1 + d2), savedKnown());
+    }
+
+    @Test
+    void autoAuditFailureKeepsTodaysBehaviour() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on");
+        when(audit.corrections(any())).thenThrow(new IllegalStateException("MoySklad HTTP 403"));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        svc.adjustments(r);
+        assertEquals(1, sent.size());
+        assertEquals(TODAY.toString(), sent.get(0).path("date").asText());
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("audit") && n.contains("403")), r.notes.toString());
+    }
+
+    @Test
+    void autoPreviewOnlyTellsWhatItWouldDo() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("preview", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        svc.adjustments(r);
+        assertEquals(TODAY.toString(), sent.get(0).path("date").asText(), "sinov — Adesk'ka avvalgidek");
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("sinov") && n.contains("00009") && n.contains("31.10.2026")), r.notes.toString());
+        verify(cfg, never()).set(eq(AdeskConfig.KNOWN_ADJ), anyString());
+        verify(cfg).set(eq(AdeskConfig.AUTO_ADJ_LOG), contains("sinov"));
+    }
+
+    @Test
+    void listedCorrectionIsLeftToTheListByAuto() {
+        auto("on", ev(CB, "00009", "create", LocalDateTime.of(2026, 11, 3, 21, 12), "2026-10-31", CORR, null));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);   // 📝 ro'yxatida (setUp) №00009 bor, hali yozilmagan
+        svc.adjustments(r);
+        assertEquals(1, sent.size());
+        assertEquals("2026-10-31", sent.get(0).path("date").asText());
+        assertEquals(0, r.get("adj.auto"));
+        verify(cfg, never()).set(eq(AdeskConfig.KNOWN_ADJ), anyString());
+    }
+
+    /** Birinchi yurish: saqlangan oyna yo'q — oxirgi muvaffaqiyatli to'liq sinxron vaqtidan. */
+    @Test
+    void autoFirstRunUsesTheLastFullSyncTime() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        when(cfg.get(AdeskConfig.AUTO_ADJ_FROM)).thenReturn(Optional.empty());
+        when(cfg.get(AdeskConfig.LAST_FULL_OK)).thenReturn(Optional.of(SINCE.toString()));
+        svc.adjustments(fullRun(OPENING + DOCS + CORR));
+        assertEquals("2026-10-31", sent.get(0).path("date").asText());
+    }
+
+    /** Hech qanday vaqt yo'q — «yangi» va «01.09 dan oldingi» qoidalari ishlamaydi (qachon yaratilgani noma'lum), avvalgidek. */
+    @Test
+    void autoWithoutAnyWindowDoesNotGuessNewCorrections() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        when(cfg.get(AdeskConfig.AUTO_ADJ_FROM)).thenReturn(Optional.empty());
+        svc.adjustments(fullRun(OPENING + DOCS + CORR));
+        assertEquals(TODAY.toString(), sent.get(0).path("date").asText());
+        verify(cfg, never()).set(eq(AdeskConfig.KNOWN_ADJ), anyString());
+    }
+
+    /**
+     * Saqlangan jurnal boshida eslatmalarga bog'liq bo'lmagan sarlavha: rejim, audit o'quvchisi bormi, nechta hisob tekshirildi va
+     * nechtasida farq, adj.* hisoblagichlari — eslatmalar 40 tadan oshib tashlansa ham «o'zgarish yo'q» bo'lib ko'rinmasin.
+     */
+    @Test
+    void adjustmentLogHeaderSurvivesFullNotes() {
+        when(cfg.get(AdeskConfig.KNOWN_ADJ)).thenReturn(Optional.empty());
+        auto("on", ev(CB, "00009", "create", SINCE.plusHours(13), "2026-10-31", CORR, null));
+        AdeskRun r = fullRun(OPENING + DOCS + CORR);
+        for (int i = 0; i < 40; i++) r.note("oldingi bosqich " + i);
+        svc.adjustments(r);
+        ArgumentCaptor<String> log = ArgumentCaptor.forClass(String.class);
+        verify(cfg).set(eq(AdeskConfig.AUTO_ADJ_LOG), log.capture());
+        String t = log.getValue();
+        assertTrue(t.contains("rejim: on") && t.contains("audit: bor"), t);
+        assertTrue(t.contains("hisoblar: 1") && t.contains("farqli: 1"), t);
+        assertTrue(t.contains("adj.auto=1") && t.contains("adj.created=1"), t);
+    }
 }

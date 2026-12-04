@@ -120,9 +120,14 @@ public class AdeskOpeningService {
         List<KnownAdj> all = new ArrayList<>(known());
         all.removeIf(x -> x.key().equals(k.key()));
         if (k.signedTiyin() != 0) all.add(k);
+        cfg.set(AdeskConfig.KNOWN_ADJ, formatKnown(all));
+    }
+
+    /** adesk.knownAdj qiymati: «hisobKaliti|yyyy-MM-dd|raqam|±tiyin;…» (summa 0 — yozilmaydi). */
+    public static String formatKnown(List<KnownAdj> all) {
         StringJoiner sj = new StringJoiner(";");
-        for (KnownAdj x : all) sj.add(x.accountKey() + "|" + x.date() + "|" + x.number() + "|" + x.signedTiyin());
-        cfg.set(AdeskConfig.KNOWN_ADJ, sj.toString());
+        for (KnownAdj x : all) if (x.signedTiyin() != 0) sj.add(x.accountKey() + "|" + x.date() + "|" + x.number() + "|" + x.signedTiyin());
+        return sj.toString();
     }
 
     public List<KnownAdj> known() { return parseKnown(cfg.get(AdeskConfig.KNOWN_ADJ).orElse("")); }

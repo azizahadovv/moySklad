@@ -43,10 +43,84 @@ public class MsAuditReader {
 
     /** MoySklad korrektirovkasi bo'yicha audit hodisasi. type — cashboxadjustment / accountadjustment; entityPath — «entity/…/id». */
     public record MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff,
-                             String raw) {
+                             String raw, java.time.LocalDate docDate, Long docSumTiyin, Long oldSumTiyin) {
         public MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff) {
-            this(type, event, number, at, user, source, entityPath, diff, "");
+            this(type, event, number, at, user, source, entityPath, diff, "", null, null, null);
         }
+        public MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff,
+                          String raw) {
+            this(type, event, number, at, user, source, entityPath, diff, raw, null, null, null);
+        }
+    }
+
+    /**
+     * Korrektirovkaning audit bo'yicha holati (tur + raqam guruhi): date/sumTiyin — oxirgi hodisadagi hujjat sanasi va summasi;
+     * consistent=false — raqam bitta hujjatga ishonchli bog'lanmaydi (ikki yaratish, o'chirilgandan keyin yana hodisa, summa zanjiri
+     * uzilgan yoki sana/summa o'qilmagan) — avtomat ishlatmaydi; createdSince — since dan keyin yaratilgan; changeSince — since dan beri
+     * summa qanchaga o'zgargani (since null — null).
+     */
+    public record MsAdjState(String type, String number, java.time.LocalDate date, long sumTiyin, boolean consistent, boolean deleted,
+                             boolean createdSince, Long changeSince) {
+        public boolean cash() { return "cashboxadjustment".equals(type); }
+    }
+
+    public static List<MsAdjState> states(List<MsAdjEvent> events, LocalDateTime since) {
+        java.util.Map<String, List<MsAdjEvent>> groups = new java.util.LinkedHashMap<>();
+        for (MsAdjEvent e : events) groups.computeIfAbsent(e.type() + "|" + e.number(), k -> new ArrayList<>()).add(e);
+        List<MsAdjState> out = new ArrayList<>();
+        for (List<MsAdjEvent> g : groups.values()) {
+            g.sort(Comparator.comparing(MsAdjEvent::at, Comparator.nullsLast(Comparator.naturalOrder())));
+            boolean consistent = true, deleted = false, created = false, createdSince = false, firstAfter = true;
+            Long prev = null, before = null, atSince = null;
+            java.time.LocalDate date = null;
+            for (MsAdjEvent e : g) {
+                String ev = e.event();
+                boolean del = "delete".equals(ev) || "puttorecyclebin".equals(ev), restore = "restorefromrecyclebin".equals(ev);
+                if (deleted && !restore && !del) consistent = false;                       // o'chirilgandan keyin — shu raqamli boshqa hujjat
+                if ("create".equals(ev)) { if (created || prev != null) consistent = false; created = true; }
+                if (e.oldSumTiyin() != null && prev != null && !e.oldSumTiyin().equals(prev)) consistent = false;   // zanjir uzildi
+                if (e.at() == null) consistent = false;
+                boolean after = since != null && e.at() != null && e.at().isAfter(since);
+                if (after && firstAfter) {
+                    firstAfter = false;
+                    if ("create".equals(ev)) { createdSince = true; atSince = 0L; }
+                    else atSince = before != null ? before : e.oldSumTiyin() != null ? e.oldSumTiyin() : e.docSumTiyin();
+                }
+                if (e.docDate() != null) date = e.docDate();
+                if (e.docSumTiyin() != null) prev = e.docSumTiyin();
+                if (!after) before = prev;
+                if (del) deleted = true;
+                if (restore) deleted = false;
+            }
+            if (date == null || prev == null) { consistent = false; date = date == null ? java.time.LocalDate.MIN : date; }
+            long sum = prev == null ? 0 : prev;
+            Long change = since == null ? null : firstAfter ? Long.valueOf(0) : atSince == null ? null : (deleted ? 0 : sum) - atSince;
+            MsAdjEvent last = g.get(g.size() - 1);
+            out.add(new MsAdjState(last.type(), last.number(), date, sum, consistent, deleted, createdSince, change));
+        }
+        return out;
+    }
+
+    private static final java.util.regex.Pattern INFO = java.util.regex.Pattern.compile(
+            "^\\s*от\\s+(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2})\\s+(-?[0-9][0-9.]*(?:[Ee][+-]?[0-9]+)?)\\s");
+
+    /** additionalInfo «от 2026-10-31 21:59:00 -5.1515521E7 сум» → [sana (Toshkent), tiyin]; o'qilmasa — null'lar. */
+    private Object[] parseInfo(String info) {
+        java.util.regex.Matcher m = INFO.matcher(info == null ? "" : info + " ");
+        if (!m.find()) return new Object[]{null, null};
+        try {
+            LocalDateTime t = ms.dtOf(com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode().put("m", m.group(1) + ".000"), "m");
+            long tiyin = new java.math.BigDecimal(m.group(2)).movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).longValueExact();
+            return new Object[]{t == null ? null : t.toLocalDate(), t == null ? null : tiyin};
+        } catch (RuntimeException ex) {
+            return new Object[]{null, null};
+        }
+    }
+
+    private static Long tiyinOf(JsonNode v) {
+        if (v == null || !v.isNumber()) return null;
+        try { return v.decimalValue().movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).longValueExact(); }
+        catch (RuntimeException ex) { return null; }
     }
 
     /**
@@ -85,8 +159,10 @@ public class MsAuditReader {
                         if (diff.length() > max) diff = diff.substring(0, max - 1) + "…";
                         String raw = e.toString();
                         if (raw.length() > RAW_MAX) raw = raw.substring(0, RAW_MAX - 1) + "…";
+                        Object[] info = parseInfo(e.path("additionalInfo").asText(""));
                         out.add(new MsAdjEvent(t, ev2, e.path("name").asText(""), ms.dtOf(e, "moment"),
-                                e.path("uid").asText(""), e.path("source").asText(""), path(e.path("entity").path("meta").path("href").asText("")), diff, raw));
+                                e.path("uid").asText(""), e.path("source").asText(""), path(e.path("entity").path("meta").path("href").asText("")), diff, raw,
+                                (java.time.LocalDate) info[0], (Long) info[1], tiyinOf(e.path("diff").path("sum").path("oldValue"))));
                     }
                 }
                 if (rows.size() < PAGE) break;

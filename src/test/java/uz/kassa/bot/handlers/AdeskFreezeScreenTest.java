@@ -98,6 +98,34 @@ class AdeskFreezeScreenTest {
         verify(opening).addKnown(k);
     }
 
+    /**
+     * 2026-12-04 (3-qism): 🤖 avtomat 📝 — bitta tugma holatni almashtiradi: o'chiq → sinov → yoqiq → o'chiq. Ekranda hozirgi holat
+     * va bir jumlada nima qilishi yoziladi (bola ham tushunsin).
+     */
+    @Test
+    void autoCorrectionButtonCyclesOffPreviewOn() {
+        when(cfg.openingFrozen()).thenReturn(true);
+        when(cfg.autoAdj()).thenReturn("off");
+        h.adminCallback(admin, new Session(), "adz", "", 10L, 5);
+        String t = lastEdit();
+        assertTrue(t.contains("🤖") && t.contains("o'chiq"), t);
+        ArgumentCaptor<org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup> kb =
+                ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(sender).edit(eq(10L), eq(5), anyString(), kb.capture());
+        List<String> data = kb.getValue().getKeyboard().stream().flatMap(List::stream).map(b -> b.getCallbackData()).toList();
+        assertTrue(data.contains("a:adza"), data.toString());
+        h.adminCallback(admin, new Session(), "adza", "", 10L, 5);
+        verify(cfg).setAutoAdj("preview");
+        when(cfg.autoAdj()).thenReturn("preview");
+        h.adminCallback(admin, new Session(), "adza", "", 10L, 5);
+        verify(cfg).setAutoAdj("on");
+        assertTrue(lastEdit().contains("sinov"), lastEdit());
+        when(cfg.autoAdj()).thenReturn("on");
+        h.adminCallback(admin, new Session(), "adza", "", 10L, 5);
+        verify(cfg).setAutoAdj("off");
+        verify(audit, times(3)).log(eq(1L), eq("ADESK_SOZLAMA"), eq("settings"), isNull(), startsWith("autoAdj="));
+    }
+
     /** 2026-12-04: kech kiritilgan qator ham ishlaydi — bot avval aniqlagan kuni bilan yozganini o'zi to'g'ri sanaga ko'chiradi. */
     @Test
     void correctionPromptSaysLateEntryIsMovedAutomatically() {

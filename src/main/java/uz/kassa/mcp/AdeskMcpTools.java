@@ -275,7 +275,7 @@ public class AdeskMcpTools {
                         + "with ?limit=N (list) or /<id>. Adds docProbe (fields, raw) or its error");
         return tool("adesk_ms_corrections", "MoySklad cash/bank balance corrections («Корректировка остатков в кассе / на счете») from the MoySklad "
                 + "audit since the period start: number, kind, who and when created/changed/deleted it (with diff; raw JSON of the first create "
-                + "event per kind), and the correction document itself (date, sum) when MoySklad returns it. With org: daily residual of "
+                + "event per kind), and the correction document itself (date, sum) when MoySklad returns it; autoMode (off/preview/on of the automatic 📝 list) and lastAdjustmentStep (notes of the last full sync's correction step). With org: daily residual of "
                 + "MoySklad money movement not explained by documents. Read-only.", s, true, false, (a, p) -> {
             java.time.LocalDateTime since = cfg.start().atStartOfDay();
             List<MsAuditReader.MsAdjEvent> events = audit.corrections(since);
@@ -310,6 +310,19 @@ public class AdeskMcpTools {
                 if (d.has("error")) o.put("documentError", d.path("error").asText());
                 else o.set("document", d);
             }
+            // audit'dan o'qilgan holatlar (avtomat shu bilan ishlaydi) — jonli ma'lumotda tekshirish uchun
+            java.time.LocalDateTime auditSince = uz.kassa.service.adesk.AdeskSyncService.autoSince(cfg);
+            ArrayNode st = r.putArray("auditStates");
+            for (MsAuditReader.MsAdjState x : MsAuditReader.states(events, auditSince)) {
+                ObjectNode o = st.addObject().put("kind", x.cash() ? "касса" : "ҳисоб").put("number", x.number())
+                        .put("date", LocalDate.MIN.equals(x.date()) ? "" : x.date().format(DF)).put("sumSom", x.sumTiyin() / 100.0)
+                        .put("consistent", x.consistent()).put("deleted", x.deleted()).put("createdSince", x.createdSince());
+                if (x.changeSince() != null) o.put("changeSinceSom", x.changeSince() / 100.0);
+            }
+            r.put("auditSince", auditSince == null ? "" : auditSince.toString());
+            // 🤖 avtomat 📝 holati va oxirgi to'liq sinxronning korrektirovka bosqichi eslatmalari (lastRun har 10 daqiqada almashadi)
+            r.put("autoMode", cfg.autoAdj() == null ? "off" : cfg.autoAdj());
+            r.put("lastAdjustmentStep", cfg.get(AdeskConfig.AUTO_ADJ_LOG).orElse(""));
             String org = a.path("org").asText("").trim();
             if (!org.isEmpty()) r.set("moneyDays", moneyDays(org, date(a, "from", cfg.start()), date(a, "to", cfg.today())));
             String docPath = a.path("doc").asText("").trim();

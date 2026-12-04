@@ -173,6 +173,35 @@ class AdeskMcpToolsTest {
         verify(audit, never()).document("entity/demand?limit=3");
     }
 
+    /** Oxirgi to'liq sinxronning korrektirovka bosqichi eslatmalari va 🤖 avtomat holati — 21:00 natijasini ertasiga ham ko'rish uchun. */
+    @Test
+    void msCorrectionsShowsTheLastAdjustmentStepAndAutoMode() throws Exception {
+        when(audit.corrections(any())).thenReturn(List.of());
+        when(cfg.autoAdj()).thenReturn("preview");
+        when(cfg.get(AdeskConfig.AUTO_ADJ_LOG)).thenReturn(Optional.of("2026-12-04T21:00\n🤖 sinov: №00010 (05.12.2026) −1 000 000 → org-1:CASH"));
+        JsonNode r = call("adesk_ms_corrections", "{}");
+        assertEquals("preview", r.path("autoMode").asText());
+        assertTrue(r.path("lastAdjustmentStep").asText().contains("№00010"), r.toString());
+    }
+
+    /** Audit'dan o'qilgan holatlar (sana, summa, ishonchlimi) — jonli ma'lumotda tekshirish uchun, «yoqiq» dan oldin. */
+    @Test
+    void msCorrectionsShowsParsedAuditStates() throws Exception {
+        when(cfg.get(AdeskConfig.AUTO_ADJ_FROM)).thenReturn(Optional.of("2026-12-03T21:00"));
+        when(audit.corrections(any())).thenReturn(List.of(
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "create", "00009", LocalDateTime.of(2026, 11, 3, 21, 12), "j", "app", "", "", "",
+                        LocalDate.of(2026, 10, 31), -5151552100L, null),
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "update", "00009", LocalDateTime.of(2026, 11, 9, 19, 29), "j", "app", "", "", "",
+                        LocalDate.of(2026, 10, 31), -5458052100L, -5151552100L)));
+        JsonNode st = call("adesk_ms_corrections", "{}").path("auditStates");
+        assertEquals(1, st.size(), st.toString());
+        assertEquals("касса", st.get(0).path("kind").asText());
+        assertEquals("31.10.2026", st.get(0).path("date").asText());
+        assertEquals(-54580521.0, st.get(0).path("sumSom").asDouble());
+        assertTrue(st.get(0).path("consistent").asBoolean());
+        assertEquals(0.0, st.get(0).path("changeSinceSom").asDouble());
+    }
+
     static AdeskMsReader.MsMoneyDoc money(String entity, LocalDate date, long tiyin, String org, boolean applicable) {
         return new AdeskMsReader.MsMoneyDoc("id-" + entity + date + tiyin, entity, "1", date, date.atStartOfDay(), tiyin, tiyin, "UZS", 1.0,
                 org, org + ":CASH", "", "", "", "", "", applicable);

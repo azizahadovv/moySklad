@@ -42,6 +42,11 @@ public class AdeskSyncService {
     private final AdeskMsReader msr;
     private final AdeskLinkRepo repo;
     private final AdeskReverseService reverse;
+    /** 🤖 avtomat 📝 (ixtiyoriy): MoySklad audit'i — korrektirovka sanasi va raqami. Konstruktorda emas: ~10 test fayli 5 argumentli. */
+    private MsAuditReader auditReader;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAudit(MsAuditReader a) { this.auditReader = a; }
 
     private static final int BATCH = 50;
     private static final long OVERLAP_MIN = 15;
@@ -586,6 +591,29 @@ public class AdeskSyncService {
      */
     void adjustments(AdeskRun r) {
         if (!r.full) return;
+        int n0 = r.notes.size();
+        try { adjustmentsFull(r); }
+        finally { saveAdjLog(r, n0); }
+    }
+
+    /** Korrektirovka bosqichi eslatmalari (shu yurish) — MCP adesk_ms_corrections ertasiga ham ko'rsatsin (lastRun har 10 daqiqada almashadi). */
+    private void saveAdjLog(AdeskRun r, int n0) {
+        if (!cfg.openingFrozen()) return;
+        List<String> mine;
+        synchronized (r.notes) { mine = new ArrayList<>(r.notes.subList(Math.min(n0, r.notes.size()), r.notes.size())); }
+        String mode = cfg.autoAdj() == null ? "off" : cfg.autoAdj();
+        StringBuilder head = new StringBuilder().append(r.startedAt).append(" · rejim: ").append(mode)
+                .append(" · audit: ").append(auditReader == null ? "yo'q" : "bor")
+                .append(" · hisoblar: ").append(r.get("adj.checked")).append(" · farqli: ").append(r.get("adj.diff"));
+        // eslatmalar 40 ta bilan cheklangan — sarlavha ulardan qat'i nazar nima bo'lganini aytadi
+        new TreeMap<>(r.stats).forEach((key, v) -> {
+            if (key.startsWith("adj.") && !key.equals("adj.checked") && !key.equals("adj.diff")) head.append(" · ").append(key).append('=').append(v);
+        });
+        String text = head + "\n" + (mine.isEmpty() ? "Eslatma yo'q" : String.join("\n", mine));
+        cfg.set(AdeskConfig.AUTO_ADJ_LOG, text.length() > 3500 ? text.substring(0, 3499) + "…" : text);
+    }
+
+    private void adjustmentsFull(AdeskRun r) {
         restoreAdjustments(r);   // Adesk'da o'chirilgan/o'zgartirilgan korrektirovka — boshqa MoySklad yozuvlari kabi tiklanadi
         if (!cfg.openingFrozen()) return;
         if (r.openingsBlocked || r.balances == null || r.allMoney == null) {
@@ -611,14 +639,19 @@ public class AdeskSyncService {
         }
         List<AdeskOpeningService.KnownAdj> known = AdeskOpeningService.parseKnown(cfg.get(AdeskConfig.KNOWN_ADJ).orElse(""));
         Set<String> off = cfg.offAccounts();
+        String mode = cfg.autoAdj();
+        AutoAdj auto = mode == null || "off".equals(mode) ? null : new AutoAdj(mode, autoSince(cfg));
         for (var e : new TreeMap<>(r.account).entrySet()) {
             if (r.stopped()) return;
             String k = e.getKey();
             Long opening = frozen.get(k);
             if (off.contains(k) || opening == null) continue;
             long delta = r.balances.getOrDefault(k, 0L) - opening - docs.getOrDefault(k, 0L) - done.getOrDefault(k, 0L);
+            r.inc("adj.checked");
+            if (delta != 0) r.inc("adj.diff");
             delta = syncKnownChanges(r, e.getValue(), k, J, known, delta);
             delta = adoptUndated(r, e.getValue(), k, J, known, delta);
+            if (delta != 0 && auto != null) delta = autoLabel(r, e.getValue(), k, J, known, delta, auto);
             if (delta == 0) continue;
             for (AdeskOpeningService.KnownAdj ka : known) {
                 if (!ka.accountKey().equals(k) || linked(J.get(ka.key())) || pendingAdj(J.get(ka.key()))) continue;
@@ -635,6 +668,117 @@ public class AdeskSyncService {
             for (int n = 2; linked(J.get(key)); n++) key = "msadj:" + k + ":" + cfg.today() + ":" + n;
             writeAdjustment(r, e.getValue(), k, cfg.today(), "", delta, key, true);
         }
+        // bosqich oxirigacha yetdi: keyingi audit oynasi shu yurish boshidan (o'qish shu paytdagi MoySklad holati)
+        cfg.set(AdeskConfig.AUTO_ADJ_FROM, r.startedAt.toString());
+    }
+
+    /* ==================== 🤖 avtomat 📝 (2026-12-04) ==================== */
+
+    /** Bitta yurish uchun: rejim, audit oynasi boshi, audit holatlari (bir marta, kerak bo'lganda o'qiladi), ishlatilgan korrektirovkalar. */
+    private static final class AutoAdj {
+        final String mode;
+        final LocalDateTime since;
+        List<MsAuditReader.MsAdjState> states;
+        String failed;
+        final Set<String> used = new HashSet<>();
+        AutoAdj(String mode, LocalDateTime since) { this.mode = mode; this.since = since; }
+    }
+
+    private record AutoCand(String rule, MsAuditReader.MsAdjState s, AdeskOpeningService.KnownAdj ka) {}
+
+    /** Audit oynasi boshi: oxirgi tugagan korrektirovka bosqichi; birinchi marta — oxirgi muvaffaqiyatli to'liq sinxron. */
+    public static LocalDateTime autoSince(AdeskConfig cfg) {
+        for (String key : List.of(AdeskConfig.AUTO_ADJ_FROM, AdeskConfig.LAST_FULL_OK)) {
+            String v = cfg.get(key).orElse("").trim();
+            if (v.isEmpty()) continue;
+            try { return LocalDateTime.parse(v); } catch (Exception ignored) { }
+        }
+        return null;
+    }
+
+    /**
+     * 2026-12-04 (user: «қўлда иш қолмасин», Б): hisobdagi tushuntirilmagan farq MoySklad audit'idagi BITTA korrektirovkaga aniq teng
+     * bo'lsa — 📝 ro'yxatiga yoziladi (Adesk'ka yozish avvalgi yo'l bilan): yangi korrektirovka (01.09 dan, since dan keyin yaratilgan) —
+     * o'z sanasi va raqami; ro'yxatdagisining summasi o'zgargan — ro'yxat yangilanadi; 01.09 dan oldingi korrektirovka (yaratilgan yoki
+     * summasi o'zgargan) — 01.09 sanasi bilan, shu hisobning 01.09 qatoriga qo'shiladi. Moslik yo'q yoki bir nechta — avvalgidek
+     * (aniqlangan kun) + eslatma. «preview» — faqat eslatma. Qaytadi — qolgan farq.
+     */
+    private long autoLabel(AdeskRun r, long accId, String k, Map<String, AdeskLink> J, List<AdeskOpeningService.KnownAdj> known, long delta,
+                           AutoAdj a) {
+        long pending = 0;   // ro'yxatdagi hali yozilmagan qatorlar farqning bir qismini tushuntiradi
+        for (AdeskOpeningService.KnownAdj ka : known)
+            if (ka.accountKey().equals(k) && !linked(J.get(ka.key())) && !pendingAdj(J.get(ka.key()))) pending += ka.signedTiyin();
+        long rest = delta - pending;
+        if (rest == 0) return delta;
+        if (a.states == null && a.failed == null) {
+            if (auditReader == null) a.failed = "audit o'quvchisi yo'q";
+            else try { a.states = MsAuditReader.states(auditReader.corrections(cfg.start().atStartOfDay()), a.since); }
+            catch (RuntimeException ex) { a.failed = String.valueOf(ex.getMessage()); }
+            if (a.failed != null) r.note("🤖 MoySklad audit'i o'qilmadi (" + a.failed + ") — korrektirovka avvalgidek aniqlangan kun bilan");
+        }
+        if (a.failed != null) return delta;
+        String acc = Optional.ofNullable(links(r, ACCOUNT).get(k)).map(AdeskLink::getName).orElse(k);
+        boolean cash = k.endsWith(":" + AdeskMsReader.CASH);
+        LocalDate start = cfg.start();
+        Set<String> listed = new HashSet<>();
+        for (AdeskOpeningService.KnownAdj ka : known)
+            for (String n : ka.number().split(",")) listed.add((ka.accountKey().endsWith(":" + AdeskMsReader.CASH) ? "c:" : "a:") + n.trim());
+        List<AutoCand> c = new ArrayList<>();
+        for (MsAuditReader.MsAdjState s : a.states) {
+            if (!s.consistent() || s.deleted() || s.cash() != cash || a.used.contains(s.type() + "|" + s.number())) continue;
+            if (!s.date().isBefore(start)) {
+                AdeskOpeningService.KnownAdj ka = null;
+                for (AdeskOpeningService.KnownAdj x : known)
+                    if (x.accountKey().equals(k) && x.number().equals(s.number()) && x.date().equals(s.date())) ka = x;
+                if (ka != null) { if (s.sumTiyin() != ka.signedTiyin() && s.sumTiyin() - ka.signedTiyin() == rest) c.add(new AutoCand("edit", s, ka)); }
+                else if (s.createdSince() && !listed.contains((cash ? "c:" : "a:") + s.number()) && s.sumTiyin() == rest) c.add(new AutoCand("new", s, null));
+            } else if (s.changeSince() != null && s.changeSince() != 0 && s.changeSince() == rest) c.add(new AutoCand("pre", s, null));
+        }
+        if (c.size() != 1) {
+            r.note("🤖 " + acc + ": farq " + som(rest).toPlainString() + " — MoySklad audit'ida mos korrektirovka "
+                    + (c.isEmpty() ? "topilmadi" : c.size() + " ta (bittasi bo'lishi kerak)") + " — avvalgidek aniqlangan kun bilan");
+            return delta;
+        }
+        AutoCand x = c.get(0);
+        MsAuditReader.MsAdjState s = x.s();
+        a.used.add(s.type() + "|" + s.number());
+        String what = switch (x.rule()) {
+            case "edit" -> "№" + s.number() + " (" + s.date().format(RU_DATE) + ") summasi MoySklad'da o'zgargan: "
+                    + som(x.ka().signedTiyin()).toPlainString() + " → " + som(s.sumTiyin()).toPlainString();
+            case "new" -> "№" + s.number() + " (" + s.date().format(RU_DATE) + ") " + som(s.sumTiyin()).toPlainString();
+            default -> "№" + s.number() + " (" + s.date().format(RU_DATE) + ", 01.09 dan oldingi) " + (rest > 0 ? "+" : "")
+                    + som(rest).toPlainString() + " — " + start.format(RU_DATE) + " sanasi bilan";
+        };
+        if (!"on".equals(a.mode)) {
+            r.note("🤖 sinov: " + acc + " — " + what + " (yoqilsa 📝 ro'yxatiga yozilardi)");
+            return delta;
+        }
+        switch (x.rule()) {
+            case "edit" -> known.set(known.indexOf(x.ka()), new AdeskOpeningService.KnownAdj(k, x.ka().date(), x.ka().number(), s.sumTiyin()));
+            case "new" -> {
+                String key = new AdeskOpeningService.KnownAdj(k, s.date(), s.number(), 0).key();
+                if (known.stream().anyMatch(y -> y.key().equals(key))) {
+                    r.note("🤖 " + acc + ": " + what + " — shu sanada 📝 qatori bor, avvalgidek aniqlangan kun bilan");
+                    return delta;
+                }
+                known.add(new AdeskOpeningService.KnownAdj(k, s.date(), s.number(), s.sumTiyin()));
+            }
+            default -> {
+                AdeskOpeningService.KnownAdj old = null;
+                for (AdeskOpeningService.KnownAdj y : known) if (y.accountKey().equals(k) && y.date().equals(start)) old = y;
+                long sum = (old == null ? 0 : old.signedTiyin()) + rest;
+                String nums = old == null ? s.number() : old.number() + (("," + old.number() + ",").contains("," + s.number() + ",") ? "" : "," + s.number());
+                AdeskOpeningService.KnownAdj neu = new AdeskOpeningService.KnownAdj(k, start, nums, sum);
+                if (old == null) known.add(neu);
+                else if (sum == 0) known.remove(old);   // o'zgarishlar bir-birini yopdi — 01.09 yozuvi o'chadi
+                else known.set(known.indexOf(old), neu);
+            }
+        }
+        cfg.set(AdeskConfig.KNOWN_ADJ, AdeskOpeningService.formatKnown(known));
+        r.inc("adj.auto");
+        r.note("🤖 " + acc + ": korrektirovka " + what + " — MoySklad audit'idan, 📝 ro'yxatiga yozildi");
+        // yozilgan qator o'zgargan bo'lsa — Adesk'dagi yozuv shu yurishda yangilanadi; yangi qatorni pastdagi odatiy yo'l yozadi
+        return syncKnownChanges(r, accId, k, J, known, delta);
     }
 
     /**
