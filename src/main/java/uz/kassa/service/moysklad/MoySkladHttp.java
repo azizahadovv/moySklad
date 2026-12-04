@@ -313,6 +313,18 @@ public class MoySkladHttp {
     }
 
     private JsonNode request(String method, String url, String reqBody, boolean nullOn404) {
+        return request(method, url, reqBody, nullOn404, false);
+    }
+
+    /**
+     * 2026-12-04: tekshiruv o'qishi (hujjatlanmagan korrektirovka hujjati, audit) — 401/403 xato bo'lib qaytadi, lekin «token
+     * ishlamayapti» ogohlantirishi, last403 va «to'xtagan bo'lim» belgisi qo'yilmaydi: u endpoint hech qachon tiklanmasligi mumkin.
+     */
+    JsonNode getJsonQuiet(String url) {
+        return request("GET", url, null, false, true);
+    }
+
+    private JsonNode request(String method, String url, String reqBody, boolean nullOn404, boolean quiet) {
         boolean get = "GET".equals(method);
         try {
             // MoySklad API Accept-Encoding: gzip bo'lmasa 415 qaytaradi
@@ -326,6 +338,7 @@ public class MoySkladHttp {
                   .method(method, HttpRequest.BodyPublishers.ofString(reqBody == null ? "" : reqBody, StandardCharsets.UTF_8));
             HttpResponse<byte[]> resp = exchange(b.build(), get, url);
             String body = decodeBody(resp);
+            if ((resp.statusCode() == 401 || resp.statusCode() == 403) && quiet) throw new MsAuthException(resp.statusCode(), url);
             if (resp.statusCode() == 401 || resp.statusCode() == 403) {
                 // B1 (E1): null emas — «bo'sh ro'yxat» kursorlarni surib hujjatlarni yo'qotardi (28.11 09:51 dan)
                 if (uz.kassa.service.LogThrottle.allow("ms.auth." + resp.statusCode(), 600_000L))

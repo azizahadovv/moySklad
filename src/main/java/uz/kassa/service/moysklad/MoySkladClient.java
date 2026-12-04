@@ -821,6 +821,11 @@ public class MoySkladClient {
         return api.getJson(props.getMoysklad().getBaseUrl() + "/" + pathQuery);
     }
 
+    /** Tekshiruv o'qishi: 401/403 xato bo'lib qaytadi, lekin token ogohlantirishi va «to'xtagan bo'lim» belgisi qo'yilmaydi. */
+    public JsonNode fetchJsonQuiet(String pathQuery) {
+        return api.getJsonQuiet(props.getMoysklad().getBaseUrl() + "/" + pathQuery);
+    }
+
     /** meta.href oxirgi segmenti (UUID). */
     public String idOf(JsonNode metaHolder) {
         String s = lastSegment(metaHolder.path("meta").path("href").asText(""));

@@ -350,7 +350,8 @@ public class AdeskHandler {
                     + "Teng bo'lsagina muzlatiladi.\n\nJamini kiriting:";
             case "zadj" -> "📝 <b>Ma'lum korrektirovka</b> — o'sha sana va MoySklad raqami bilan yoziladi. Chiqim — minus bilan.\n"
                     + "Shakli: «raqam = sana № summa». Masalan:\n<code>2 = 31.10.2026 00009 -54 580 521</code>\n"
-                    + "MoySklad'da summasi o'zgargan bo'lsa — yangi summa bilan qayta yuboring; o'chirilgan bo'lsa — summa <code>0</code>.\n\nYuboring:";
+                    + "MoySklad'da summasi o'zgargan bo'lsa — yangi summa bilan qayta yuboring; o'chirilgan bo'lsa — summa <code>0</code>.\n"
+                    + "Kech yuborsangiz ham bo'ladi: bot uni aniqlagan kuni bilan yozgan bo'lsa, o'zi shu sanaga ko'chiradi.\n\nYuboring:";
             default -> null;
         };
         if (prompt == null) { menu(s, chatId, msgId); return; }

@@ -75,6 +75,19 @@ class MoySkladAuthTest {
         assertEquals(403, e.status());
     }
 
+    /**
+     * 2026-12-04: tekshiruv so'rovi (hujjatlanmagan korrektirovka hujjati, audit) 403 bersa — xato qaytadi, lekin SuperAdmin'ga «token
+     * ishlamayapti» ogohlantirishi ketmaydi va bo'lim «to'xtagan» deb qolmaydi (u endpoint hech qachon tiklanmaydi).
+     */
+    @Test
+    void quietReadDoesNotRaiseTheTokenAlarm() throws Exception {
+        answer(resp(403, "{}"));
+        MsAuthException e = assertThrows(MsAuthException.class, () -> http.getJsonQuiet("https://ms.test/entity/cashboxadjustment/u9"));
+        assertEquals(403, e.status());
+        assertTrue(events.isEmpty(), events.toString());
+        assertEquals(0, http.last403At());
+    }
+
     @Test
     void notFoundStaysNullForSingleObjectRead() throws Exception {
         answer(resp(404, "{}"));

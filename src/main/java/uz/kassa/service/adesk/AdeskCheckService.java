@@ -273,9 +273,16 @@ public class AdeskCheckService {
             if ("out".equals(dir)) msOutDocs += n; else msInDocs += n;
         }
         // Adesk pul operatsiyasi asosida o'zi yaratgan yozuvlar (isShipment=false) hujjat emas — sanalmaydi
+        Set<Long> commitIds = new HashSet<>();
+        for (AdeskLink l : repo.findByKind(COMMIT)) if (AdeskSyncService.linked(l)) commitIds.add(l.getAdeskId());
+        // 2026-12-03: «Faqat summa» qaytarishi pozitsiyasiz — Adesk isShipment=false beradi; bot bog'lagan bo'lsa hujjat (sanog'i va
+        // «ℹ️ Возврат покупателя» qatori). P&L zaxira Выручка'si esa avvalgidek faqat isShipment=true dan (goods): Adesk ОПиУ
+        // bunday qaytarishni Выручка'dan ayirishi tasdiqlanmagan — tasdiqlanmasdan hisob «teng» qilib qo'yilmaydi.
+        List<AdCommit> docCommits = commits.stream().filter(c -> (c.shipment() || commitIds.contains(c.id()))
+                && AdeskSyncService.goodsHead(c.description()) != null).toList();
         List<AdCommit> goods = commits.stream().filter(c -> c.shipment() && AdeskSyncService.goodsHead(c.description()) != null).toList();
-        long adOutC = goods.stream().filter(c -> c.type() == 2).count();
-        long adInC = goods.stream().filter(c -> c.type() == 1).count();
+        long adOutC = docCommits.stream().filter(c -> c.type() == 2).count();
+        long adInC = docCommits.stream().filter(c -> c.type() == 1).count();
         // bo'sh hujjatlar (0 so'm, pozitsiyasiz) Adesk'ka o'tmaydi — MoySklad tomonidan ayiriladi; xatolilar alohida ko'rsatiladi
         Set<String> outTypes = new HashSet<>();
         for (var e : AdeskMsReader.ALL_GOODS.entrySet())
@@ -300,8 +307,6 @@ public class AdeskCheckService {
         if (msOutDocs != adOutC || msInDocs != adInC) equal = false;
 
         /* bog'lanmagan начислениялар: 2026-11-04 da shu tekshiruv yo'qligi sabab 4 384 ta takror (Выручка +3,94 mlrd) bir oy ko'rinmadi */
-        Set<Long> commitIds = new HashSet<>();
-        for (AdeskLink l : repo.findByKind(COMMIT)) if (AdeskSyncService.linked(l)) commitIds.add(l.getAdeskId());
         List<AdCommit> orphans = AdeskCleanupService.orphans(commits, commitIds);
         List<Object[]> orphanRows = new ArrayList<>();
         long orphanOut = 0, orphanIn = 0;
@@ -317,7 +322,7 @@ public class AdeskCheckService {
             equal = false;
         }
         long retN = 0, retSum = 0;
-        for (AdCommit c : goods)
+        for (AdCommit c : docCommits)
             if (commitIds.contains(c.id()) && c.description().startsWith("MS Возврат покупателя")) { retN++; retSum += AdeskSyncService.tiyin(c.amount()); }
         if (retN > 0)
             sb.append("ℹ️ Возврат покупателя: ").append(retN).append(" та · <b>").append(fmtTiyin(Math.abs(retSum))).append("</b> сўм — ")

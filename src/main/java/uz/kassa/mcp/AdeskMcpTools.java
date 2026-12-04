@@ -23,7 +23,7 @@ import java.util.*;
 import static uz.kassa.domain.AdeskLink.*;
 
 /**
- * 🤖 Adesk ↔ MoySklad MCP vositalari (spec §7): 6 ta o'qiydigan va 3 ta tuzatuvchi. Javob — JSON obyekt, ichida qisqa
+ * 🤖 Adesk ↔ MoySklad MCP vositalari (spec §7): 7 ta o'qiydigan va 3 ta tuzatuvchi. Javob — JSON obyekt, ichida qisqa
  * o'zbekcha {@code summary}; summalar so'mda, sanalar dd.MM.yyyy. Tokenlar va maxfiy sozlamalar hech qachon qaytmaydi.
  */
 @Configuration
@@ -261,6 +261,50 @@ public class AdeskMcpTools {
         });
     }
 
+    /**
+     * 2026-12-04: MoySklad korrektirovkalari (kassa / hisob) audit'dan — sana va raqamni avtomatik topish mumkinligini tekshirish uchun.
+     * Faqat o'qiydi. Hujjatning o'zi API'da hujjatlanmagan — bera olsa sana/summa ko'rsatiladi, bermasa sababi (documentError).
+     */
+    @Bean McpTool adeskMsCorrections() {
+        return tool("adesk_ms_corrections", "MoySklad cash/bank balance corrections («Корректировка остатков в кассе / на счете») from the MoySklad "
+                + "audit since the period start: number, kind, who and when created/changed/deleted it (with diff), and the correction document "
+                + "itself (date, sum) when MoySklad returns it. Read-only.", schema(), true, false, (a, p) -> {
+            java.time.LocalDateTime since = cfg.start().atStartOfDay();
+            List<MsAuditReader.MsAdjEvent> events = audit.corrections(since);
+            DateTimeFormatter dtf = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm");
+            Map<String, ObjectNode> docs = new HashMap<>();
+            ObjectNode r = om.createObjectNode();
+            ArrayNode rows = r.putArray("corrections");
+            for (MsAuditReader.MsAdjEvent e : events.stream().limit(MAX_ROWS).toList()) {
+                ObjectNode o = rows.addObject();
+                o.put("kind", "cashboxadjustment".equals(e.type()) ? "касса" : "ҳисоб").put("number", e.number()).put("event", e.event())
+                        .put("at", e.at() == null ? "" : e.at().format(dtf)).put("user", e.user()).put("source", e.source());
+                if (!e.diff().isEmpty()) o.put("diff", e.diff());
+                if (e.entityPath().isEmpty()) continue;
+                ObjectNode d = docs.computeIfAbsent(e.entityPath(), path -> {
+                    ObjectNode x = om.createObjectNode();
+                    try {
+                        MsAuditReader.MsAdjDoc doc = audit.document(path);
+                        x.put("number", doc.number()).put("moment", doc.moment() == null ? "" : doc.moment().format(dtf));
+                        if (doc.sumTiyin() != null) x.put("sumSom", doc.sumTiyin() / 100.0);
+                        if (doc.applicable() != null) x.put("applicable", doc.applicable());
+                        x.set("fields", om.valueToTree(doc.fields()));
+                        x.set("refs", om.valueToTree(doc.refs()));
+                        x.put("raw", doc.raw());
+                    } catch (Exception ex) {
+                        x.put("error", String.valueOf(ex.getMessage()));
+                    }
+                    return x;
+                });
+                if (d.has("error")) o.put("documentError", d.path("error").asText());
+                else o.set("document", d);
+            }
+            r.put("summary", events.isEmpty() ? "MoySklad audit'ida " + fmt(cfg.start()) + " dan beri korrektirovka yo'q"
+                    : events.size() + " ta korrektirovka hodisasi (" + fmt(cfg.start()) + " dan beri)");
+            return r;
+        });
+    }
+
     @Bean McpTool adeskAccountBalances() {
         return tool("adesk_account_balances", "Current balance of every account in MoySklad and Adesk side by side, plus Adesk accounts that are "
                 + "not linked to any MoySklad account (msAccountKey/adeskAccountId values for link_account).", schema(), true, false, (a, p) -> {
@@ -335,7 +379,7 @@ public class AdeskMcpTools {
     /** Testlar va ro'yxat tartibi uchun. */
     List<McpTool> all() {
         return List.of(adeskStatus(), adeskCheck(), adeskFindDifferences(), adeskErrors(), adeskDocument(), adeskAccountBalances(),
-                adeskFixPreview(), adeskFixApply(), adeskFixStatus());
+                adeskFixPreview(), adeskFixApply(), adeskFixStatus(), adeskMsCorrections());
     }
 
     /* ==================== JSON ==================== */

@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-/** 🤖 Claude ko'radigan 9 ta Adesk vositasi. */
+/** 🤖 Claude ko'radigan 10 ta Adesk vositasi. */
 class AdeskMcpToolsTest {
 
     static final ObjectMapper OM = new ObjectMapper();
@@ -66,9 +66,10 @@ class AdeskMcpToolsTest {
     JsonNode call(String name, String args) throws Exception { return byName.get(name).call(OM.readTree(args), P); }
 
     @Test
-    void listsExactlyNineToolsWithSchemas() {
+    void listsExactlyTenToolsWithSchemas() {
         assertEquals(List.of("adesk_status", "adesk_check", "adesk_find_differences", "adesk_errors", "adesk_document",
-                "adesk_account_balances", "adesk_fix_preview", "adesk_fix_apply", "adesk_fix_status"), new ArrayList<>(byName.keySet()));
+                "adesk_account_balances", "adesk_fix_preview", "adesk_fix_apply", "adesk_fix_status", "adesk_ms_corrections"),
+                new ArrayList<>(byName.keySet()));
         for (McpTool t : byName.values()) {
             assertEquals("object", t.inputSchema().path("type").asText(), t.name());
             assertFalse(t.description().isBlank());
@@ -77,6 +78,36 @@ class AdeskMcpToolsTest {
         assertTrue(byName.get("adesk_fix_apply").annotations().path("destructiveHint").asBoolean());
         assertTrue(byName.get("adesk_fix_apply").description().contains("Telegram"));
         assertEquals(List.of("action", "target"), OM.convertValue(byName.get("adesk_fix_preview").inputSchema().path("required"), List.class));
+    }
+
+    /** 2026-12-04: MoySklad korrektirovkalari audit'dan — sana/raqam avtomatik topilishini tekshirish uchun (faqat o'qiydi). */
+    @Test
+    void msCorrectionsListsAuditEventsAndTheirDocuments() throws Exception {
+        LocalDateTime since = LocalDate.of(2026, 9, 1).atStartOfDay();
+        when(audit.corrections(since)).thenReturn(List.of(
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "create", "00009", LocalDateTime.of(2026, 12, 3, 15, 20), "jaxongir@nsb", "app",
+                        "entity/cashboxadjustment/u9", ""),
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "update", "00009", LocalDateTime.of(2026, 12, 3, 15, 25), "jaxongir@nsb", "app",
+                        "entity/cashboxadjustment/u9", "{\"moment\":{}}"),
+                new MsAuditReader.MsAdjEvent("accountadjustment", "create", "00011", LocalDateTime.of(2026, 12, 4, 10, 0), "aziz@nsb", "app",
+                        "entity/accountadjustment/a1", "")));
+        when(audit.document("entity/cashboxadjustment/u9")).thenReturn(new MsAuditReader.MsAdjDoc("00009", LocalDateTime.of(2026, 10, 31, 14, 0),
+                -5458052100L, true, List.of("name", "moment", "sum", "organization"), List.of("organization=organization/org1"), "{\"name\":\"00009\"}"));
+        when(audit.document("entity/accountadjustment/a1")).thenThrow(new IllegalStateException("MoySklad HTTP 404: not found"));
+        JsonNode r = call("adesk_ms_corrections", "{}");
+        JsonNode c = r.path("corrections");
+        assertEquals(3, c.size(), r.toString());
+        assertEquals("00009", c.get(0).path("number").asText());
+        assertEquals("касса", c.get(0).path("kind").asText());
+        assertEquals("03.12.2026 15:20", c.get(0).path("at").asText());
+        assertEquals("31.10.2026 14:00", c.get(0).path("document").path("moment").asText());
+        assertEquals(-54580521.0, c.get(0).path("document").path("sumSom").asDouble());
+        assertEquals("organization=organization/org1", c.get(0).path("document").path("refs").path(0).asText(), "qaysi hisob — keyingi qadam uchun");
+        assertEquals("ҳисоб", c.get(2).path("kind").asText());
+        assertTrue(c.get(2).path("documentError").asText().contains("404"), c.get(2).toString());
+        verify(audit, times(1)).document("entity/cashboxadjustment/u9");   // bir hujjat bir marta o'qiladi
+        assertTrue(r.path("summary").asText().contains("3"), r.path("summary").asText());
+        assertTrue(byName.get("adesk_ms_corrections").annotations().path("readOnlyHint").asBoolean());
     }
 
     @Test

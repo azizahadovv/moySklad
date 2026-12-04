@@ -114,6 +114,55 @@ class MsAuditReaderTest {
         assertFalse(new AdeskMsReader(ms).moneyDoc("cashin", "4f26").orElseThrow().applicable());
     }
 
+    /* ---------- 2026-12-04: MoySklad korrektirovkalari (API'da hujjat turi yo'q, audit'da bor: cashboxadjustment / accountadjustment) ---------- */
+
+    static String enc(String s) { return java.net.URLEncoder.encode(s, java.nio.charset.StandardCharsets.UTF_8); }
+
+    @Test
+    void correctionEventsAreReadFromAudit() throws Exception {
+        LocalDateTime since = LocalDateTime.of(2026, 9, 1, 0, 0);
+        when(ms.filterTime(since)).thenReturn("2026-08-31 22:00:00");
+        when(ms.fetchJsonQuiet(startsWith("audit?"))).thenReturn(null);
+        when(ms.fetchJsonQuiet("audit?limit=100&offset=0&filter=" + enc("entityType=cashboxadjustment;moment>=2026-08-31 22:00:00"))).thenReturn(OM.readTree("""
+                {"rows":[{"id":"c1","moment":"2026-12-03 13:20:00.000","uid":"jaxongir@newstarbukhara","source":"app","eventType":"create",
+                          "entityType":"cashboxadjustment"}]}"""));
+        when(ms.fetchJsonQuiet("audit/c1/events")).thenReturn(OM.readTree("""
+                {"rows":[
+                 {"name":"00009","eventType":"create","moment":"2026-12-03 13:20:00.000","uid":"jaxongir@newstarbukhara","source":"app",
+                  "entityType":"cashboxadjustment",
+                  "entity":{"meta":{"href":"https://api.moysklad.ru/api/remap/1.2/entity/cashboxadjustment/u9","type":"cashboxadjustment"}}},
+                 {"name":"00009","eventType":"update","moment":"2026-12-03 13:25:00.000","uid":"jaxongir@newstarbukhara","source":"app",
+                  "entityType":"cashboxadjustment","diff":{"moment":{"oldValue":"2026-12-03 13:19:00","newValue":"2026-10-31 12:00:00"}},
+                  "entity":{"meta":{"href":"https://api.moysklad.ru/api/remap/1.2/entity/cashboxadjustment/u9","type":"cashboxadjustment"}}}]}"""));
+        List<MsAuditReader.MsAdjEvent> l = new MsAuditReader(ms).corrections(since);
+        assertEquals(2, l.size(), l.toString());
+        MsAuditReader.MsAdjEvent e = l.get(0);
+        assertEquals("cashboxadjustment", e.type());
+        assertEquals("create", e.event());
+        assertEquals("00009", e.number());
+        assertEquals(LocalDateTime.of(2026, 12, 3, 15, 20), e.at(), "Moskva → Toshkent");
+        assertEquals("jaxongir@newstarbukhara", e.user());
+        assertEquals("entity/cashboxadjustment/u9", e.entityPath());
+        assertTrue(l.get(1).diff().contains("2026-10-31"), l.get(1).diff());
+    }
+
+    @Test
+    void correctionDocumentIsParsedWithLocalTime() throws Exception {
+        when(ms.fetchJsonQuiet("entity/cashboxadjustment/u9")).thenReturn(OM.readTree("""
+                {"name":"00009","moment":"2026-10-31 12:00:00.000","sum":-5458052100,"applicable":true,
+                 "organization":{"meta":{"href":"https://api.moysklad.ru/api/remap/1.2/entity/organization/org1"}}}"""));
+        MsAuditReader.MsAdjDoc d = new MsAuditReader(ms).document("entity/cashboxadjustment/u9");
+        assertEquals("00009", d.number());
+        assertEquals(LocalDateTime.of(2026, 10, 31, 14, 0), d.moment());
+        assertEquals(-5458052100L, d.sumTiyin());
+        assertEquals(Boolean.TRUE, d.applicable());
+        assertTrue(d.fields().contains("organization"), d.fields().toString());
+        assertEquals(List.of("organization=organization/org1"), d.refs());
+        assertTrue(d.raw().length() <= 1500);
+        when(ms.fetchJsonQuiet("entity/cashboxadjustment/none")).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> new MsAuditReader(ms).document("entity/cashboxadjustment/none"));
+    }
+
     @Test
     void findByNumberListsAllDocsWithThatNumber() throws Exception {
         when(ms.listAll(startsWith("entity/demand?filter=name%3D14729"), anyInt())).thenReturn(List.of(

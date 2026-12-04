@@ -292,8 +292,13 @@ public class AdeskDiffService {
             if (!t.planned()) ads.add(new Ad(t.id(), false, t.income(), Math.abs(t.signedTiyin()), t.date(), nz(t.description()), t.accountId(),
                     nz(t.accountName()), t.transfer(), t.pairedId(), true));
         stage.accept("Adesk majburiyatlari");
+        // 2026-12-03: «Faqat summa» rejimidagi xaridor qaytarishi pozitsiyasiz — Adesk unga isShipment=false beradi. Bot bog'lagan yozuv
+        // hujjat sifatida olinadi (avval 79 ta qaytarish «Adesk'da o'chirilgan» deb ko'rsatilardi); bog'lanmagan isShipment=false —
+        // Adesk pul operatsiyasidan o'zi yaratgani — avvalgidek olinmaydi.
+        Set<Long> botCommits = new HashSet<>();
+        for (AdeskLink l : repo.findByKind(COMMIT)) if (linked(l)) botCommits.add(l.getAdeskId());
         for (AdCommit c : ad.commitments(from, to))
-            if (c.shipment()) ads.add(new Ad(c.id(), true, c.type() == 1 || AdeskSyncService.tiyin(c.amount()) < 0,   // manfiy otgruzka — qaytarish
+            if (c.shipment() || botCommits.contains(c.id())) ads.add(new Ad(c.id(), true, c.type() == 1 || AdeskSyncService.tiyin(c.amount()) < 0,   // manfiy otgruzka — qaytarish
                     Math.abs(AdeskSyncService.tiyin(c.amount())), c.date(), nz(c.description()), null, "",
                     false, null, true));
 

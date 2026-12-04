@@ -98,6 +98,13 @@ class AdeskFreezeScreenTest {
         verify(opening).addKnown(k);
     }
 
+    /** 2026-12-04: kech kiritilgan qator ham ishlaydi — bot avval aniqlagan kuni bilan yozganini o'zi to'g'ri sanaga ko'chiradi. */
+    @Test
+    void correctionPromptSaysLateEntryIsMovedAutomatically() {
+        h.adminCallback(admin, new Session(), "adv", "zadj", 10L, 5);
+        verify(sender).edit(eq(10L), eq(5), contains("o'zi shu sanaga ko'chiradi"), any());
+    }
+
     @Test
     void badInputIsExplained() {
         Session s = new Session();

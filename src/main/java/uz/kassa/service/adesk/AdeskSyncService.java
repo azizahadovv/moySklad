@@ -618,6 +618,7 @@ public class AdeskSyncService {
             if (off.contains(k) || opening == null) continue;
             long delta = r.balances.getOrDefault(k, 0L) - opening - docs.getOrDefault(k, 0L) - done.getOrDefault(k, 0L);
             delta = syncKnownChanges(r, e.getValue(), k, J, known, delta);
+            delta = adoptUndated(r, e.getValue(), k, J, known, delta);
             if (delta == 0) continue;
             for (AdeskOpeningService.KnownAdj ka : known) {
                 if (!ka.accountKey().equals(k) || linked(J.get(ka.key())) || pendingAdj(J.get(ka.key()))) continue;
@@ -701,6 +702,82 @@ public class AdeskSyncService {
             }
         }
         return delta;
+    }
+
+    /**
+     * 2026-12-04 (user: «қўлда иш қолмасин»): bot aniqlagan kuni bilan yozilgan raqamsiz korrektirovka keyin 🧊 → 📝 ga MoySklad'dagi
+     * sana va raqam bilan kiritilsa — o'zi o'sha sanaga ko'chadi: eski yozuv o'chiriladi, ma'lum korrektirovka o'z sanasi va raqami bilan
+     * yoziladi; sana bir xil bo'lsa — yozuv joyida qoladi, raqam qo'shiladi. Avval bunday qator e'tiborsiz qolardi (farq 0, raqamsiz yozuv
+     * syncKnownChanges'ga kirmaydi). Faqat summalar aniq mos kelsa: juftlik (summasi teng) yoki hammasi birga (ro'yxatdagilar − raqamsizlar =
+     * MoySklad qoldig'idagi yangi farq). Mos kelmasa — hech narsaga tegilmaydi. Qaytadi — qolgan farq.
+     */
+    private long adoptUndated(AdeskRun r, long accId, String accKey, Map<String, AdeskLink> J, List<AdeskOpeningService.KnownAdj> known,
+                              long delta) {
+        List<AdeskLink> undated = new ArrayList<>();
+        for (AdeskLink l : J.values())
+            if (linked(l) && accKey.equals(l.getAccountKey()) && l.getSumTiyin() != null && l.getDocDate() != null
+                    && (l.getHash() == null || l.getHash().isBlank())) undated.add(l);
+        if (undated.isEmpty()) return delta;
+        undated.sort(Comparator.comparing(AdeskLink::getDocDate).thenComparing(AdeskLink::getMsKey));
+        List<AdeskOpeningService.KnownAdj> open = new ArrayList<>();
+        for (AdeskOpeningService.KnownAdj ka : known) {
+            if (!ka.accountKey().equals(accKey)) continue;
+            AdeskLink same = J.get(ka.key());   // sana bir xil — kalit raqamsiz yozuvniki bilan bir xil
+            // yangi farqqa o'zi sig'adigan qator — bu yangi korrektirovka: odatiy yo'l yozadi, eski yozuvning sanasi o'zgarmaydi
+            boolean fitsNew = delta != 0 && Long.signum(ka.signedTiyin()) == Long.signum(delta) && Math.abs(ka.signedTiyin()) <= Math.abs(delta);
+            if (fitsNew && !undated.contains(same)) continue;
+            if (undated.contains(same) || (!linked(same) && !pendingAdj(same))) open.add(ka);
+        }
+        if (open.isEmpty()) return delta;
+        List<AdeskLink> restU = new ArrayList<>(undated);
+        List<AdeskOpeningService.KnownAdj> restK = new ArrayList<>();
+        for (AdeskOpeningService.KnownAdj ka : open) {   // 1) juftlik: summasi teng
+            if (r.stopped()) return delta;
+            AdeskLink u = J.get(ka.key());
+            if (u == null || !restU.contains(u) || u.getSumTiyin() != ka.signedTiyin()) {
+                u = null;
+                for (AdeskLink x : restU) if (x.getSumTiyin() == ka.signedTiyin()) { u = x; break; }
+            }
+            if (u != null && adopt(r, accId, accKey, List.of(u), List.of(ka))) restU.remove(u);
+            else restK.add(ka);
+        }
+        if (restK.isEmpty() || restU.isEmpty() || r.stopped()) return delta;
+        long kSum = restK.stream().mapToLong(AdeskOpeningService.KnownAdj::signedTiyin).sum();
+        long uSum = restU.stream().mapToLong(AdeskLink::getSumTiyin).sum();
+        if (kSum - uSum == delta && adopt(r, accId, accKey, restU, restK)) return 0;   // 2) hammasi birga (summa ham o'zgargan)
+        return delta;
+    }
+
+    /** Raqamsiz yozuv(lar) → ma'lum korrektirovka(lar). true — bajarildi; Adesk xatosida eslatma, false (keyingi to'liq sinxronda qayta). */
+    private boolean adopt(AdeskRun r, long accId, String accKey, List<AdeskLink> us, List<AdeskOpeningService.KnownAdj> ks) {
+        String was = us.stream().map(u -> u.getDocDate().format(RU_DATE)).distinct().collect(java.util.stream.Collectors.joining(", "));
+        String nums = ks.stream().map(k -> "№" + k.number() + " (" + k.date().format(RU_DATE) + ")").collect(java.util.stream.Collectors.joining(", "));
+        try {
+            if (us.size() == 1 && ks.size() == 1 && us.get(0).getMsKey().equals(ks.get(0).key()) && us.get(0).getSumTiyin() == ks.get(0).signedTiyin()) {
+                AdeskLink l = us.get(0);   // sana bir xil — joyida raqam qo'shiladi
+                AdeskOpeningService.KnownAdj ka = ks.get(0);
+                ObjectNode n = adjNode(r, accId, l.getDocDate(), ka.number(), ka.signedTiyin(), l.getMsKey());
+                n.remove("importedId");
+                n.put("id", l.getAdeskId());
+                ad.updateTransactions(List.of(n));
+                l.setHash(ka.number());
+                l.setName("Корректировка №" + ka.number());
+                save(r, l);
+                r.inc("adj.numbered");
+                r.note("Korrektirovka " + nums + ": MoySklad raqami Adesk'dagi yozuvga qo'shildi");
+                return true;
+            }
+            ad.removeTransactions(us.stream().map(AdeskLink::getAdeskId).toList());
+            for (AdeskLink u : us) { u.setStatus(DELETED); save(r, u); }
+        } catch (AdeskException ex) {
+            if (ex.fatal) throw ex;
+            r.note("Korrektirovka " + nums + " ko'chirilmadi: " + ex.getMessage() + " — keyingi to'liq sinxronda qayta uriniladi");
+            return false;
+        }
+        for (AdeskOpeningService.KnownAdj ka : ks) writeAdjustment(r, accId, accKey, ka.date(), ka.number(), ka.signedTiyin(), ka.key(), false);
+        r.inc("adj.moved");
+        r.note("Korrektirovka " + nums + ": bot " + was + " sanasi bilan yozgan edi — MoySklad sanasiga ko'chirildi");
+        return true;
     }
 
     /**

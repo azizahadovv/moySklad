@@ -416,4 +416,26 @@ class AdeskDiffServiceTest {
         commits.add(new AdCommit(4200, 2, new BigDecimal("-500.00"), LocalDate.of(2026, 11, 2), 900L, "MS Возврат покупателя №00007", true, 967986L));
         assertEquals(List.of(), svc.compute(FROM, TO).diffs());
     }
+
+    /**
+     * 2026-12-03 prod: «Faqat summa» rejimidagi qaytarish pozitsiyasiz yozuv — Adesk unga isShipment=false beradi. Bot bog'lagan bo'lsa
+     * u hujjat: «topilmadi (Adesk'da o'chirilgan)» deyilmaydi (28 ta noyabr qaytarishi shunday noto'g'ri ko'rsatilgan edi).
+     */
+    @Test
+    void sumModeReturnWithoutShipmentFlagMatchesTheReturn() {
+        goods.put("salesreturn", List.of(new MsGoodsDoc("sr-1", "salesreturn", "00348", LocalDate.of(2026, 11, 21), 600_000_00L, ORG, "cp-1",
+                "counterparty", "", true, List.of())));
+        link(AdeskLink.COMMIT, "sr-1", 129141114L, AdeskLink.OK, AdeskLink.FROM_MS, "salesreturn");
+        commits.add(new AdCommit(129141114, 2, new BigDecimal("-600000.00"), LocalDate.of(2026, 11, 21), 900L,
+                "MS Возврат покупателя №00348 · Jamshid aka", false, 967986L));
+        assertEquals(List.of(), svc.compute(FROM, TO).diffs());
+    }
+
+    /** Adesk pul operatsiyasidan o'zi yaratgan majburiyat (isShipment=false, bog'lanmagan) avvalgidek hujjat sanalmaydi. */
+    @Test
+    void unlinkedNonShipmentCommitmentIsStillIgnored() {
+        commits.add(new AdCommit(9003, 2, new BigDecimal("-600000.00"), LocalDate.of(2026, 11, 21), 900L,
+                "MS Возврат покупателя №00348", false, 967986L));
+        assertEquals(List.of(), svc.compute(FROM, TO).diffs());
+    }
 }

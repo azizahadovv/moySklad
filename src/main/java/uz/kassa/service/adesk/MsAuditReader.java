@@ -41,6 +41,76 @@ public class MsAuditReader {
         return out;
     }
 
+    /** MoySklad korrektirovkasi bo'yicha audit hodisasi. type — cashboxadjustment / accountadjustment; entityPath — «entity/…/id». */
+    public record MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff) {}
+
+    /**
+     * Korrektirovka hujjatining o'zi (MoySklad bersa). moment — Toshkent vaqti; fields — hujjat maydonlari nomi; refs — havola maydonlari
+     * «maydon=tur/id» (yuridik shaxs, hisob — qaysi hisobga tegishli ekani; raw qisqartirilganda ham ko'rinsin); raw — qisqa JSON.
+     */
+    public record MsAdjDoc(String number, LocalDateTime moment, Long sumTiyin, Boolean applicable, List<String> fields, List<String> refs, String raw) {}
+
+    private static final List<String> ADJ_TYPES = List.of("cashboxadjustment", "accountadjustment");
+    private static final int PAGE = 100, MAX_PAGES = 10, RAW_MAX = 1500;
+
+    /**
+     * 2026-12-04: MoySklad «Корректировка остатков в кассе / на счете» — JSON API hujjatlar ro'yxatida yo'q, lekin audit'da bor
+     * (entityType cashboxadjustment / accountadjustment). since dan beri hodisalar (yaratish, o'zgartirish, o'chirish), vaqt bo'yicha.
+     * Yaratish hodisasida diff bo'lmaydi (hujjat sanasi va summasi yo'q) — ular {@link #document} dan yoki o'zgartirish diff'idan olinadi.
+     */
+    public List<MsAdjEvent> corrections(LocalDateTime since) {
+        List<MsAdjEvent> out = new ArrayList<>();
+        String from = ms.filterTime(since);
+        for (String type : ADJ_TYPES) {
+            for (int page = 0; page < MAX_PAGES; page++) {
+                String f = java.net.URLEncoder.encode("entityType=" + type + ";moment>=" + from, java.nio.charset.StandardCharsets.UTF_8);
+                JsonNode root = ms.fetchJsonQuiet("audit?limit=" + PAGE + "&offset=" + page * PAGE + "&filter=" + f);
+                if (root == null) break;
+                JsonNode rows = root.path("rows");
+                for (JsonNode ctx : rows) {
+                    JsonNode ev = ms.fetchJsonQuiet("audit/" + ctx.path("id").asText() + "/events");
+                    if (ev == null) continue;
+                    for (JsonNode e : ev.path("rows")) {
+                        String t = e.path("entityType").asText(type);
+                        if (!ADJ_TYPES.contains(t)) continue;
+                        String diff = e.has("diff") ? e.get("diff").toString() : "";
+                        if (diff.length() > DIFF_MAX) diff = diff.substring(0, DIFF_MAX - 1) + "…";
+                        out.add(new MsAdjEvent(t, e.path("eventType").asText(""), e.path("name").asText(""), ms.dtOf(e, "moment"),
+                                e.path("uid").asText(""), e.path("source").asText(""), path(e.path("entity").path("meta").path("href").asText("")), diff));
+                    }
+                }
+                if (rows.size() < PAGE) break;
+            }
+        }
+        out.sort(Comparator.comparing(MsAdjEvent::at, Comparator.nullsLast(Comparator.naturalOrder())));
+        return out;
+    }
+
+    /** Korrektirovka hujjatini o'qish (hujjat turi API'da hujjatlanmagan — bera olmasa exception, sababi bilan). */
+    public MsAdjDoc document(String path) {
+        JsonNode j = ms.fetchJsonQuiet(path);
+        if (j == null) throw new IllegalStateException("MoySklad javobi bo'sh: " + path);
+        List<String> fields = new ArrayList<>(), refs = new ArrayList<>();
+        j.fieldNames().forEachRemaining(fields::add);
+        for (String f : fields) {
+            String href = j.path(f).path("meta").path("href").asText("");
+            if (f.equals("meta") || href.isEmpty()) continue;
+            String rel = path(href);
+            int q = rel.indexOf('?');
+            refs.add(f + "=" + (q < 0 ? rel : rel.substring(0, q)).replaceFirst("^entity/", ""));
+        }
+        String raw = j.toString();
+        if (raw.length() > RAW_MAX) raw = raw.substring(0, RAW_MAX - 1) + "…";
+        return new MsAdjDoc(j.path("name").asText(""), ms.dtOf(j, "moment"), j.path("sum").isNumber() ? j.path("sum").asLong() : null,
+                j.path("applicable").isBoolean() ? j.path("applicable").asBoolean() : null, fields, refs, raw);
+    }
+
+    /** «https://api.moysklad.ru/api/remap/1.2/entity/x/id» → «entity/x/id». */
+    private static String path(String href) {
+        int i = href.indexOf("/1.2/");
+        return i < 0 ? href : href.substring(i + 5);
+    }
+
     /** API orqali qilingan (bot) amal. Odam MoySklad oynasida qilgani — «app». */
     public static boolean botSource(MsAuditEvent e) { return "remap-1.2".equals(e.source()); }
 }

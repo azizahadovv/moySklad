@@ -460,6 +460,26 @@ class AdeskCheckDailyTest {
         assertFalse(res.equal(), "sababi ma'lum bo'lsa ham farq yashirilmaydi (xavfsiz variant)");
     }
 
+    /**
+     * 2026-12-03 prod: «Faqat summa» qaytarishi Adesk'da isShipment=false. Bot bog'lagan bo'lsa — hujjat sonida va «ℹ️ Возврат покупателя»
+     * qatorida sanaladi (avval 79 ta qaytarish «Adesk'da yo'q» ko'rinardi). Bog'lanmagan isShipment=false (Adesk o'zi yaratgan) — sanalmaydi.
+     */
+    @Test
+    void linkedSumModeReturnIsCountedAsADocument() {
+        when(cfg.returnsNegative()).thenReturn(true);
+        when(msr.countDocs(eq("salesreturn"), any(), any())).thenReturn(1);
+        links.computeIfAbsent(AdeskLink.COMMIT, k -> new ArrayList<>()).add(AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("sr")
+                .adeskId(4200L).status(AdeskLink.OK).origin(AdeskLink.FROM_MS).msType("salesreturn").name("00348").build());
+        when(ad.commitments(any(), any())).thenReturn(List.of(
+                new AdeskClient.AdCommit(4200, 2, new BigDecimal("-600000.00"), LocalDate.of(2026, 10, 21), 900L,
+                        "MS Возврат покупателя №00348 · Jamshid aka", false, 967986L),
+                new AdeskClient.AdCommit(4300, 2, new BigDecimal("-100.00"), LocalDate.of(2026, 10, 22), 900L,
+                        "MS Возврат покупателя №00999", false, 967986L)));
+        String h = svc.check().html();
+        assertTrue(h.contains("Отгрузка + возврат поставщику: MoySklad 1 · Adesk 1 ✅"), h);
+        assertTrue(h.contains("ℹ️ Возврат покупателя: 1 та · <b>600 000</b> сўм"), h);
+    }
+
     /* ---------- deploy'dan keyin: Выручка farqi hujjatlar bo'yicha, P&L yo'li sababi ---------- */
 
     @Test
