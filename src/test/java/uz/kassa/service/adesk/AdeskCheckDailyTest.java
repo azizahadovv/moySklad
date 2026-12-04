@@ -461,6 +461,28 @@ class AdeskCheckDailyTest {
     }
 
     /**
+     * 2026-12-04 (user: «sodda va ishlaydigan yechim»): Adesk ОПиУ xaridor qaytarishini Выручка'dan ayirmaydi (manfiy otgruzka rad
+     * etiladi, Adesk'da qaytarish turi yo'q). Farq aynan o'sha oy qaytarishlariga teng bo'lsa — ⚠️ emas, ℹ️ izoh va hisobot «teng».
+     * Sozlama adesk.pnlReturnsOk (0 — avvalgi ⚠️).
+     */
+    @Test
+    void revenueDifferenceOfExactlyTheReturnsIsNotAWarning() {
+        when(cfg.pnlReturnsExplained()).thenReturn(true);
+        when(cfg.returnsNegative()).thenReturn(true);
+        when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));
+        profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{99_500_00, 60_000_00}));
+        sales(10, 100_000_00);
+        when(msr.goodsDocsLite(eq("salesreturn"), any(), any())).thenAnswer(inv -> YearMonthIs(inv.getArgument(1), 10)
+                ? List.of(new AdeskMsReader.MsGoodsDoc("sr", "salesreturn", "7", LocalDate.of(2026, 10, 9), 500_00, ORG, "cp", "counterparty", "", true, List.of()))
+                : List.of());
+        AdeskCheckService.Result res = svc.check();
+        assertFalse(res.html().contains("• 10.2026 · Выручка:"), res.html());
+        assertTrue(res.html().contains("ℹ️ 10.2026 · Выручка: Adesk = MS + возвратлар 500"), res.html());
+        assertTrue(res.html().contains("Adesk ОПиУ возвратни Выручка'дан айирмайди"), res.html());
+        assertFalse(res.html().contains("(Выручка'дан айирилади)"), "eski noto'g'ri izoh: " + res.html());
+    }
+
+    /**
      * 2026-12-03 prod: «Faqat summa» qaytarishi Adesk'da isShipment=false. Bot bog'lagan bo'lsa — hujjat sonida va «ℹ️ Возврат покупателя»
      * qatorida sanaladi (avval 79 ta qaytarish «Adesk'da yo'q» ko'rinardi). Bog'lanmagan isShipment=false (Adesk o'zi yaratgan) — sanalmaydi.
      */

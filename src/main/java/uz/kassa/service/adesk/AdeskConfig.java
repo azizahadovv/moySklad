@@ -104,6 +104,14 @@ public class AdeskConfig {
      */
     public static final String AUTO_ADJ = "adesk.autoAdj", AUTO_ADJ_FROM = "adesk.autoAdjFrom", AUTO_ADJ_LOG = "adesk.autoAdjLog";
 
+    /**
+     * 2026-12-04 (user: «sodda va ishlaydigan yechim»): Adesk ОПиУ xaridor qaytarishini Выручка'dan ayirmaydi (Adesk'da qaytarish turi
+     * yo'q, manfiy otgruzka rad etiladi). 🧮 da Выручка farqi aynan o'sha oy qaytarishlariga teng bo'lsa — ⚠️ emas, ℹ️ izoh. «0» — avvalgi ⚠️.
+     */
+    public static final String PNL_RETURNS_OK = "adesk.pnlReturnsOk";
+
+    public boolean pnlReturnsExplained() { return !"0".equals(settings.get(PNL_RETURNS_OK).orElse("1").trim()); }
+
     public String autoAdj() {
         String v = settings.get(AUTO_ADJ).orElse("").trim();
         return "preview".equals(v) || "on".equals(v) ? v : "off";

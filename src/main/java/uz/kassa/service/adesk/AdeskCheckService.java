@@ -326,7 +326,7 @@ public class AdeskCheckService {
             if (commitIds.contains(c.id()) && c.description().startsWith("MS Возврат покупателя")) { retN++; retSum += AdeskSyncService.tiyin(c.amount()); }
         if (retN > 0)
             sb.append("ℹ️ Возврат покупателя: ").append(retN).append(" та · <b>").append(fmtTiyin(Math.abs(retSum))).append("</b> сўм — ")
-              .append(cfg.returnsNegative() ? "Adesk'да манфий отгрузка (Выручка'дан айирилади)\n" : "MoySklad тушумдан айиради, Adesk айирмайди\n");
+              .append(cfg.returnsNegative() ? "Adesk'да манфий ёзув (Adesk ОПиУ Выручка'дан айирмайди)\n" : "MoySklad тушумдан айиради, Adesk айирмайди\n");
 
         /* ---------- B8: P&L (метод начисления) — Выручка ва Себестоимость ойма-ой ---------- */
         List<Object[]> pnlRows = new ArrayList<>(), revRows = new ArrayList<>();
@@ -382,7 +382,15 @@ public class AdeskCheckService {
                 String mon = m.format(MY), revState = revOk ? "тенг" : "фарқ", revWhy = "";
                 // Adesk xaridor qaytarishini Выручка'dan ayirmasa — farq «Возврат покупателя» summasiga teng bo'lsa, sababi
                 // yoziladi, lekin farq yashirilmaydi (xavfsiz variant, 2026-11-30)
-                if (!revOk && returns > 0 && Math.abs((adR - msRev) - returns) <= PNL_TOL) { revWhy = " — сабаби: возвратлар"; revState = "фарқ (возвратлар)"; }
+                boolean byReturns = !revOk && returns > 0 && Math.abs((adR - msRev) - returns) <= PNL_TOL;
+                if (byReturns) { revWhy = " — сабаби: возвратлар"; revState = "фарқ (возвратлар)"; }
+                // 2026-12-04 (user): Adesk'da qaytarish turi yo'q — farq aynan qaytarishlarga teng bo'lsa ⚠️ emas, ℹ️ izoh (sozlama)
+                if (byReturns && cfg.pnlReturnsExplained()) {
+                    revOk = true;
+                    revState = "тенг (возвратлардан ташқари)";
+                    pnlInfo.add("ℹ️ " + mon + " · Выручка: Adesk = MS + возвратлар " + fmtTiyin(returns)
+                            + " (Adesk ОПиУ возвратни Выручка'дан айирмайди)");
+                }
                 String costState;
                 if (adC == null) costState = "солиштирилмади";
                 else if (retail != 0) { costState = "чакана таннархи ажратилмайди"; costSkipped = true; }
