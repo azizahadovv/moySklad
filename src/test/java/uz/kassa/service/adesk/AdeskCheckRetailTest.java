@@ -39,7 +39,7 @@ class AdeskCheckRetailTest {
         when(cfg.catTransfer()).thenReturn("Перемещение");
         when(cfg.catAdjust()).thenReturn("Корректировка остатков");
         when(msr.moneySnapshot(any(), any(), any())).thenReturn(new AdeskMsReader.MoneySnap(Map.of(), List.of(), true));
-        when(msr.countDocs(anyString(), any(), any())).thenAnswer(inv -> switch (inv.<String>getArgument(0)) {
+        when(msr.countTransferable(anyString(), any(), any())).thenAnswer(inv -> switch (inv.<String>getArgument(0)) {
             case "demand" -> 10;
             case "retaildemand" -> 7;
             case "retailsalesreturn" -> 2;
@@ -52,7 +52,7 @@ class AdeskCheckRetailTest {
     void retailIsCountedOnlyWhenOn() {
         String off = svc.check().html();
         assertTrue(off.contains("Отгрузка + возврат поставщику"), off);
-        verify(msr, never()).countDocs(eq("retaildemand"), any(), any());
+        verify(msr, never()).countTransferable(eq("retaildemand"), any(), any());
         when(cfg.retail()).thenReturn(true);
         String on = svc.check().html();
         assertTrue(on.contains("Отгрузка + розница + возврат поставщику: MoySklad 17"), on);
@@ -61,7 +61,7 @@ class AdeskCheckRetailTest {
     @Test
     void forbiddenRetailDoesNotBreakTheReport() {
         when(cfg.retail()).thenReturn(true);
-        when(msr.countDocs(eq("retaildemand"), any(), any())).thenThrow(new MsAuthException(403, "https://ms/entity/retaildemand"));
+        when(msr.countTransferable(eq("retaildemand"), any(), any())).thenThrow(new MsAuthException(403, "https://ms/entity/retaildemand"));
         AdeskCheckService.Result res = svc.check();
         assertTrue(res.html().contains("Розничная продажа") && res.html().contains("ўқилмади"), res.html());
         assertFalse(res.equal());
@@ -70,7 +70,7 @@ class AdeskCheckRetailTest {
     @Test
     void unauthorizedStillStopsTheReport() {
         when(cfg.retail()).thenReturn(true);
-        when(msr.countDocs(eq("retaildemand"), any(), any())).thenThrow(new MsAuthException(401, "https://ms/entity/retaildemand"));
+        when(msr.countTransferable(eq("retaildemand"), any(), any())).thenThrow(new MsAuthException(401, "https://ms/entity/retaildemand"));
         assertThrows(MsAuthException.class, () -> svc.check());
     }
 }

@@ -110,6 +110,7 @@ public class AdeskCheckService {
         long msTotal = 0, adTotal = 0;
         Set<Long> linkedAcc = new HashSet<>();
         Map<Long, String> linkedName = new LinkedHashMap<>();   // Adesk hisob id → MoySklad nomi (manfiy kunlar uchun)
+        Map<Long, String> adToMsKey = new HashMap<>();          // Adesk hisob id → MoySklad hisob kaliti (MoySklad kunlik qoldig'i uchun)
         for (MsAccount a : accs) {
             String name = AdeskSyncService.accountName(a, orgById.get(a.orgId()), nameCnt);
             long ms = bal.getOrDefault(a.key(), 0L) - msAfter.getOrDefault(a.key(), 0L);
@@ -123,6 +124,7 @@ public class AdeskCheckService {
             }
             linkedAcc.add(aa.id());
             linkedName.put(aa.id(), name);
+            adToMsKey.put(aa.id(), a.key());
             long adv = AdeskSyncService.tiyin(aa.amount()) - adAfter.getOrDefault(aa.id(), 0L);
             msTotal += ms; adTotal += adv;
             accRows.add(new Object[]{name, som(ms), som(adv), som(ms - adv), ms == adv ? "тенг" : "фарқ"});
@@ -151,12 +153,29 @@ public class AdeskCheckService {
             sb.append("⚠️ 🧊 Бошланғич қолдиқ музлатилмаган — давр ичидаги корректировка бошланғич қолдиққа сингиб кетган бўлиши мумкин. ")
               .append("🧊 Музлатиш экранида MoySklad 01.09 «Начальный остаток» билан солиштиринг.\n");
         // 2026-12-03 (user): korrektirovka singib ketgani uchun Adesk'da qoldiq minusga tushgan — kunma-kun ko'rsatiladi
-        List<String> neg = negativeDays(adAccById, linkedName, adTx, from, to);
-        if (!neg.isEmpty()) {
-            sb.append("⚠️ Adesk'да манфий қолдиқ кунлари: ").append(neg.size()).append(" та ҳисоб — бошланғич қолдиқ камида энг паст қиймат ")
-              .append("қадар кам (корректировка сингиб кетган ёки MoySklad'да ҳам манфий). 🧊 да MoySklad 01.09 қолдиғи ва корректировкани киритинг:\n");
-            neg.stream().limit(SHOW).forEach(x -> sb.append(x).append("\n"));
-            if (neg.size() > SHOW) sb.append("   … яна ").append(neg.size() - SHOW).append(" та\n");
+        // 2026-12-04: MoySklad'ning o'z kunlik qoldig'i bilan solishtiriladi — o'sha kunlar MoySklad'da ham manfiy bo'lsa, bu farq emas
+        Map<String, Map<LocalDate, Long>> msMoves = new HashMap<>();
+        for (MsMoneyDoc d : docs) msMoves.computeIfAbsent(d.accountKey(), k -> new HashMap<>()).merge(d.date(), d.signedTiyin(), Long::sum);
+        for (AdeskLink l : adjLinks)   // MoySklad korrektirovkalari (Adesk'ka o'z sanasi bilan yozilgan)
+            if (AdeskSyncService.linked(l) && l.getAccountKey() != null && l.getDocDate() != null && l.getSumTiyin() != null)
+                msMoves.computeIfAbsent(l.getAccountKey(), k -> new HashMap<>()).merge(l.getDocDate(), l.getSumTiyin(), Long::sum);
+        List<String> negDiff = new ArrayList<>(), negSame = new ArrayList<>();
+        for (NegRun n : negativeDays(adAccById, linkedName, adTx, from, to)) {
+            String key = adToMsKey.get(n.adId());
+            Map<LocalDate, Long> msNeg = key == null ? null : msNegativeDays(bal.getOrDefault(key, 0L), msMoves.getOrDefault(key, Map.of()), from, to, today);
+            if (msNeg != null && msNeg.equals(n.days())) negSame.add(n.text());
+            else negDiff.add(n.text() + " · MoySklad'да " + (msNeg == null || msNeg.isEmpty() ? "манфий эмас" : "бошқа кунлар (" + msNeg.size() + " кун)"));
+        }
+        if (!negDiff.isEmpty()) {
+            sb.append("⚠️ Adesk'да манфий қолдиқ кунлари: ").append(negDiff.size()).append(" та ҳисоб — MoySklad кунлик қолдиғидан фарқ қилади ")
+              .append("(бошланғич қолдиқ ёки корректировка санаси). 🧊 да MoySklad 01.09 қолдиғи ва корректировкани текширинг:\n");
+            negDiff.stream().limit(SHOW).forEach(x -> sb.append(x).append("\n"));
+            if (negDiff.size() > SHOW) sb.append("   … яна ").append(negDiff.size() - SHOW).append(" та\n");
+        }
+        if (!negSame.isEmpty()) {
+            sb.append("ℹ️ Манфий қолдиқ кунлари (MoySklad'да ҳам худди шундай): ").append(negSame.size()).append(" та ҳисоб\n");
+            negSame.stream().limit(SHOW).forEach(x -> sb.append(x).append("\n"));
+            if (negSame.size() > SHOW) sb.append("   … яна ").append(negSame.size() - SHOW).append(" та\n");
         }
 
         /* ---------- 2. pul harakati statyalar bo'yicha ---------- */
@@ -261,15 +280,20 @@ public class AdeskCheckService {
         Map<String, String> ge = AdeskMsReader.goodsEntities(cfg.retail());   // B7: chakana — sozlama yoqiq bo'lsa
         long msOutDocs = 0, msInDocs = 0;
         List<String> unread = new ArrayList<>();
+        Map<String, Long> msByType = new LinkedHashMap<>();   // tur → MoySklad'dagi Adesk'ka o'tadigan hujjatlar soni
+        Map<String, Boolean> outByType = new LinkedHashMap<>();
         for (var e : ge.entrySet()) {
             String dir = cfg.returnsNegative() && AdeskSyncService.customerReturn(e.getKey()) ? "out" : e.getValue();   // manfiy otgruzka
+            outByType.put(e.getKey(), "out".equals(dir));
             long n;
-            try { n = msr.countDocs(e.getKey(), from, to); }
+            // 2026-12-04: bot qoidasi bilan (проведён va summa > 0) — SKIP bog'lanishlarni ayirish проведён emaslarni ikki marta ayirardi
+            try { n = msr.countTransferable(e.getKey(), from, to); }
             catch (uz.kassa.service.moysklad.MsAuthException ex) {
                 if (!ex.forbidden()) throw ex;   // 401 — hisobot to'xtaydi (token)
                 unread.add(AdeskSyncService.ruName(e.getKey()));   // 403 — shu tur ko'rsatiladi, hisobot yuboriladi
                 continue;
             }
+            msByType.put(e.getKey(), n);
             if ("out".equals(dir)) msOutDocs += n; else msInDocs += n;
         }
         // Adesk pul operatsiyasi asosida o'zi yaratgan yozuvlar (isShipment=false) hujjat emas — sanalmaydi
@@ -283,27 +307,35 @@ public class AdeskCheckService {
         List<AdCommit> goods = commits.stream().filter(c -> c.shipment() && AdeskSyncService.goodsHead(c.description()) != null).toList();
         long adOutC = docCommits.stream().filter(c -> c.type() == 2).count();
         long adInC = docCommits.stream().filter(c -> c.type() == 1).count();
-        // bo'sh hujjatlar (0 so'm, pozitsiyasiz) Adesk'ka o'tmaydi — MoySklad tomonidan ayiriladi; xatolilar alohida ko'rsatiladi
+        // Adesk yozuvlari tur bo'yicha (izoh boshi «MS <tur> №…») — son farq qilsa qaysi turda ekani ko'rsatiladi
+        Map<String, Long> adByType = new LinkedHashMap<>();
+        for (AdCommit c : docCommits) {
+            String head = AdeskSyncService.goodsHead(c.description()), type = "?";
+            for (String ent : AdeskMsReader.ALL_GOODS.keySet())
+                if (head.startsWith("MS " + AdeskSyncService.ruName(ent) + " №")) { type = ent; break; }
+            adByType.merge((c.type() == 2 ? "out:" : "in:") + type, 1L, Long::sum);
+        }
+        // bo'sh hujjatlar (0 so'm) Adesk'ka o'tmaydi — MoySklad sanog'iga allaqachon kirmaydi (summa > 0), bu yerda faqat ma'lumot uchun
         Set<String> outTypes = new HashSet<>();
         for (var e : AdeskMsReader.ALL_GOODS.entrySet())
             if ("out".equals(e.getValue()) || cfg.returnsNegative() && AdeskSyncService.customerReturn(e.getKey())) outTypes.add(e.getKey());
-        long emptyOut = 0, emptyIn = 0, errOut = 0, errIn = 0;
+        long emptyDocs = 0, errOut = 0, errIn = 0;
         for (AdeskLink l : repo.findByKind(COMMIT)) {
             if (l.getDocDate() == null || l.getDocDate().isBefore(from) || l.getDocDate().isAfter(to)) continue;
             boolean out = outTypes.contains(l.getMsType());
-            if (SKIP.equals(l.getStatus())) { if (out) emptyOut++; else emptyIn++; }
+            if (SKIP.equals(l.getStatus())) { if (l.getError() != null && l.getError().startsWith("бўш ҳужжат")) emptyDocs++; }
             else if (ERROR.equals(l.getStatus())) { if (out) errOut++; else errIn++; }
         }
-        msOutDocs -= emptyOut;
-        msInDocs -= emptyIn;
         sb.append(line(cfg.retail() ? "Отгрузка + розница + возврат поставщику" : "Отгрузка + возврат поставщику", msOutDocs, adOutC).replace("\n", errOut > 0 ? " (хато " + errOut + ")\n" : "\n"));
+        if (msOutDocs != adOutC) sb.append(typeBreakdown(msByType, adByType, outByType, true));
         sb.append(line(cfg.retail() ? "Приёмка + возврат покупателя (+ розница)" : "Приёмка + возврат покупателя", msInDocs, adInC).replace("\n", errIn > 0 ? " (хато " + errIn + ")\n" : "\n"));
+        if (msInDocs != adInC) sb.append(typeBreakdown(msByType, adByType, outByType, false));
         if (!unread.isEmpty()) {
             sb.append("⚠️ MoySklad ruxsat bermadi (403) — ўқилмади: ").append(esc(String.join(", ", unread))).append("\n");
             equal = false;
         }
-        if (emptyOut + emptyIn > 0)
-            sb.append("ℹ️ Бўш ҳужжатлар (0 сўм, позициясиз): ").append(emptyOut + emptyIn).append(" та — ўтказилмайди\n");
+        if (emptyDocs > 0)
+            sb.append("ℹ️ Бўш ҳужжатлар (0 сўм, позициясиз): ").append(emptyDocs).append(" та — ўтказилмайди\n");
         if (msOutDocs != adOutC || msInDocs != adInC) equal = false;
 
         /* bog'lanmagan начислениялар: 2026-11-04 da shu tekshiruv yo'qligi sabab 4 384 ta takror (Выручка +3,94 mlrd) bir oy ko'rinmadi */
@@ -331,7 +363,7 @@ public class AdeskCheckService {
         /* ---------- B8: P&L (метод начисления) — Выручка ва Себестоимость ойма-ой ---------- */
         List<Object[]> pnlRows = new ArrayList<>(), revRows = new ArrayList<>();
         List<String> pnlBad = new ArrayList<>(), pnlInfo = new ArrayList<>();
-        boolean costCompared = false;
+        boolean costCompared = false, revByReturns = false;   // revByReturns — Выручка farqi faqat qaytarishlar (ℹ️) bo'lgan oy bor
         try {
             Optional<AdeskClient.Pnl> ap;
             String apErr = null;
@@ -387,6 +419,7 @@ public class AdeskCheckService {
                 // 2026-12-04 (user): Adesk'da qaytarish turi yo'q — farq aynan qaytarishlarga teng bo'lsa ⚠️ emas, ℹ️ izoh (sozlama)
                 if (byReturns && cfg.pnlReturnsExplained()) {
                     revOk = true;
+                    revByReturns = true;
                     revState = "тенг (возвратлардан ташқари)";
                     pnlInfo.add("ℹ️ " + mon + " · Выручка: Adesk = MS + возвратлар " + fmtTiyin(returns)
                             + " (Adesk ОПиУ возвратни Выручка'дан айирмайди)");
@@ -419,7 +452,9 @@ public class AdeskCheckService {
             equal = false;
         }
         sb.append(RULE).append("\n<b>P&amp;L</b> (метод начисления)\n");
-        if (pnlBad.isEmpty()) sb.append(costCompared ? "✅ Выручка ва себестоимость тенг\n" : "✅ Выручка тенг\n");
+        // «тенг» deyilmaydi, agar farq faqat qaytarishlar bo'lsa — sarlavha pastdagi ℹ️ qatorlariga zid bo'lmasin
+        if (pnlBad.isEmpty()) sb.append(revByReturns ? "✅ Выручка: фарқ фақат возвратлар (пастда)" + (costCompared ? " · себестоимость тенг\n" : "\n")
+                : costCompared ? "✅ Выручка ва себестоимость тенг\n" : "✅ Выручка тенг\n");
         else {
             sb.append("⚠️ Фарқ: ").append(pnlBad.size()).append(" та\n");
             pnlBad.stream().limit(SHOW).forEach(x -> sb.append(x).append("\n"));
@@ -537,7 +572,8 @@ public class AdeskCheckService {
         if (!trRows.isEmpty()) extra += "\n⚠️ Ўтказмада жуфти йўқ ҳужжатлар: " + trRows.size() + " та (Excel: «Ўтказма фарқи»)";
         if (!missRows.isEmpty()) extra += "\n⚠️ Adesk'га ўтмаган пул ҳужжатлари: " + missRows.size() + " та (Excel: «Ўтмаган ҳужжатлар»)";
         // B8: xulosa eng oxirida — perevod juftlari va boshqa tekshiruvlardan keyin (avval «✅ тўғри» deb chiqib, keyin farq qo'shilardi)
-        String verdict = "\n\n" + (equal ? "✅ <b>Интеграция тўғри: ҳамма кўрсаткичлар тенг.</b>" : "⚠️ <b>Фарқлар бор — батафсил Excel'да.</b>");
+        String verdict = "\n\n" + (equal ? "✅ <b>Интеграция тўғри: ҳамма кўрсаткичлар тенг" + (revByReturns ? " (Выручка — возвратлардан ташқари)" : "")
+                + ".</b>" : "⚠️ <b>Фарқлар бор — батафсил Excel'да.</b>");
         String body = fit(sb.toString().stripTrailing() + extra, 4000 - verdict.length());
         return new Result(body + verdict, sheets, equal, shortLine, issues);
     }
@@ -783,8 +819,27 @@ public class AdeskCheckService {
      * 2026-12-03: Adesk'dagi kunlik qoldiq (boshlang'ich qoldiq + uning sanasidan keyingi operatsiyalar) har bog'langan hisob uchun; minusga
      * tushgan kunlar — «• nom — birinchi – oxirgi (N кун), энг паст −X (sana)». Davrdan oldingi operatsiyalar ham (boshlang'ich sanadan).
      */
-    private List<String> negativeDays(Map<Long, AdAccount> adAccById, Map<Long, String> names, List<AdTx> adTx, LocalDate from, LocalDate to) {
-        List<String> out = new ArrayList<>();
+    /** Adesk'dagi manfiy davr: days — kun → qoldiq (from−1 dan; MoySklad bilan solishtirish oynasi), text — hisobot qatori. */
+    record NegRun(long adId, String text, Map<LocalDate, Long> days) {}
+
+    /**
+     * MoySklad'ning kunlik qoldig'i (kun oxiri): hozirgi qoldiq − shu kundan keyingi hujjatlar va korrektirovkalar. from−1 dan to gacha
+     * manfiy kunlar → qoldiq. from−1 dan oldin hujjatlar o'qilmagan — u kunlar solishtirilmaydi.
+     */
+    static Map<LocalDate, Long> msNegativeDays(long current, Map<LocalDate, Long> moves, LocalDate from, LocalDate to, LocalDate today) {
+        LocalDate last = moves.keySet().stream().max(Comparator.naturalOrder()).orElse(today);
+        if (last.isBefore(today)) last = today;
+        long bal = current;
+        Map<LocalDate, Long> neg = new TreeMap<>();
+        for (LocalDate d = last; !d.isBefore(from.minusDays(1)); d = d.minusDays(1)) {
+            if (!d.isAfter(to) && bal < 0) neg.put(d, bal);   // bal — d kuni oxiridagi qoldiq
+            bal -= moves.getOrDefault(d, 0L);                // d kuni harakati ayirilsa — oldingi kun oxiri
+        }
+        return neg;
+    }
+
+    private List<NegRun> negativeDays(Map<Long, AdAccount> adAccById, Map<Long, String> names, List<AdTx> adTx, LocalDate from, LocalDate to) {
+        List<NegRun> out = new ArrayList<>();
         LocalDate earliest = null;
         for (Long id : names.keySet()) {
             AdAccount a = adAccById.get(id);
@@ -809,6 +864,7 @@ public class AdeskCheckService {
             long min = 0;
             LocalDate minDay = null, first = null, last = null;
             int days = 0;
+            Map<LocalDate, Long> window = new TreeMap<>();
             for (LocalDate d = start; !d.isAfter(to); d = d.plusDays(1)) {
                 bal += m.getOrDefault(d, 0L);
                 if (bal >= 0) continue;
@@ -816,10 +872,11 @@ public class AdeskCheckService {
                 if (first == null) first = d;
                 last = d;
                 if (minDay == null || bal < min) { min = bal; minDay = d; }
+                if (!d.isBefore(from.minusDays(1))) window.put(d, bal);
             }
             if (first != null)
-                out.add("• " + esc(e.getValue()) + " — " + first.format(DF) + " – " + last.format(DF) + " (" + days + " кун), энг паст −"
-                        + fmtTiyin(-min) + " (" + minDay.format(DF) + ")");
+                out.add(new NegRun(e.getKey(), "• " + esc(e.getValue()) + " — " + first.format(DF) + " – " + last.format(DF) + " (" + days
+                        + " кун), энг паст −" + fmtTiyin(-min) + " (" + minDay.format(DF) + ")", window));
         }
         return out;
     }
@@ -975,6 +1032,21 @@ public class AdeskCheckService {
     }
 
     private static String ruDoc(String entity) { return AdeskSyncService.ruName(entity); }
+
+    /** Hujjat soni farq qilgan qator ostida: faqat farqli turlar, «   • Отгрузка: MoySklad N · Adesk M». */
+    private static String typeBreakdown(Map<String, Long> ms, Map<String, Long> ad, Map<String, Boolean> outByType, boolean out) {
+        String dir = out ? "out:" : "in:";
+        Set<String> types = new LinkedHashSet<>();
+        outByType.forEach((t, o) -> { if (o == out) types.add(t); });
+        ad.keySet().forEach(k -> { if (k.startsWith(dir)) types.add(k.substring(dir.length())); });
+        StringBuilder sb = new StringBuilder();
+        for (String t : types) {
+            long m = outByType.getOrDefault(t, !out) == out ? ms.getOrDefault(t, 0L) : 0L, a = ad.getOrDefault(dir + t, 0L);
+            if (m != a) sb.append("   • ").append("?".equals(t) ? "бошқа" : AdeskSyncService.ruName(t)).append(": MoySklad ").append(m)
+                    .append(" · Adesk ").append(a).append("\n");
+        }
+        return sb.toString();
+    }
 
     private static String line(String title, long ms, long adv) { return line(title, ms, adv, ms == adv); }
 

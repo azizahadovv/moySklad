@@ -484,6 +484,15 @@ public class AdeskMsReader {
     }
 
     /** Davrdagi o'tkazilgan hujjatlar soni (solishtirish va Adesk'ka o'tmaydigan списание/оприходование uchun). */
+    /**
+     * 2026-12-04: Adesk'ka o'tadigan hujjatlar soni — bot qoidasi bilan bir xil: проведён va summa > 0 (sinxron: !applicable || sum <= 0 —
+     * o'tmaydi). Avval solishtirish «проведён» sonidan SKIP bog'lanishlarni ayirardi — проведён emas hujjatlar ikki marta ayirilardi.
+     */
+    public int countTransferable(String entity, LocalDate from, LocalDate to) {
+        JsonNode r = ms.fetchJson("entity/" + entity + "?limit=1&filter=" + enc(period(from, to, null) + ";applicable=true;sum>0"));
+        return r == null ? 0 : r.path("meta").path("size").asInt(0);
+    }
+
     public int countDocs(String entity, LocalDate from, LocalDate to) {
         JsonNode r = ms.fetchJson("entity/" + entity + "?limit=1&filter=" + enc(period(from, to, null) + ";applicable=true"));
         return r == null ? 0 : r.path("meta").path("size").asInt(0);

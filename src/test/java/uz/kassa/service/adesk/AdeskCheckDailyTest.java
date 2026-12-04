@@ -195,6 +195,38 @@ class AdeskCheckDailyTest {
         assertTrue(h.contains("05.09.2026 – 09.09.2026") && h.contains("−250"), h);
     }
 
+    /**
+     * 2026-12-04: MoySklad'ning o'zida ham o'sha kunlar manfiy bo'lsa (kunlik qoldiq = hozirgi qoldiq − keyingi hujjatlar va
+     * korrektirovkalar) — bu farq emas: ℹ️ «MoySklad'да ҳам худди шундай», ⚠️ emas.
+     */
+    @Test
+    void negativeDaysThatMoySkladAlsoHasAreNotAWarning() {
+        accounts.set(0, new AdAccount(501, "Касса · 001 NSB", "cash", 1L, BigDecimal.ZERO, BigDecimal.valueOf(100_00, 2), FROM.minusDays(1), "open", "UZS"));
+        tx(9301, 2, 300_00, LocalDate.of(2026, 9, 5), 501, null);
+        tx(9302, 2, 50_00, LocalDate.of(2026, 9, 7), 501, null);
+        tx(9303, 1, 1_000_00, LocalDate.of(2026, 9, 10), 501, null);
+        doc("m1", "cashout", "1", LocalDate.of(2026, 9, 5), 300_00, "counterparty", "cp-1", "");
+        doc("m2", "cashout", "2", LocalDate.of(2026, 9, 7), 50_00, "counterparty", "cp-1", "");
+        doc("m3", "cashin", "3", LocalDate.of(2026, 9, 10), 1_000_00, "counterparty", "cp-1", "");
+        when(msr.moneySnapshot(any(), any(), any())).thenAnswer(inv -> new AdeskMsReader.MoneySnap(Map.of(CASH, 750_00L), docs, true));
+        String h = svc.check().html();
+        assertTrue(h.contains("ℹ️ Манфий қолдиқ кунлари (MoySklad'да ҳам худди шундай): 1 та ҳисоб"), h);
+        assertTrue(h.contains("05.09.2026 – 09.09.2026"), h);
+        assertFalse(h.contains("⚠️ Adesk'да манфий қолдиқ кунлари"), h);
+    }
+
+    /** Adesk'da manfiy, MoySklad'da emas — haqiqiy farq: ⚠️ va MoySklad holati yonida. */
+    @Test
+    void negativeDaysOnlyInAdeskStayAWarningWithMoySkladState() {
+        accounts.set(0, new AdAccount(501, "Касса · 001 NSB", "cash", 1L, BigDecimal.ZERO, BigDecimal.valueOf(100_00, 2), FROM.minusDays(1), "open", "UZS"));
+        tx(9301, 2, 300_00, LocalDate.of(2026, 9, 5), 501, null);
+        tx(9303, 1, 1_000_00, LocalDate.of(2026, 9, 10), 501, null);
+        when(msr.moneySnapshot(any(), any(), any())).thenAnswer(inv -> new AdeskMsReader.MoneySnap(Map.of(CASH, 800_00L), docs, true));
+        String h = svc.check().html();
+        assertTrue(h.contains("⚠️ Adesk'да манфий қолдиқ кунлари: 1 та"), h);
+        assertTrue(h.contains("MoySklad'да манфий эмас"), h);
+    }
+
     @Test
     void noNegativeDaysNoWarning() {
         accounts.set(0, new AdAccount(501, "Касса · 001 NSB", "cash", 1L, BigDecimal.ZERO, BigDecimal.valueOf(1_000_00, 2), FROM.minusDays(1), "open", "UZS"));
@@ -479,6 +511,10 @@ class AdeskCheckDailyTest {
         assertFalse(res.html().contains("• 10.2026 · Выручка:"), res.html());
         assertTrue(res.html().contains("ℹ️ 10.2026 · Выручка: Adesk = MS + возвратлар 500"), res.html());
         assertTrue(res.html().contains("Adesk ОПиУ возвратни Выручка'дан айирмайди"), res.html());
+        assertTrue(res.html().contains("✅ Выручка: фарқ фақат возвратлар (пастда)"), res.html());
+        assertFalse(res.html().contains("✅ Выручка тенг"), "sarlavha ℹ️ qatorlariga zid bo'lmasin: " + res.html());
+        assertTrue(res.equal(), res.html());
+        assertTrue(res.html().contains("ҳамма кўрсаткичлар тенг (Выручка — возвратлардан ташқари)"), res.html());
         assertFalse(res.html().contains("(Выручка'дан айирилади)"), "eski noto'g'ri izoh: " + res.html());
     }
 
@@ -489,7 +525,7 @@ class AdeskCheckDailyTest {
     @Test
     void linkedSumModeReturnIsCountedAsADocument() {
         when(cfg.returnsNegative()).thenReturn(true);
-        when(msr.countDocs(eq("salesreturn"), any(), any())).thenReturn(1);
+        when(msr.countTransferable(eq("salesreturn"), any(), any())).thenReturn(1);
         links.computeIfAbsent(AdeskLink.COMMIT, k -> new ArrayList<>()).add(AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("sr")
                 .adeskId(4200L).status(AdeskLink.OK).origin(AdeskLink.FROM_MS).msType("salesreturn").name("00348").build());
         when(ad.commitments(any(), any())).thenReturn(List.of(
@@ -500,6 +536,43 @@ class AdeskCheckDailyTest {
         String h = svc.check().html();
         assertTrue(h.contains("Отгрузка + возврат поставщику: MoySklad 1 · Adesk 1 ✅"), h);
         assertTrue(h.contains("ℹ️ Возврат покупателя: 1 та · <b>600 000</b> сўм"), h);
+    }
+
+    /**
+     * 2026-12-04 prod: «Отгрузка + …: MoySklad 6171 · Adesk 6177», hujjatma-hujjat solishtiruvda esa ortiqcha yozuv yo'q. Sabab:
+     * MoySklad sanog'i faqat проведён hujjatlarni oladi, keyin barcha SKIP bog'lanishlar ayirilardi — проведён emas (avval xatoli)
+     * hujjatlar ikki marta ayirilardi. Endi MoySklad tomoni bot qoidasi bilan sanaladi: проведён va summa > 0 (Adesk'ka o'tadiganlar).
+     */
+    @Test
+    void documentCountUsesTheTransferRuleNotSkipLinks() {
+        when(msr.countTransferable(eq("demand"), any(), any())).thenReturn(2);
+        links.computeIfAbsent(AdeskLink.COMMIT, k -> new ArrayList<>()).add(AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("na")
+                .status(AdeskLink.SKIP).msType("demand").docDate(LocalDate.of(2026, 10, 5)).name("1").build());   // проведён emas (avval xatoli)
+        links.get(AdeskLink.COMMIT).add(AdeskLink.builder().kind(AdeskLink.COMMIT).msKey("e0").status(AdeskLink.SKIP).msType("demand")
+                .docDate(LocalDate.of(2026, 10, 6)).name("2").error("бўш ҳужжат (0 сўм)").sumTiyin(0L).build());
+        when(ad.commitments(any(), any())).thenReturn(List.of(
+                new AdeskClient.AdCommit(5001, 2, new BigDecimal("100.00"), LocalDate.of(2026, 10, 7), 900L, "MS Отгрузка №10 · A", true, 967986L),
+                new AdeskClient.AdCommit(5002, 2, new BigDecimal("200.00"), LocalDate.of(2026, 10, 8), 900L, "MS Отгрузка №11 · B", true, 967986L)));
+        String h = svc.check().html();
+        assertTrue(h.contains("Отгрузка + возврат поставщику: MoySklad 2 · Adesk 2 ✅"), h);
+        assertTrue(h.contains("ℹ️ Бўш ҳужжатлар (0 сўм, позициясиз): 1 та"), "faqat bo'sh hujjat, проведён emas emas: " + h);
+    }
+
+    /** Son farq qilsa — qaysi turda ekani ko'rsatiladi (taxmin qilinmasin). */
+    @Test
+    void documentCountMismatchShowsWhichTypeDiffers() {
+        when(msr.countTransferable(anyString(), any(), any())).thenAnswer(inv -> switch (inv.<String>getArgument(0)) {
+            case "demand" -> 2;
+            case "purchasereturn" -> 1;
+            default -> 0;
+        });
+        when(ad.commitments(any(), any())).thenReturn(List.of(
+                new AdeskClient.AdCommit(5001, 2, new BigDecimal("100.00"), LocalDate.of(2026, 10, 7), 900L, "MS Отгрузка №10 · A", true, 967986L),
+                new AdeskClient.AdCommit(5002, 2, new BigDecimal("200.00"), LocalDate.of(2026, 10, 8), 900L, "MS Отгрузка №11 · B", true, 967986L)));
+        String h = svc.check().html();
+        assertTrue(h.contains("Отгрузка + возврат поставщику: MoySklad 3 · Adesk 2 ⚠️"), h);
+        assertTrue(h.contains("   • Возврат поставщику: MoySklad 1 · Adesk 0"), h);
+        assertFalse(h.contains("   • Отгрузка: MoySklad"), "teng turi ko'rsatilmaydi: " + h);
     }
 
     /* ---------- deploy'dan keyin: Выручка farqi hujjatlar bo'yicha, P&L yo'li sababi ---------- */
