@@ -42,7 +42,12 @@ public class MsAuditReader {
     }
 
     /** MoySklad korrektirovkasi bo'yicha audit hodisasi. type — cashboxadjustment / accountadjustment; entityPath — «entity/…/id». */
-    public record MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff) {}
+    public record MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff,
+                             String raw) {
+        public MsAdjEvent(String type, String event, String number, LocalDateTime at, String user, String source, String entityPath, String diff) {
+            this(type, event, number, at, user, source, entityPath, diff, "");
+        }
+    }
 
     /**
      * Korrektirovka hujjatining o'zi (MoySklad bersa). moment — Toshkent vaqti; fields — hujjat maydonlari nomi; refs — havola maydonlari
@@ -51,7 +56,7 @@ public class MsAuditReader {
     public record MsAdjDoc(String number, LocalDateTime moment, Long sumTiyin, Boolean applicable, List<String> fields, List<String> refs, String raw) {}
 
     private static final List<String> ADJ_TYPES = List.of("cashboxadjustment", "accountadjustment");
-    private static final int PAGE = 100, MAX_PAGES = 10, RAW_MAX = 1500;
+    private static final int PAGE = 100, MAX_PAGES = 10, RAW_MAX = 1500, DELETE_DIFF_MAX = 4000;
 
     /**
      * 2026-12-04: MoySklad «Корректировка остатков в кассе / на счете» — JSON API hujjatlar ro'yxatida yo'q, lekin audit'da bor
@@ -73,10 +78,15 @@ public class MsAuditReader {
                     for (JsonNode e : ev.path("rows")) {
                         String t = e.path("entityType").asText(type);
                         if (!ADJ_TYPES.contains(t)) continue;
+                        String ev2 = e.path("eventType").asText("");
+                        // o'chirish hodisasi hujjatning barcha eski maydonlarini beradi (sana, summa) — kesilmasin
+                        int max = "delete".equals(ev2) ? DELETE_DIFF_MAX : DIFF_MAX;
                         String diff = e.has("diff") ? e.get("diff").toString() : "";
-                        if (diff.length() > DIFF_MAX) diff = diff.substring(0, DIFF_MAX - 1) + "…";
-                        out.add(new MsAdjEvent(t, e.path("eventType").asText(""), e.path("name").asText(""), ms.dtOf(e, "moment"),
-                                e.path("uid").asText(""), e.path("source").asText(""), path(e.path("entity").path("meta").path("href").asText("")), diff));
+                        if (diff.length() > max) diff = diff.substring(0, max - 1) + "…";
+                        String raw = e.toString();
+                        if (raw.length() > RAW_MAX) raw = raw.substring(0, RAW_MAX - 1) + "…";
+                        out.add(new MsAdjEvent(t, ev2, e.path("name").asText(""), ms.dtOf(e, "moment"),
+                                e.path("uid").asText(""), e.path("source").asText(""), path(e.path("entity").path("meta").path("href").asText("")), diff, raw));
                     }
                 }
                 if (rows.size() < PAGE) break;

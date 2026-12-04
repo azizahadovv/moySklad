@@ -266,13 +266,22 @@ public class AdeskMcpTools {
      * Faqat o'qiydi. Hujjatning o'zi API'da hujjatlanmagan — bera olsa sana/summa ko'rsatiladi, bermasa sababi (documentError).
      */
     @Bean McpTool adeskMsCorrections() {
+        ObjectNode s = schema("org", "string", "Optional: MoySklad organization (name part or id). Adds moneyDays: MoySklad daily money movement "
+                        + "(report/money/plotseries) minus the bot's money documents of that organization per day; a non-zero residual is movement "
+                        + "without a document (a correction) on that day",
+                "from", "string", "moneyDays start yyyy-MM-dd (default: period start)",
+                "to", "string", "moneyDays end yyyy-MM-dd (default: today; at most 100 days)",
+                "doc", "string", "Optional: try reading the correction document itself: entity/cashboxadjustment or entity/accountadjustment, "
+                        + "with ?limit=N (list) or /<id>. Adds docProbe (fields, raw) or its error");
         return tool("adesk_ms_corrections", "MoySklad cash/bank balance corrections («Корректировка остатков в кассе / на счете») from the MoySklad "
-                + "audit since the period start: number, kind, who and when created/changed/deleted it (with diff), and the correction document "
-                + "itself (date, sum) when MoySklad returns it. Read-only.", schema(), true, false, (a, p) -> {
+                + "audit since the period start: number, kind, who and when created/changed/deleted it (with diff; raw JSON of the first create "
+                + "event per kind), and the correction document itself (date, sum) when MoySklad returns it. With org: daily residual of "
+                + "MoySklad money movement not explained by documents. Read-only.", s, true, false, (a, p) -> {
             java.time.LocalDateTime since = cfg.start().atStartOfDay();
             List<MsAuditReader.MsAdjEvent> events = audit.corrections(since);
             DateTimeFormatter dtf = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm");
             Map<String, ObjectNode> docs = new HashMap<>();
+            java.util.Set<String> rawShown = new java.util.HashSet<>();
             ObjectNode r = om.createObjectNode();
             ArrayNode rows = r.putArray("corrections");
             for (MsAuditReader.MsAdjEvent e : events.stream().limit(MAX_ROWS).toList()) {
@@ -280,6 +289,8 @@ public class AdeskMcpTools {
                 o.put("kind", "cashboxadjustment".equals(e.type()) ? "касса" : "ҳисоб").put("number", e.number()).put("event", e.event())
                         .put("at", e.at() == null ? "" : e.at().format(dtf)).put("user", e.user()).put("source", e.source());
                 if (!e.diff().isEmpty()) o.put("diff", e.diff());
+                // hujjat havolasi qayerda kelishini ko'rish uchun: har tur + hodisa (create/update/delete) bo'yicha birinchisining xom JSON'i
+                if (e.raw() != null && !e.raw().isEmpty() && rawShown.add(e.type() + ":" + e.event())) o.put("raw", e.raw());
                 if (e.entityPath().isEmpty()) continue;
                 ObjectNode d = docs.computeIfAbsent(e.entityPath(), path -> {
                     ObjectNode x = om.createObjectNode();
@@ -299,10 +310,68 @@ public class AdeskMcpTools {
                 if (d.has("error")) o.put("documentError", d.path("error").asText());
                 else o.set("document", d);
             }
+            String org = a.path("org").asText("").trim();
+            if (!org.isEmpty()) r.set("moneyDays", moneyDays(org, date(a, "from", cfg.start()), date(a, "to", cfg.today())));
+            String docPath = a.path("doc").asText("").trim();
+            if (!docPath.isEmpty()) {
+                // faqat ikki korrektirovka turi: ro'yxat (?limit=N) yoki id — boshqa MoySklad yo'li bu vosita orqali o'qilmaydi
+                if (!docPath.matches("entity/(cashboxadjustment|accountadjustment)(/[0-9a-f-]{36})?(\\?limit=\\d{1,2})?"))
+                    throw new McpToolException("doc: faqat entity/cashboxadjustment yoki entity/accountadjustment (…?limit=N yoki …/<id>)");
+                ObjectNode d = r.putObject("docProbe").put("path", docPath);
+                try {
+                    MsAuditReader.MsAdjDoc doc = audit.document(docPath);
+                    d.put("number", doc.number()).put("moment", doc.moment() == null ? "" : doc.moment().format(dtf));
+                    if (doc.sumTiyin() != null) d.put("sumSom", doc.sumTiyin() / 100.0);
+                    d.set("fields", om.valueToTree(doc.fields()));
+                    d.set("refs", om.valueToTree(doc.refs()));
+                    d.put("raw", doc.raw());
+                } catch (Exception ex) {
+                    d.put("error", String.valueOf(ex.getMessage()));
+                }
+            }
             r.put("summary", events.isEmpty() ? "MoySklad audit'ida " + fmt(cfg.start()) + " dan beri korrektirovka yo'q"
                     : events.size() + " ta korrektirovka hodisasi (" + fmt(cfg.start()) + " dan beri)");
             return r;
         });
+    }
+
+    /**
+     * 2026-12-04 (sinov): bitta firma bo'yicha kunlik «MoySklad pul harakati − botning pul hujjatlari». Qoldiq ≠ 0 kun — hujjatsiz harakat
+     * (korrektirovka) bo'lishi mumkin. MoySklad kuni Moskva, bot hujjati Toshkent sanasi bilan — yarim tun atrofidagi hujjat qo'shni kunlarda
+     * +x/−x beradi, cum (yig'ma qoldiq) esa faqat haqiqiy hujjatsiz harakatda siljiydi. Hisoblash serverda emas — xom ko'rsatiladi.
+     */
+    private ObjectNode moneyDays(String orgArg, LocalDate from, LocalDate to) throws McpToolException {
+        if (to.isBefore(from) || from.plusDays(100).isBefore(to)) throw new McpToolException("from–to oralig'i 1–100 kun bo'lsin");
+        List<AdeskMsReader.MsOrg> orgs = msr.orgs();
+        String q = orgArg.toLowerCase(java.util.Locale.ROOT);
+        List<AdeskMsReader.MsOrg> hit = orgs.stream().filter(o -> o.id().equals(orgArg)
+                || (o.name() != null && o.name().toLowerCase(java.util.Locale.ROOT).contains(q))).toList();
+        if (hit.size() != 1)
+            throw new McpToolException((hit.isEmpty() ? "Yuridik shaxs topilmadi: " : "Bir nechta mos keldi: ") + orgArg + "; bor: "
+                    + String.join(", ", (hit.isEmpty() ? orgs : hit).stream().map(AdeskMsReader.MsOrg::name).toList()));
+        AdeskMsReader.MsOrg o = hit.get(0);
+        AdeskMsReader.MoneyPlot plot = msr.moneyPlot(o.id(), from, to);
+        Map<LocalDate, Long> ms = new java.util.TreeMap<>(), bot = new java.util.TreeMap<>();
+        for (AdeskMsReader.MoneyDay d : plot.days()) ms.merge(d.day(), d.creditTiyin() - d.debitTiyin(), Long::sum);
+        for (AdeskMsReader.MsMoneyDoc d : msr.moneyDocs(from, to, null, msr.currencies()))
+            if (d.applicable() && o.id().equals(d.orgId())) bot.merge(d.date(), d.signedTiyin(), Long::sum);
+        java.util.TreeSet<LocalDate> days = new java.util.TreeSet<>(ms.keySet());
+        days.addAll(bot.keySet());
+        ObjectNode m = om.createObjectNode();
+        m.put("org", o.name()).put("from", fmt(from)).put("to", fmt(to))
+                .put("note", "day = MoySklad day (Moscow) for msNet, Tashkent date for botNet; residual = msNet − botNet; cum = running residual");
+        ArrayNode out = m.putArray("days"), res = m.putArray("residualDays");
+        long cum = 0;
+        for (LocalDate day : days) {
+            long msNet = ms.getOrDefault(day, 0L), botNet = bot.getOrDefault(day, 0L), residual = msNet - botNet;
+            cum += residual;
+            if (msNet == 0 && botNet == 0) continue;
+            out.addObject().put("day", fmt(day)).put("msNetSom", msNet / 100.0).put("botNetSom", botNet / 100.0)
+                    .put("residualSom", residual / 100.0).put("cumSom", cum / 100.0);
+            if (residual != 0) res.add(fmt(day));
+        }
+        m.put("plotRaw", plot.raw());
+        return m;
     }
 
     @Bean McpTool adeskAccountBalances() {

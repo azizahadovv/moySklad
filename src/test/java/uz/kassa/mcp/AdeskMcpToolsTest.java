@@ -110,6 +110,74 @@ class AdeskMcpToolsTest {
         assertTrue(byName.get("adesk_ms_corrections").annotations().path("readOnlyHint").asBoolean());
     }
 
+    /**
+     * 2026-12-04: audit korrektirovka sanasini bermadi. Sinov: MoySklad kunlik pul harakati (firma bo'yicha) − botning shu firma
+     * hujjatlari = hujjatsiz harakat (korrektirovka) — qaysi kunda chiqsa, o'sha sana. Yaratish hodisasining xom JSON'i ham ko'rinadi.
+     */
+    @Test
+    void msCorrectionsWithOrgShowsTheDayMoneyMovedWithoutDocuments() throws Exception {
+        when(audit.corrections(any())).thenReturn(List.of(
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "create", "00009", LocalDateTime.of(2026, 11, 3, 21, 12), "j", "app", "", "",
+                        "{\"entityType\":\"cashboxadjustment\",\"objectCount\":1}"),
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "create", "00010", LocalDateTime.of(2026, 11, 4, 9, 0), "j", "app", "", "",
+                        "{\"entityType\":\"cashboxadjustment\"}")));
+        when(msr.orgs()).thenReturn(List.of(new AdeskMsReader.MsOrg("org1", "001 NSB", "New Star Bukhara", "302037932", "NSB"),
+                new AdeskMsReader.MsOrg("org2", "003 ITT", "ITT", "308974032", "ITT")));
+        LocalDate f = LocalDate.of(2026, 10, 30), t = LocalDate.of(2026, 11, 1);
+        when(msr.moneyPlot("org1", f, t)).thenReturn(new AdeskMsReader.MoneyPlot(List.of(
+                new AdeskMsReader.MoneyDay(f, 10000, 0),
+                new AdeskMsReader.MoneyDay(f.plusDays(1), 0, 5458052100L),
+                new AdeskMsReader.MoneyDay(t, 0, 0)), "{\"series\":[]}"));
+        when(msr.currencies()).thenReturn(Map.of());
+        when(msr.moneyDocs(f, t, null, Map.of())).thenReturn(List.of(
+                money("cashin", f, 10000, "org1", true),
+                money("cashout", t, 7000, "org2", true),     // boshqa firma
+                money("cashout", t, 5000, "org1", false)));  // проведён emas
+        JsonNode r = call("adesk_ms_corrections", "{\"org\":\"001 nsb\",\"from\":\"2026-10-30\",\"to\":\"2026-11-01\"}");
+        assertEquals("{\"entityType\":\"cashboxadjustment\",\"objectCount\":1}", r.path("corrections").get(0).path("raw").asText());
+        assertFalse(r.path("corrections").get(1).has("raw"), "xom JSON har tur uchun bir marta");
+        JsonNode m = r.path("moneyDays");
+        assertEquals("001 NSB", m.path("org").asText(), m.toString());
+        JsonNode days = m.path("days");
+        assertEquals(2, days.size(), "faqat harakatli kunlar: " + m);
+        assertEquals("30.10.2026", days.get(0).path("day").asText());
+        assertEquals(100.0, days.get(0).path("msNetSom").asDouble());
+        assertEquals(100.0, days.get(0).path("botNetSom").asDouble());
+        assertEquals(0.0, days.get(0).path("residualSom").asDouble());
+        assertEquals("31.10.2026", days.get(1).path("day").asText());
+        assertEquals(-54580521.0, days.get(1).path("residualSom").asDouble());
+        assertEquals(-54580521.0, days.get(1).path("cumSom").asDouble());
+        assertEquals("31.10.2026", m.path("residualDays").get(0).asText());
+        assertEquals(1, m.path("residualDays").size());
+        assertTrue(m.path("plotRaw").asText().contains("series"));
+        McpToolException e = assertThrows(McpToolException.class, () -> call("adesk_ms_corrections", "{\"org\":\"999 YO'Q\"}"));
+        assertTrue(e.getMessage().contains("001 NSB"), "bor firmalar ko'rsatiladi: " + e.getMessage());
+    }
+
+    /** Hujjatning o'zini o'qib ko'rish (ro'yxat yoki id) — faqat ikki korrektirovka turi; boshqa yo'l rad etiladi. */
+    @Test
+    void msCorrectionsDocProbeReadsOnlyAdjustmentPaths() throws Exception {
+        when(audit.corrections(any())).thenReturn(List.of(
+                new MsAuditReader.MsAdjEvent("cashboxadjustment", "update", "00009", LocalDateTime.of(2026, 11, 5, 19, 25), "j", "app", "", "{}",
+                        "{\"eventType\":\"update\"}")));
+        when(audit.document("entity/cashboxadjustment?limit=3")).thenReturn(new MsAuditReader.MsAdjDoc("", null, null, null,
+                List.of("context", "meta", "rows"), List.of(), "{\"rows\":[{\"name\":\"00009\",\"moment\":\"2026-10-31 12:00:00.000\"}]}"));
+        JsonNode r = call("adesk_ms_corrections", "{\"doc\":\"entity/cashboxadjustment?limit=3\"}");
+        assertEquals("{\"eventType\":\"update\"}", r.path("corrections").get(0).path("raw").asText(), "xom JSON har tur+hodisa uchun bir marta");
+        assertTrue(r.path("docProbe").path("raw").asText().contains("2026-10-31"), r.toString());
+        assertEquals("entity/cashboxadjustment?limit=3", r.path("docProbe").path("path").asText());
+        when(audit.document("entity/accountadjustment/0a1b2c3d-0000-11ef-0a80-0000000000aa")).thenThrow(new IllegalStateException("MoySklad HTTP 404"));
+        JsonNode r2 = call("adesk_ms_corrections", "{\"doc\":\"entity/accountadjustment/0a1b2c3d-0000-11ef-0a80-0000000000aa\"}");
+        assertTrue(r2.path("docProbe").path("error").asText().contains("404"), r2.toString());
+        assertThrows(McpToolException.class, () -> call("adesk_ms_corrections", "{\"doc\":\"entity/demand?limit=3\"}"));
+        verify(audit, never()).document("entity/demand?limit=3");
+    }
+
+    static AdeskMsReader.MsMoneyDoc money(String entity, LocalDate date, long tiyin, String org, boolean applicable) {
+        return new AdeskMsReader.MsMoneyDoc("id-" + entity + date + tiyin, entity, "1", date, date.atStartOfDay(), tiyin, tiyin, "UZS", 1.0,
+                org, org + ":CASH", "", "", "", "", "", applicable);
+    }
+
     @Test
     void checkRunsInBackgroundAndReturnsPreparing() throws Exception {
         when(checkJob.get(false)).thenReturn(new AdeskCheckJob.Outcome(null, null, new AdeskCheckJob.State(Instant.now(), null, null, true)));

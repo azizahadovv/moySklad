@@ -146,6 +146,54 @@ class MsAuditReaderTest {
         assertTrue(l.get(1).diff().contains("2026-10-31"), l.get(1).diff());
     }
 
+    /**
+     * 2026-12-04 jonli: audit hodisalarida hujjat havolasi kelmadi, yaratishda diff yo'q. O'chirish hodisasi esa hujjatning BARCHA eski
+     * maydonlarini beradi (sana, summa, hisob bo'lishi mumkin) — 200 belgida kesilmasin; yaratish hodisasining xom JSON'i ko'rinsin.
+     */
+    @Test
+    void deletedCorrectionKeepsItsLongDiffAndCreateEventKeepsRawJson() throws Exception {
+        LocalDateTime since = LocalDateTime.of(2026, 9, 1, 0, 0);
+        when(ms.filterTime(since)).thenReturn("2026-08-31 22:00:00");
+        when(ms.fetchJsonQuiet(startsWith("audit?"))).thenReturn(null);
+        when(ms.fetchJsonQuiet("audit?limit=100&offset=0&filter=" + enc("entityType=cashboxadjustment;moment>=2026-08-31 22:00:00")))
+                .thenReturn(OM.readTree("{\"rows\":[{\"id\":\"c1\"}]}"));
+        String pad = "x".repeat(300);
+        when(ms.fetchJsonQuiet("audit/c1/events")).thenReturn(OM.readTree("""
+                {"rows":[
+                 {"name":"00009","eventType":"create","moment":"2026-11-03 19:12:00.000","uid":"j","source":"app",
+                  "entityType":"cashboxadjustment","objectCount":1},
+                 {"name":"00008","eventType":"delete","moment":"2026-09-03 03:13:00.000","uid":"system@system","source":"clearrecyclebin",
+                  "entityType":"cashboxadjustment",
+                  "diff":{"description":{"oldValue":"%s"},"moment":{"oldValue":"2026-08-31 21:00:00"},"sum":{"oldValue":-25147537482}}}]}"""
+                .formatted(pad)));
+        List<MsAuditReader.MsAdjEvent> l = new MsAuditReader(ms).corrections(since);
+        assertEquals(2, l.size(), l.toString());
+        MsAuditReader.MsAdjEvent del = l.get(0), create = l.get(1);
+        assertEquals("delete", del.event());
+        assertTrue(del.diff().contains("\"moment\"") && del.diff().contains("-25147537482"), del.diff());
+        assertTrue(create.raw().contains("objectCount"), create.raw());
+        assertTrue(create.raw().length() <= 1500);
+    }
+
+    /** Kunlik pul harakati (report/money/plotseries) — bitta yuridik shaxs, kunlar MoySklad (Moskva) sanasi bilan. */
+    @Test
+    void moneyPlotReadsDailySeriesOfOneOrganization() throws Exception {
+        when(ms.href("organization/org1")).thenReturn("https://ms.test/entity/organization/org1");
+        String url = "report/money/plotseries?momentFrom=" + enc("2026-10-30 00:00:00") + "&momentTo=" + enc("2026-11-01 23:59:59")
+                + "&interval=day&filter=" + enc("organization=https://ms.test/entity/organization/org1");
+        when(ms.fetchJsonQuiet(url)).thenReturn(OM.readTree("""
+                {"credit":100,"debit":5458052200,"series":[
+                  {"date":"2026-10-30 00:00:00","credit":100,"debit":0,"balance":100},
+                  {"date":"2026-10-31 00:00:00","credit":0,"debit":5458052100,"balance":-5458052100},
+                  {"date":"2026-11-01 00:00:00","credit":0,"debit":100.0,"balance":-100}]}"""));
+        AdeskMsReader.MoneyPlot p = new AdeskMsReader(ms).moneyPlot("org1", LocalDate.of(2026, 10, 30), LocalDate.of(2026, 11, 1));
+        assertEquals(3, p.days().size(), p.toString());
+        assertEquals(new AdeskMsReader.MoneyDay(LocalDate.of(2026, 10, 31), 0, 5458052100L), p.days().get(1));
+        assertTrue(p.raw().contains("series"), p.raw());
+        when(ms.fetchJsonQuiet(url)).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> new AdeskMsReader(ms).moneyPlot("org1", LocalDate.of(2026, 10, 30), LocalDate.of(2026, 11, 1)));
+    }
+
     @Test
     void correctionDocumentIsParsedWithLocalTime() throws Exception {
         when(ms.fetchJsonQuiet("entity/cashboxadjustment/u9")).thenReturn(OM.readTree("""

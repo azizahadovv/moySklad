@@ -107,6 +107,30 @@ public class AdeskMsReader {
 
     public record MsStock(String productId, double qty, long costTiyin) {}
 
+    /** MoySklad kunlik pul harakati: day — MoySklad (Moskva) sanasi, credit — kirim, debit — chiqim (tiyin). */
+    public record MoneyDay(LocalDate day, long creditTiyin, long debitTiyin) {}
+    public record MoneyPlot(List<MoneyDay> days, String raw) {}
+
+    /**
+     * 2026-12-04 (🤖 sinov): «Движение денежных средств» (report/money/plotseries) — bitta yuridik shaxs, kunma-kun. Kassa/hisob
+     * korrektirovkasi JSON API'da yo'q; agar bu hisobot uni hisoblasa, «kun harakati − hujjatlar» qoldig'i korrektirovka kunini beradi.
+     * Kunlar MoySklad vaqti (Moskva) bo'yicha; summalar tiyin deb olinadi (byaccount kabi) — raw bilan tekshiriladi. O'qilmasa — exception.
+     */
+    public MoneyPlot moneyPlot(String orgId, LocalDate from, LocalDate to) {
+        String url = "report/money/plotseries?momentFrom=" + enc(from + " 00:00:00") + "&momentTo=" + enc(to + " 23:59:59")
+                + "&interval=day&filter=" + enc("organization=" + ms.href("organization/" + orgId));
+        JsonNode root = ms.fetchJsonQuiet(url);
+        if (root == null) throw new IllegalStateException("MoySklad pul harakati hisoboti o'qilmadi (ruxsat yo'q yoki bo'sh javob)");
+        List<MoneyDay> days = new ArrayList<>();
+        for (JsonNode s : root.path("series")) {
+            String d = s.path("date").asText("");
+            if (d.length() < 10) continue;
+            days.add(new MoneyDay(LocalDate.parse(d.substring(0, 10)), Math.round(s.path("credit").asDouble(0)), Math.round(s.path("debit").asDouble(0))));
+        }
+        String raw = root.toString();
+        return new MoneyPlot(days, raw.length() > 1500 ? raw.substring(0, 1499) + "…" : raw);
+    }
+
     /* ==================== ma'lumotnomalar ==================== */
 
     public List<MsOrg> orgs() {

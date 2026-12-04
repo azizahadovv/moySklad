@@ -826,6 +826,9 @@ public class MoySkladClient {
         return api.getJsonQuiet(props.getMoysklad().getBaseUrl() + "/" + pathQuery);
     }
 
+    /** To'liq havola (filtr uchun): «organization/id» → «https://…/entity/organization/id». */
+    public String href(String entityPath) { return props.getMoysklad().getBaseUrl() + "/entity/" + entityPath; }
+
     /** meta.href oxirgi segmenti (UUID). */
     public String idOf(JsonNode metaHolder) {
         String s = lastSegment(metaHolder.path("meta").path("href").asText(""));
