@@ -27,6 +27,8 @@ spring:
 
 app:
   zone: Asia/Tashkent
+  # Test bot: true = rejalashtirilgan ishlar o'chadi, MoySklad tokeni faqat .env dan
+  verify-only: ${VERIFY_ONLY:false}
   bot:
     token: ${BOT_TOKEN:}
     username: ${BOT_USERNAME:kassa_bot}

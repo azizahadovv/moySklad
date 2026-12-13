@@ -546,7 +546,19 @@ public class MoySkladClient {
                            LocalDateTime updated, long sumSom, long payedSom, String agentId,
                            String agentName, String agentPhone, String agentType, String ownerId, String ownerName,
                            String ownerUid, String groupId, String stateName, String description,
-                           LocalDate dueAt, String masul, boolean applicable) {}
+                           LocalDate dueAt, String masul, boolean applicable,
+                           List<String> returnIds, int paymentsN) {}
+
+
+    /** Mijoz qaytarishi (salesreturn): summa so'mda; applicable=false — o'tkazilmagan. demandId — bog'langan otgruzka
+     *  ("" — asossiz qaytarish). agentId — kontragent ("" — noma'lum). */
+    public record MsReturn(String id, long sumSom, boolean applicable, String demandId, LocalDateTime updated,
+                           String agentId) {
+        /** agentId'siz (eski chaqiruvlar va test fixture'lari uchun) — agentId = "". */
+        public MsReturn(String id, long sumSom, boolean applicable, String demandId, LocalDateTime updated) {
+            this(id, sumSom, applicable, demandId, updated, "");
+        }
+    }
 
 
     /** MoySklad xodimi: UUID, login (uid), nom, telefon, otdel (group), lavozim (position). */
@@ -652,7 +664,19 @@ public class MoySkladClient {
     }
 
 
-    /** Bitta otgruzka; null — MoySklad'da o'chirilgan (404) yoki ruxsat yo'q. */
+    /** Bitta kontragentning hujjat sanasi (moment) bo'yicha otgruzkalari — 🔍 solishtirish namunasi (faqat o'qish). */
+    public List<MsDemand> fetchDemandsByMomentForAgent(LocalDateTime from, LocalDateTime to, String agentId) {
+        String filter = java.net.URLEncoder.encode(
+                "moment>=" + api.toMs(from).format(FILTER_FMT) + ";moment<=" + api.toMs(to).format(FILTER_FMT)
+                        + ";agent=" + props.getMoysklad().getBaseUrl() + "/entity/counterparty/" + agentId,
+                java.nio.charset.StandardCharsets.UTF_8);
+        List<MsDemand> out = new ArrayList<>();
+        for (JsonNode r : api.rowsFiltered("demand", DEMAND_EXPAND, filter)) out.add(demandOf(r));
+        return out;
+    }
+
+
+    /** Bitta otgruzka; null — MoySklad'da o'chirilgan (404). 401/403 — {@link MsAuthException} (null emas). */
     public MsDemand fetchDemand(String id) {
         JsonNode r = api.getJsonOr404(props.getMoysklad().getBaseUrl()
                 + "/entity/demand/" + id + "?expand=agent,owner,state");
@@ -693,7 +717,45 @@ public class MoySkladClient {
                 r.path("state").path("name").asText(""),
                 r.path("description").asText(""),
                 due, masul,
-                r.path("applicable").asBoolean(true));
+                r.path("applicable").asBoolean(true),
+                returnIdsOf(r),
+                r.path("payments").size());
+    }
+
+
+    private List<String> returnIdsOf(JsonNode r) {
+        List<String> ids = new ArrayList<>();
+        for (JsonNode x : r.path("returns")) {
+            String id = lastSegment(x.path("meta").path("href").asText(""));
+            if (!id.isEmpty()) ids.add(id);
+        }
+        return ids;
+    }
+
+
+    /** Bitta qaytarish; null — o'chirilgan (404). 401/403 — {@link MsAuthException} (null emas). */
+    public MsReturn fetchSalesReturn(String id) {
+        JsonNode r = api.getJsonOr404(props.getMoysklad().getBaseUrl() + "/entity/salesreturn/" + id);
+        return r == null ? null : returnOf(r);
+    }
+
+
+    /** `updated` bo'yicha o'zgargan qaytarishlar. */
+    public List<MsReturn> fetchSalesReturnsUpdated(LocalDateTime from) {
+        List<MsReturn> out = new ArrayList<>();
+        for (JsonNode r : api.rows("salesreturn", "", from)) out.add(returnOf(r));
+        return out;
+    }
+
+
+    private MsReturn returnOf(JsonNode r) {
+        return new MsReturn(
+                r.path("id").asText(""),
+                Math.round(r.path("sum").asDouble(0) / 100.0),
+                r.path("applicable").asBoolean(true),
+                lastSegment(r.path("demand").path("meta").path("href").asText("")),
+                dt(r, "updated"),
+                lastSegment(r.path("agent").path("meta").path("href").asText("")));
     }
 
 

@@ -12,6 +12,13 @@ import java.time.ZoneId;
 public class AppProps {
     private String zone = "Asia/Tashkent";
     private int reminderHour = 21;
+    /** Test bot rejimi: barcha rejalashtirilgan ishlar o'chadi (pendingDeleteTick dan tashqari), MoySklad tokeni faqat .env dan. */
+    private boolean verifyOnly = false;
+
+    /** verify_only rejimida nazorat/Adesk amali so'ralganda javob (bot — lotin). */
+    public static final String VERIFY_ONLY_TEXT = "⚠️ verify_only rejimi — faqat 🔍 solishtirish ishlaydi.";
+    /** Xuddi shu, Mini App uchun (atrofidagi matnlar kirill). */
+    public static final String VERIFY_ONLY_TEXT_CYR = "⚠️ verify_only режими — фақат 🔍 солиштириш ишлайди.";
     private Bot bot = new Bot();
     private Superadmin superadmin = new Superadmin();
     private Moysklad moysklad = new Moysklad();

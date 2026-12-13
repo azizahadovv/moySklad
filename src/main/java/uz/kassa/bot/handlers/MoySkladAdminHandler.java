@@ -83,8 +83,12 @@ public class MoySkladAdminHandler {
                     + "bo'sh joy bor). Qaytadan yuboring yoki «-» bilan bekor qiling:");
             return;
         }
+        try { msClient.updateToken(token); }
+        catch (IllegalStateException e) {   // verify_only: test botda kalit o'zgarmaydi
+            sender.send(chatId, "⚠️ verify_only rejimi — token o'zgartirilmaydi.");
+            return;
+        }
         boolean ok = msClient.testToken(token);
-        msClient.updateToken(token);
         audit.log(u.getId(), "MS_TOKEN_YANGILANDI", "settings", null,
                 "yangi kalit: " + token.substring(0, 6) + "… (test: " + (ok ? "OK" : "XATO") + ")");
         if (ok) {
@@ -324,6 +328,7 @@ public class MoySkladAdminHandler {
 
 
     void reloadCommit(AppUser u, long chatId, int msgId) {
+        if (props.isVerifyOnly()) { sender.edit(chatId, msgId, uz.kassa.config.AppProps.VERIFY_ONLY_TEXT); return; }   // test bot: hech narsa o'chirilmaydi
         audit.log(u.getId(), "QAYTA_YUKLASH", "settings", null,
                 u.getFullName() + " to'liq tozalash + MoySklad'dan qayta yuklashni boshladi");
         sender.edit(chatId, msgId, "⏳ Tozalanmoqda va MoySklad'dan qayta yuklanmoqda...\n"

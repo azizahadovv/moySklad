@@ -69,6 +69,12 @@ public class Jobs {
     private volatile long lastBalanceTick = 0;
 
     /**
+     * verify_only (test bot): true bo'lsa rejalashtirilgan ish hech narsa qilmaydi. Faqat {@link #pendingDeleteTick()}
+     * ochiq qoladi (o'chirish so'rovlari tugashi kerak). Prod'dan ko'chgan bazada MoySklad/Telegram/Sheets ishlari ishga tushmasin.
+     */
+    static boolean gate(uz.kassa.config.AppProps p) { return p.isVerifyOnly(); }
+
+    /**
      * Click qoldiqlari soatlik hisoboti yuboriladigan guruh/kanallar — vergul bilan
      * ajratilgan chat ID ro'yxati (eski bitta-ID format ham o'qiladi).
      * /setclickgroup buyrug'i yoki admin panel (📣 Гуруҳлар/Каналлар) orqali boshqariladi.
@@ -250,6 +256,7 @@ public class Jobs {
     /** Tez sinxron — realtime'ga yaqin: har 30 soniyada yangi/o'zgargan hujjatlar. */
     @Scheduled(fixedDelayString = "PT30S", initialDelayString = "PT15S")
     public void moyskladSync() {
+        if (gate(props)) return;
         try {
             syncService.sync();
             jobOk("MoySklad sinxron");
@@ -270,6 +277,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT10M", initialDelayString = "PT45S")
     public void moyskladReconcile() {
+        if (gate(props)) return;
         try {
             syncService.reconcile();
             jobOk("MoySklad tekshiruv (reconcile)");
@@ -289,6 +297,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT10M", initialDelayString = "PT2M")
     public void reminderTick() {
+        if (gate(props)) return;
         try {
             int h = java.time.LocalTime.now(props.zoneId()).getHour();
             if (h >= 7 && h < 22) reminderService.syncFromMoySklad();
@@ -370,6 +379,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT30M", initialDelayString = "PT3M")
     public void ledgerIntegrity() {
+        if (gate(props)) return;
         try {
             List<LedgerService.Mismatch> issues = ledger.verifyIntegrity();
             List<LedgerService.DayMismatch> dayIssues = ledger.verifyDays();
@@ -422,12 +432,14 @@ public class Jobs {
     /** 📋 Kunlik kassa solishtirish hisoboti — sozlangan vaqtda (standart 22:00) bir marta. */
     @Scheduled(cron = "0 */5 * * * *", zone = "${app.zone:Asia/Tashkent}")
     public void dailyReportTick() {
+        if (gate(props)) return;
         try { dailyReport.tick(); }
         catch (Exception e) { log.warn("Kunlik hisobot xatosi: {}", e.getMessage()); }
     }
 
     @Scheduled(cron = "0 */5 * * * *", zone = "${app.zone:Asia/Tashkent}")
     public void clickHourlyReport() {
+        if (gate(props)) return;
         java.time.LocalDateTime now = java.time.LocalDateTime.now(props.zoneId());
         java.time.LocalDateTime nominal = now.minusMinutes(clickOffsetMin());
         if (nominal.getMinute() != 0) return;   // bu 5 daqiqalik uyg'onish bizniki emas
@@ -447,6 +459,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT5M", initialDelayString = "PT4M")
     public void clickFarqTick() {
+        if (gate(props)) return;
         try {
             int h = java.time.LocalDateTime.now(props.zoneId()).minusMinutes(clickOffsetMin()).getHour();
             if (h < clickFrom() || h > clickTo()) return;
@@ -670,6 +683,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT1H", initialDelayString = "PT5M")
     public void clickAccountAudit() {
+        if (gate(props)) return;
         try {
             auditSvc.auditClickAccounts();
         } catch (Exception e) {
@@ -685,6 +699,7 @@ public class Jobs {
     /** Google Sheets ikki tomonlama sinxron (sozlangan bo'lsa). */
     @Scheduled(fixedDelayString = "PT5M", initialDelayString = "PT75S")
     public void googleSheets() {
+        if (gate(props)) return;
         try {
             sheetsSync.sync();
             jobOk("Google Sheets sinxron");
@@ -697,6 +712,7 @@ public class Jobs {
     /** НАСТРОЙКА varaqlari (Foydalanuvchilar/Kassalar) — tez sikl, tahrir 1 daqiqada qo'llanadi. */
     @Scheduled(fixedDelayString = "PT1M", initialDelayString = "PT45S")
     public void googleSheetsNastroyka() {
+        if (gate(props)) return;
         try {
             sheetsSync.syncNastroyka();
             jobOk("Sheets НАСТРОЙКА sinxron");
@@ -709,6 +725,7 @@ public class Jobs {
     /** 00:00 Asia/Tashkent — o'tgan kunlarni yopish (TZ 7.2). */
     @Scheduled(cron = "0 0 0 * * *", zone = "${app.zone:Asia/Tashkent}")
     public void closeDays() {
+        if (gate(props)) return;
         try {
             List<DayRecord> closed = dayService.closeOpenDaysBefore(ledger.today());
             if (!closed.isEmpty()) log.info("Kun yopilishi: {} ta yozuv yopildi", closed.size());
@@ -725,6 +742,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT1H", initialDelayString = "PT30S")
     public void closeDaysCatchup() {
+        if (gate(props)) return;
         closeDays();
     }
 
@@ -732,12 +750,14 @@ public class Jobs {
     /** ⚖️ Jarimalar kunlik jamlamasi — jarima.kun_vaqt dan keyin bir marta (JarimaService.dailyTick guard). */
     @Scheduled(fixedDelayString = "PT5M", initialDelayString = "PT3M")
     public void jarimaDaily() {
+        if (gate(props)) return;
         try { jarimaSvc.dailyTick(); jobOk("jarimaDaily"); }
         catch (Exception e) { jobFail("jarimaDaily", e); }
     }
 
     @Scheduled(cron = "0 0 * * * *", zone = "${app.zone:Asia/Tashkent}")
     public void tgCardReportTick() {
+        if (gate(props)) return;
         try { tgCardReport.tick(); }
         catch (Exception e) { log.warn("Karta qoldiqlari hisoboti xatosi: {}", e.getMessage()); }
     }
@@ -746,6 +766,7 @@ public class Jobs {
      *  qoldiqni so'rash — hisobotda karta qoldig'i tranzaksiya kutmasdan yangi bo'ladi. Click jadvali/oynasi/kaliti bilan bir xil gate. */
     @Scheduled(cron = "0 */5 * * * *", zone = "${app.zone:Asia/Tashkent}")
     public void tgBalanceTick() {
+        if (gate(props)) return;
         try {
             int before = tgReader.balanceBeforeMin();
             if (before <= 0 || !tgReader.balanceConfigured()) return;
@@ -762,6 +783,7 @@ public class Jobs {
     /** 🔔 Bildirishnomalar (shablonli, jadvalli) — har daqiqa tekshiriladi. */
     @Scheduled(cron = "0 * * * * *", zone = "${app.zone:Asia/Tashkent}")
     public void notifyTick() {
+        if (gate(props)) return;
         try { notifySvc.tick(); }
         catch (Exception e) { log.warn("Bildirishnoma tick xatosi: {}", e.getMessage()); }
     }
@@ -776,6 +798,7 @@ public class Jobs {
     /** Har kuni app.reminder-hour (standart 21:00) — kassirlarga eslatma (TZ 7.2). */
     @Scheduled(cron = "0 0 ${app.reminder-hour:21} * * *", zone = "${app.zone:Asia/Tashkent}")
     public void reminder() {
+        if (gate(props)) return;
         if (!sw.on(NotifySwitches.KASSIR_ESLATMA)) return;   // 🔕 Хабарномалар
         LocalDate today = ledger.today();
         for (Kassa k : kassaRepo.findByActiveTrueOrderByIdAsc()) {
@@ -809,6 +832,7 @@ public class Jobs {
     /** A-modul: yangi/o'zgargan kontragentlar — qoidalar, xabar, eskalatsiya (har 2 daqiqa). */
     @Scheduled(fixedDelayString = "PT2M", initialDelayString = "PT90S")
     public void controlAgents() {
+        if (gate(props)) return;
         try { agentCheckSvc.tick(); }
         catch (Exception e) { log.warn("Kontragent nazorati xatosi: {}", e.getMessage()); }
     }
@@ -816,6 +840,7 @@ public class Jobs {
     /** B-modul: otgruzkalar — 2 soat tekshiruvi, QARZ/YOPILDI/BEKOR (har 2 daqiqa). */
     @Scheduled(fixedDelayString = "PT2M", initialDelayString = "PT100S")
     public void controlShipments() {
+        if (gate(props)) return;
         try { shipmentSvc.tick(); }
         catch (Exception e) { log.warn("Otgruzka nazorati xatosi: {}", e.getMessage()); }
     }
@@ -823,6 +848,7 @@ public class Jobs {
     /** Telegram'ga endigina ulangan xodimga ochiq xatolari/qarzdorlari bir marta (har 2 daqiqa). */
     @Scheduled(fixedDelayString = "PT2M", initialDelayString = "PT2M")
     public void controlWelcome() {
+        if (gate(props)) return;
         try { controlWelcome.tick(); }
         catch (Exception e) { log.warn("Nazorat xush kelibsiz xabari xatosi: {}", e.getMessage()); }
     }
@@ -830,6 +856,7 @@ public class Jobs {
     /** Qarzdorlar balansi — control.check_min (standart 20) daqiqada bir. */
     @Scheduled(fixedDelayString = "PT1M", initialDelayString = "PT3M")
     public void controlBalances() {
+        if (gate(props)) return;
         long now = System.currentTimeMillis();
         if (now - lastBalanceTick < controlCfg.checkMin() * 60_000L) return;
         lastBalanceTick = now;
@@ -840,6 +867,7 @@ public class Jobs {
     /** 👔 MoySklad xodimlari → bot: otdelga avtomatik bo'lish, yangi xodim, rahbar (soatda bir). */
     @Scheduled(fixedDelayString = "PT1H", initialDelayString = "PT2M")
     public void employeeSync() {
+        if (gate(props)) return;
         if (!controlCfg.enabled()) return;
         try { employeeLink.syncEmployees(true, null); }
         catch (Exception e) { log.warn("Xodimlar sinxroni xatosi: {}", e.getMessage()); }
@@ -850,6 +878,7 @@ public class Jobs {
     /** Kunlik jamlamalar (daily_time dan keyin, kuniga bir marta). */
     @Scheduled(fixedDelayString = "PT10M", initialDelayString = "PT4M")
     public void controlDaily() {
+        if (gate(props)) return;
         try { shipmentSvc.dailyTick(); }
         catch (Exception e) { log.warn("Qarz kunlik jamlama xatosi: {}", e.getMessage()); }
         try { shipmentSvc.remindTick(); }
@@ -863,6 +892,7 @@ public class Jobs {
     /** Omborlar + tovarlar + hujjatlar (inkremental, har 10 daqiqa); otgruzka o'zgargan bo'lsa kecha/bugun naqd sotuv qayta yoziladi. */
     @Scheduled(fixedDelayString = "PT10M", initialDelayString = "PT150S")
     public void omborSync() {
+        if (gate(props)) return;
         int demands = 0;
         try { demands = omborSync.tick(); jobOk("Ombor sinxron"); }
         catch (Exception e) { jobFail("Ombor sinxron", e); log.warn("Ombor sinxron xatosi: {}", e.getMessage()); }
@@ -877,6 +907,7 @@ public class Jobs {
     /** Qoldiqlar (report/stock) — ombor.stock_time dan keyin kuniga bir marta (har 15 daqiqada tekshiriladi). */
     @Scheduled(fixedDelayString = "PT15M", initialDelayString = "PT4M")
     public void omborStock() {
+        if (gate(props)) return;
         boolean ran = false;
         try { ran = omborSync.stockTick(false); }
         catch (Exception e) { log.warn("Ombor qoldiq sinxroni xatosi: {}", e.getMessage()); }
@@ -895,6 +926,7 @@ public class Jobs {
     /** Kunlik sanoq tsikli (so'rov → yakun → haftalik Excel) va 🏆 chempionlar ertalabki xabari; vaqtlar ⚙️ 🏬 Омбор назорати. */
     @Scheduled(fixedDelayString = "PT5M", initialDelayString = "PT3M")
     public void omborSanoqTick() {
+        if (gate(props)) return;
         try { omborSanoq.tick(); }
         catch (Exception e) { log.warn("Ombor sanoq tsikli xatosi: {}", e.getMessage()); }
         try { omborChempion.tick(); }
@@ -908,6 +940,7 @@ public class Jobs {
     /** Sotuv tarixini orqaga yuklash (kursor tugaguncha, har 15 daqiqada 20 kun). */
     @Scheduled(fixedDelayString = "PT15M", initialDelayString = "PT6M")
     public void omborSalesBackfill() {
+        if (gate(props)) return;
         try { if (!omborSales.backfillDone()) omborSales.backfillTick(); }
         catch (Exception e) { log.warn("Ombor sotuv tarixi xatosi: {}", e.getMessage()); }
     }
@@ -915,6 +948,7 @@ public class Jobs {
     /** Qoidalar → kamchiliklar → xabar → eskalatsiya (har 5 daqiqa). */
     @Scheduled(fixedDelayString = "PT5M", initialDelayString = "PT5M")
     public void omborRules() {
+        if (gate(props)) return;
         try { omborRules.tick(); jobOk("Ombor qoidalar"); }
         catch (Exception e) { jobFail("Ombor qoidalar", e); log.warn("Ombor qoidalar xatosi: {}", e.getMessage()); }
     }
@@ -928,6 +962,7 @@ public class Jobs {
      */
     @Scheduled(fixedDelayString = "PT1M", initialDelayString = "PT20S")
     public void webMenuButton() {
+        if (gate(props)) return;
         try {
             String url = webUrl.url();
             if (url.isBlank() || url.equals(webUrl.appliedMenuUrl())) return;

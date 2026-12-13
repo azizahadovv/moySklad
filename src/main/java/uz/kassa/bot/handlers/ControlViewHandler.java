@@ -313,8 +313,11 @@ public class ControlViewHandler {
         Shipment x = ships.find(id).orElse(null);
         if (x == null || !ships.canSee(u, x)) { debtList(u, null, "", chatId, msgId); return; }
         String note;
-        try { ships.refresh(x); note = "\n\n🔄 MoySklad'dan yangilandi: " + java.time.LocalTime.now(ks.zone()).withNano(0); }
-        catch (Exception e) { note = "\n\n⚠️ MoySklad'dan o'qilmadi: " + esc(String.valueOf(e.getMessage())); }
+        if (ships.verifyOnly()) note = "\n\n" + uz.kassa.config.AppProps.VERIFY_ONLY_TEXT;   // test bot: MoySklad o'qilmaydi
+        else {
+            try { ships.refresh(x); note = "\n\n🔄 MoySklad'dan yangilandi: " + java.time.LocalTime.now(ks.zone()).withNano(0); }
+            catch (Exception e) { note = "\n\n⚠️ MoySklad'dan o'qilmadi: " + esc(String.valueOf(e.getMessage())); }
+        }
         debtCard(u, id, chatId, msgId, note);
     }
 
@@ -327,6 +330,7 @@ public class ControlViewHandler {
             sender.send(chatId, "⚠️ Faqat buxgalter/SuperAdmin yopa oladi.");
             return;
         }
+        if (ships.verifyOnly()) { sender.send(chatId, uz.kassa.config.AppProps.VERIFY_ONLY_TEXT); return; }
         String res;
         try { res = ships.closeManual(x, u, null); }
         catch (Exception e) { sender.send(chatId, "⚠️ MoySklad'dan o'qilmadi: " + esc(String.valueOf(e.getMessage()))); return; }
@@ -353,6 +357,7 @@ public class ControlViewHandler {
         Shipment x = ships.find(id).orElse(null);
         if (x == null) { sender.send(chatId, "⚠️ Yozuv topilmadi."); return; }
         if (text.trim().length() < 3) { sender.send(chatId, "⚠️ Sabab juda qisqa. Qaytadan: 🧾 Қарздорлар → yozuv → ✅ Yopish"); return; }
+        if (ships.verifyOnly()) { sender.send(chatId, uz.kassa.config.AppProps.VERIFY_ONLY_TEXT); return; }
         String res = ships.closeManual(x, u, text.trim());
         sender.send(chatId, res.equals("OK") ? "✅ Qarz #" + id + " yopildi (sabab: " + esc(text.trim()) + ")"
                 : "⚠️ Yopilmadi: " + esc(res));
@@ -378,6 +383,10 @@ public class ControlViewHandler {
         if (!canRefresh(u)) {
             sender.send(chatId, "⚠️ Qo'lda yangilash faqat buxgalter, SuperAdmin va otdel rahbari uchun. "
                     + "Ma'lumot avtomatik har 2 daqiqada yangilanadi.");
+            return;
+        }
+        if (ships.verifyOnly()) {   // test bot: MoySklad'dan yangilash yo'q
+            sender.edit(chatId, msgId, uz.kassa.config.AppProps.VERIFY_ONLY_TEXT, inline(List.of(irow(ks.bk("kg:m")))));
             return;
         }
         int dot = arg.indexOf('.');
@@ -583,7 +592,7 @@ public class ControlViewHandler {
         int from = page * PAGE;
         for (int i = from; i < Math.min(list.size(), from + PAGE); i++) {
             Shipment x = list.get(i);
-            String label = "📦 №" + x.getDocNo() + " · " + x.getAgentName() + " · " + ShipmentControlService.issueLabels(x.issueList());
+            String label = "📦 №" + x.getDocNo() + " · " + x.getAgentName() + " · " + ShipmentControlService.issueLabels(x);
             if (label.length() > 60) label = label.substring(0, 60);
             rows.add(irow(btn(label, "kg:dv:" + x.getId())));
         }

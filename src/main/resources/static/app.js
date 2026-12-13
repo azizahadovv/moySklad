@@ -772,6 +772,8 @@ async function qarzCard(id) {
     ${kvRow('Сумма', fmt(r.sum))}
     ${kvRow('Тўланган', fmt(r.payed))}
     ${kvRow('Қолдиқ', '<b>' + fmt(r.remain) + '</b>')}
+    ${r.returnSum > 0 ? kvRow('Қайтариш', fmt(r.returnSum) + ' сўм') : ''}
+    ${r.unlinked > 0 ? kvRow('Боғланмаган тўлов', fmt(r.unlinked) + ' сўм') : ''}
     ${kvRow('Контрагент баланси', bal)}
     ${kvRow('Тўлов муддати', r.due ? esc(r.due) + ' · ' + esc(r.dueLabel) : '❗ киритилмаган')}
     ${kvRow('Масъул', esc(r.masul || '—'))}
@@ -811,15 +813,15 @@ async function hisobotNazorat(q) {
   const days = q.days === undefined ? 30 : +q.days;
   const d = await api('/admin/control/stats?days=' + days);
   setTitle('Назорат статистикаси', days ? `охирги ${days} кун · ${d.asOf}` : `бутун давр · ${d.asOf}`);
-  const t = d.rows.reduce((a, r) => { a.kgF += r.kgFound; a.kgX += r.kgFixed; a.kgO += r.kgOpen; a.otF += r.otgFound; a.otX += r.otgFixed; a.otO += r.otgOpen; a.qO += r.qarzOpen; a.qC += r.qarzClosed; return a; },
-    { kgF: 0, kgX: 0, kgO: 0, otF: 0, otX: 0, otO: 0, qO: 0, qC: 0 });
+  const t = d.rows.reduce((a, r) => { a.kgF += r.kgFound; a.kgX += r.kgFixed; a.kgO += r.kgOpen; a.otF += r.otgFound; a.otX += r.otgFixed; a.otO += r.otgOpen; a.qO += r.qarzOpen; a.qC += r.qarzClosed; a.qB += r.qarzClosedBalans || 0; return a; },
+    { kgF: 0, kgX: 0, kgO: 0, otF: 0, otX: 0, otO: 0, qO: 0, qC: 0, qB: 0 });
   const allFixed = d.rows.filter(r => r.kgOpen + r.otgOpen === 0 && r.kgFixed + r.otgFixed > 0).length;
   let h = `<div class="seg">${[['Бугун', 1], ['7 кун', 7], ['30 кун', 30], ['Ҳаммаси', 0]].map(([l, n]) => `<button data-go="#/hisobot/nazorat?days=${n}" class="${n === days ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="kpis">
     <div class="kpi"><div class="l">Ходимлар</div><div class="v num">${d.rows.length}</div><div class="s">хато/қарзли · ҳаммасини тузатган ${allFixed}</div></div>
     <div class="kpi"><div class="l">🏢 Контрагент</div><div class="v num ${t.kgO ? 'warn' : 'good'}">${t.kgO}</div><div class="s">очиқ · топилди ${t.kgF} · тузатилди ${t.kgX}</div></div>
     <div class="kpi"><div class="l">📦 Отгрузка</div><div class="v num ${t.otO ? 'warn' : 'good'}">${t.otO}</div><div class="s">очиқ · топилди ${t.otF} · тузатилди ${t.otX}</div></div>
-    <div class="kpi"><div class="l">🧾 Қарз</div><div class="v num">${t.qO}</div><div class="s">очиқ · ёпилди ${t.qC}</div></div>
+    <div class="kpi"><div class="l">🧾 Қарз</div><div class="v num">${t.qO}</div><div class="s">очиқ · ёпилди ${t.qC}${t.qB ? ' · 🏦 ' + t.qB : ''}</div></div>
   </div>
   <div class="card"><button class="btn ghost" id="rf">🔄 MoySkladʼдан янгилаш</button><div class="hint">Автоматик: контрагент/отгрузка ҳар 2 дақиқа, баланс созламадаги оралиқда.${d.lastRefresh ? ' Охирги қўлда: ' + esc(d.lastRefresh) : ''}</div></div>
   <div class="tablewrap"><table><thead><tr><th>Ходим</th><th>🏢 топ / туз / очиқ</th><th>📦 топ / туз / очиқ</th><th>🧾 очиқ / ёпилди</th></tr></thead><tbody>`;
@@ -828,7 +830,7 @@ async function hisobotNazorat(q) {
     h += `<tr><td>${esc(r.name)}${r.linked ? '' : ' <small>(ботда йўқ)</small>'}${r.kassa ? '<br><small>' + esc(r.kassa) + '</small>' : ''}</td>
       <td class="num">${r.kgFound} / ${r.kgFixed} / <b>${r.kgOpen}</b></td>
       <td class="num">${r.otgFound} / ${r.otgFixed} / <b>${r.otgOpen}</b></td>
-      <td class="num"><b>${r.qarzOpen}</b> (${fmt(r.qarzOpenSum)}) / ${r.qarzClosed}</td></tr>`;
+      <td class="num"><b>${r.qarzOpen}</b> (${fmt(r.qarzOpenSum)}) / ${r.qarzClosed}${r.qarzClosedBalans ? ' · 🏦 ' + r.qarzClosedBalans : ''}</td></tr>`;
   h += '</tbody></table></div>';
   $main.innerHTML = h;
   bindGo();

@@ -12,6 +12,7 @@ import uz.kassa.domain.Shipment;
 import uz.kassa.repo.KassaRepo;
 import uz.kassa.service.BusinessException;
 import uz.kassa.service.control.AgentCheckService;
+import uz.kassa.service.control.ClientGapService;
 import uz.kassa.service.control.ControlConfig;
 import uz.kassa.service.control.ControlNotifier;
 import uz.kassa.service.control.ControlRefreshService;
@@ -47,6 +48,7 @@ public class AdminControlService {
     private final ControlConfig cfg;
     private final KassaRepo kassaRepo;
     private final ExcelReportService excel;
+    private final ClientGapService gapSvc;
     private final Sender sender;
     private final AppProps props;
 
@@ -75,11 +77,24 @@ public class AdminControlService {
         List<Map<String, Object>> kassalar = new ArrayList<>();
         for (Kassa k : kassaRepo.findByActiveTrueOrderByIdAsc())
             if (!k.isCashless()) kassalar.add(mapOf("id", k.getId(), "name", k.getName()));
-        return mapOf("asOf", DTF.format(Instant.now().atZone(zone())),
+        Map<String, Object> res = mapOf("asOf", DTF.format(Instant.now().atZone(zone())),
                 "enabled", cfg.enabled(),
                 "xulosa", mapOf("soni", all.size(), "summa", total, "otgan", otgan, "muddatsiz", muddatsiz),
                 "kassalar", kassalar, "rows", rows, "states", states, "state", state == null ? "" : state,
                 "page", page, "pages", (all.size() + PAGE - 1) / PAGE);
+        if (adminGapView(u, kassaId)) {
+            List<Map<String, Object>> gaps = new ArrayList<>();
+            for (ClientGapService.Gap g : gapSvc.gaps().stream().limit(50).toList())
+                gaps.add(mapOf("agent", g.agentName(), "botDebt", g.botDebt(), "balance", g.balance(), "extra", g.extra()));
+            res.put("gaps", gaps);
+        }
+        return res;
+    }
+
+
+    /** Klient farqi faqat umumiy (kassa tanlanmagan) ko'rinishda va SuperAdmin uchun. */
+    private static boolean adminGapView(AppUser u, Long kassaId) {
+        return u.getRole() == Role.SUPERADMIN && (kassaId == null || kassaId <= 0);
     }
 
 
@@ -99,6 +114,7 @@ public class AdminControlService {
 
 
     public Map<String, Object> refresh(AppUser u, long id) {
+        if (props.isVerifyOnly()) throw new BusinessException(AppProps.VERIFY_ONLY_TEXT_CYR);
         Shipment s = ships.find(id).orElseThrow(() -> new BusinessException("Ёзув топилмади"));
         if (!ships.canSee(u, s)) throw new BusinessException("Рухсат йўқ");
         boolean found = ships.refresh(s);
@@ -108,6 +124,7 @@ public class AdminControlService {
 
     /** ✅ Ёпиш: балансни MoySklad'дан қайта ўқийди; 0 бўлмаса фақат SuperAdmin сабаб билан. */
     public Map<String, Object> close(AppUser u, long id, String reason) {
+        if (props.isVerifyOnly()) throw new BusinessException(AppProps.VERIFY_ONLY_TEXT_CYR);
         Shipment s = ships.find(id).orElseThrow(() -> new BusinessException("Ёзув топилмади"));
         if (!ships.canSee(u, s)) throw new BusinessException("Рухсат йўқ");
         if (u.getRole() != Role.SUPERADMIN && u.getRole() != Role.BUXGALTER)
@@ -134,7 +151,9 @@ public class AdminControlService {
                 "due", s.getDueAt() == null ? "" : s.getDueAt().format(DF), "holat", holat,
                 "dueLabel", ShipmentControlService.dueLabel(s, today),
                 "masul", s.getMasul(), "comment", s.getComment() == null ? "" : s.getComment(),
-                "days", s.getDebtSince() == null ? 0 : ChronoUnit.DAYS.between(s.getDebtSince(), Instant.now()),
+                "days", s.daysSinceMoment(zone()),
+                "returnSum", s.getReturnSum(), "unlinked", s.getUnlinkedSum(),
+                "closeKind", s.getCloseKind() == null ? "" : s.getCloseKind().name(),
                 "msUrl", ControlNotifier.MS_DEMAND_URL + s.getMsId(),
                 "agentUrl", s.getAgentMsId() == null ? "" : ControlNotifier.MS_AGENT_URL + s.getAgentMsId());
     }
@@ -143,7 +162,8 @@ public class AdminControlService {
     public Map<String, Object> excelDebts(AppUser u, Long kassaId) {
         if (u.getTelegramId() == null) throw new BusinessException("Telegram уланмаган");
         List<Shipment> list = ships.visibleFor(u, kassaId != null && kassaId > 0 ? kassaId : null);
-        byte[] xlsx = excel.buildDebts(list, notifier::userName, notifier::kassaName, zone());
+        List<ClientGapService.Gap> gaps = adminGapView(u, kassaId) ? gapSvc.gaps() : List.of();
+        byte[] xlsx = excel.buildDebts(list, notifier::userName, notifier::kassaName, zone(), gaps);
         sender.sendDocument(u.getTelegramId(), xlsx, "qarzdorlar_" + LocalDate.now(zone()) + ".xlsx",
                 "🧾 Qarzdorlar: " + list.size() + " ta");
         return mapOf("ok", true, "count", list.size());
@@ -158,13 +178,14 @@ public class AdminControlService {
             rows.add(mapOf("name", r.name, "linked", r.linked, "kassa", stats.kassaName(r.kassaId),
                     "kgFound", r.kgFound, "kgFixed", r.kgFixed, "kgOpen", r.kgOpen,
                     "otgFound", r.otgFound(), "otgFixed", r.otgFixed, "otgOpen", r.otgOpen,
-                    "qarzOpen", r.qarzOpen, "qarzOpenSum", r.qarzOpenSum, "qarzClosed", r.qarzClosed));
+                    "qarzOpen", r.qarzOpen, "qarzOpenSum", r.qarzOpenSum, "qarzClosed", r.qarzClosed, "qarzClosedBalans", r.qarzClosedBalans));
         return mapOf("days", days, "rows", rows, "asOf", DTF.format(Instant.now().atZone(zone())),
                 "lastRefresh", refreshSvc.lastResult());
     }
 
     /** 🔄 MoySklad'dan darhol yangilash (60 s sovish vaqti). */
     public Map<String, Object> refreshAll(AppUser u) {
+        if (props.isVerifyOnly()) throw new BusinessException(AppProps.VERIFY_ONLY_TEXT_CYR);
         long r = refreshSvc.start(() -> { });
         return mapOf("started", r == 0, "wait", Math.max(0, r), "running", r < 0, "last", refreshSvc.lastResult());
     }
@@ -182,7 +203,7 @@ public class AdminControlService {
             shipsRows.add(mapOf("id", s.getId(), "docNo", s.getDocNo(), "agent", s.getAgentName(),
                     "xodim", ships.ownerLabel(s), "kassa", s.getKassaId() == null ? "" : notifier.kassaName(s.getKassaId()),
                     "moment", s.getMoment() == null ? "" : s.getMoment().format(DTF), "remain", s.remain(),
-                    "codes", s.issueList(), "labels", ShipmentControlService.issueLabels(s.issueList())));
+                    "codes", s.issueList(), "labels", ShipmentControlService.issueLabels(s)));
         }
         return mapOf("asOf", DTF.format(Instant.now().atZone(zone())), "rows", rows,
                 "rules", cfg.rulesOff().isEmpty() ? "K1–K8" : "o'chiq: " + String.join(",", cfg.rulesOff()),

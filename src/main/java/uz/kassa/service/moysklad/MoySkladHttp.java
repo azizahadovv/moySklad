@@ -78,6 +78,10 @@ public class MoySkladHttp {
      * botdan o'zgartirgan bo'lsa), bo'lmasa .env dagi MOYSKLAD_TOKEN.
      */
     public String currentToken() {
+        if (props.isVerifyOnly()) {   // verify_only: settings (prod'dan ko'chgan) hech qachon o'qilmaydi
+            String env = props.getMoysklad().getToken();
+            return env == null ? "" : env.trim();
+        }
         String t = cachedToken;
         if (t == null) {
             t = settings.get("moysklad.token").orElse("").trim();
@@ -93,6 +97,7 @@ public class MoySkladHttp {
 
     /** SuperAdmin yangi kalit kiritdi — saqlash va keshni yangilash. */
     public void updateToken(String token) {
+        if (props.isVerifyOnly()) throw new IllegalStateException("verify_only: token o'zgartirilmaydi");
         settings.set("moysklad.token", token == null ? "" : token.trim());
         cachedToken = null;
     }

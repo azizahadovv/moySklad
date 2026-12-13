@@ -89,6 +89,8 @@ public class NotifySwitches {
     public static final String OT_KUNLIK_RAHBAR = "OT_KUNLIK_RAHBAR";
     public static final String OT_KUNLIK_ADMIN  = "OT_KUNLIK_ADMIN";
     public static final String OT_QARZ_ESLATMA  = "OT_QARZ_ESLATMA";
+    /** 🧮 Q8: qarz hisobi tuzatishi (birinchi qo'llash) va eski otgruzkalar yuklanishi jamlamasi → SuperAdmin. */
+    public static final String OT_HISOB_TUZATISH = "OT_HISOB_TUZATISH";
     /* 🏬 ombor */
     public static final String OM_KAMCHILIK   = "OM_KAMCHILIK";
     public static final String OM_ESKALATSIYA = "OM_ESKALATSIYA";
@@ -179,6 +181,8 @@ public class NotifySwitches {
                     "«Qarzdorlar — umumiy» → SuperAdmin + belgilanganlar", AB),
             new Sw(OT_QARZ_ESLATMA, G_OT, "⏳ Muddat eslatmasi",
                     "muddatidan oldin/keyin takror eslatma → xodim / Масъул", RX),
+            new Sw(OT_HISOB_TUZATISH, G_OT, "🧮 Qarz hisobi tuzatildi",
+                    "birinchi qo'llash va eski otgruzkalar yuklanishi jamlamasi → SuperAdmin", AB),
 
             new Sw(OM_KAMCHILIK, G_OMBOR, "🏬 Ombor kamchiliklari",
                     "23 qoida bo'yicha yangi kamchilik → qoidada belgilangan rol", ABRX),

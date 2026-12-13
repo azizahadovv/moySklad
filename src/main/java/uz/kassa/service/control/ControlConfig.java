@@ -42,11 +42,27 @@ public class ControlConfig {
     public static final String LOADED_SINCE = "control.loaded_since";
     public static final String DAILY_SENT = "control.daily_sent";
     public static final String AGENT_DAILY_SENT = "control.agent_daily_sent";
+    /** Q8: qarz hisobi tuzatishining birinchi qo'llanishi tugagan vaqt; bo'sh — hali tugamagan (har tick boshida). */
+    public static final String FIX_APPLIED = "control.fix.applied_at";
+    /** Q8: birinchi urinishdan oldingi jami qarz (so'm) — uzilib davom etganda ham jamlamadagi «oldin» bir xil. */
+    public static final String FIX_TOTAL_BEFORE = "control.fix.total_before";
+    /** Q8: chegaraga sanaladigan tugamagan urinishlar (qisman balans javobi, ulanishdan boshqa xato); token/uzilish — yo'q. */
+    public static final String FIX_ATTEMPTS = "control.fix.attempts";
+    /** Q8: barcha tugamagan urinishlar soni (SuperAdmin ogohlantirishi uchun). */
+    public static final String FIX_FAILURES = "control.fix.failures";
+    /** Q8: «⚠️ Qarz hisobi tuzatilmadi» yuborilgan (bir marta); tuzatish tugaganda tozalanadi. */
+    public static final String FIX_ALERTED = "control.fix.alerted";
+    /**
+     * Q8: tuzatish ularsiz yakunlangan klientlar (balansi {@code MAX_ATTEMPTS} urinishda ham o'qilmagan), vergul bilan.
+     * Ularga keyin birinchi o'qilgan balans tuzatish sifatida qo'llanadi (jim, closed_by_fix) va klient ro'yxatdan
+     * olib tashlanadi; bo'shaganda kalit tozalanadi.
+     */
+    public static final String FIX_PENDING_AGENTS = "control.fix.pending_agents";
 
     public static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     public static final List<String> ALL_RULES = List.of("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8");
     /** Otgruzka kamchiliklari (qarzdagi otgruzkalar uchun). */
-    public static final List<String> SHIP_RULES = List.of("O1", "O2", "O3", "O4", "O5");
+    public static final List<String> SHIP_RULES = List.of("O1", "O2", "O3", "O4", "O5", "O6", "O7");
     public static final String SHIP_RULES_OFF = "control.ship_rules_off";
     public static final String ISSUES_BACKFILLED = "control.issues_backfilled";
     /** Jim statuslar: qarz ro'yxatiga tushadi, lekin XABAR YO'Q (bank orqali to'lanadigan byudjet tashkilotlari). */
@@ -62,6 +78,9 @@ public class ControlConfig {
     private final AppProps props;
 
     public ZoneId zone() { return props.zoneId(); }
+
+    /** Q12 verify_only (test bot): nazorat oqimi (tick, balans, 🔄, ✅ Yopish) ishlamaydi — faqat 🔍 solishtirish. */
+    public boolean verifyOnly() { return props.isVerifyOnly(); }
 
     public boolean enabled() { return !"0".equals(settings.get(ENABLED).orElse("1").trim()); }
 
@@ -198,6 +217,8 @@ public class ControlConfig {
             case "O3" -> "Status (Накд/Клик/Карз…) qo'yilmagan";
             case "O4" -> "Komentariya yo'q";
             case "O5" -> "Kontragent telefoni yo'q";
+            case "O6" -> "Қайтариш ҳужжати боғланмаган";
+            case "O7" -> "Тўлов отгрузкага боғланмаган";
             default -> code;
         };
     }

@@ -63,8 +63,9 @@ public class AdminMoySkladService {
     public Map<String, Object> setToken(AppUser by, String token) {
         String t = token == null ? "" : token.trim();
         if (t.length() < 20 || t.contains(" ")) throw new BusinessException("Бу MoySklad калитига ўхшамайди (қисқа ёки бўш жой бор)");
+        try { msClient.updateToken(t); }
+        catch (IllegalStateException e) { throw new BusinessException("verify_only рижими — калит ўзгартирилмайди"); }
         boolean ok = msClient.testToken(t);
-        msClient.updateToken(t);
         audit.log(by.getId(), "MS_TOKEN_YANGILANDI", "settings", null, "yangi kalit (web): " + t.substring(0, 6) + "… (test: " + (ok ? "OK" : "XATO") + ")");
         if (ok) new Thread(syncService::sync, "web-ms-sync").start();
         return mapOf("ok", ok);
@@ -195,6 +196,7 @@ public class AdminMoySkladService {
 
     /** Fonda ishlaydi; natija foydalanuvchi chatiga boradi (bot bilan bir xil). */
     public void reload(AppUser by) {
+        if (props.isVerifyOnly()) throw new BusinessException(AppProps.VERIFY_ONLY_TEXT_CYR);   // test bot: hech narsa o'chirilmaydi
         if (syncService.effectiveEpoch().equals(LocalDate.MIN)) throw new BusinessException("Аввал 📅 Ledger санасини белгиланг");
         if (by.getTelegramId() == null) throw new BusinessException("Telegram уланмаган");
         long chat = by.getTelegramId();

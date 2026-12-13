@@ -17,6 +17,9 @@ public class Shipment {
 
     public enum Status { KUTILMOQDA, TOLANGAN, QARZ, YOPILDI, BEKOR }
 
+    /** Yopilish turi: to'lov · balans · qaytarish · qo'lda · bekor. */
+    public enum CloseKind { TOLOV, BALANS, QAYTARISH, QOLDA, BEKOR }
+
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
@@ -155,6 +158,44 @@ public class Shipment {
     @Column(name = "issues_escalated2_at")
     private Instant issuesEscalated2At;
 
+    /** O'tkazilgan qaytarishlar summasi (so'm). */
+    @Builder.Default
+    @Column(name = "return_sum", nullable = false)
+    private long returnSum = 0;
+
+    @Builder.Default
+    @Column(name = "returns_n", nullable = false)
+    private int returnsN = 0;
+
+    /** Qaytarish href'lari hash'i — qayta o'qish kerakmi. */
+    @Column(name = "returns_key", length = 600)
+    private String returnsKey;
+
+    /** To'lov hujjatlari soni (O7 matni uchun). */
+    @Builder.Default
+    @Column(name = "payments_n", nullable = false)
+    private int paymentsN = 0;
+
+    /** Kontragent balansi bo'yicha chegara; null — chegara qo'llanmagan. */
+    @Column(name = "balance_cap")
+    private Long balanceCap;
+
+    @Builder.Default
+    @Column(name = "unlinked_sum", nullable = false)
+    private long unlinkedSum = 0;
+
+    @Column(name = "cap_at")
+    private Instant capAt;
+
+    /** Yopilish turi; null — yopilmagan. */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "close_kind", length = 12)
+    private CloseKind closeKind;
+
+    @Builder.Default
+    @Column(name = "closed_by_fix", nullable = false)
+    private boolean closedByFix = false;
+
 
     public java.util.List<String> issueList() {
         java.util.List<String> out = new java.util.ArrayList<>();
@@ -166,8 +207,17 @@ public class Shipment {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt = Instant.now();
 
-    /** Qoldiq (manfiy bo'lmaydi). */
-    public long remain() { return Math.max(0, sum - payedSum); }
+    /** Hujjat bo'yicha qoldiq: summa − to'langan − qaytarilgan (manfiy bo'lmaydi). */
+    public long remainDoc() { return Math.max(0, sum - payedSum - returnSum); }
+
+    /** Otgruzka sanasidan (hujjat momenti) buguncha o'tgan kunlar; moment yo'q yoki kelajakda bo'lsa 0. */
+    public long daysSinceMoment(java.time.ZoneId z) {
+        if (moment == null) return 0;
+        return Math.max(0, java.time.temporal.ChronoUnit.DAYS.between(moment.toLocalDate(), LocalDate.now(z)));
+    }
+
+    /** Qoldiq: hujjat qoldig'i, balans chegarasi (balanceCap) bo'lsa — ikkisidan kichigi. */
+    public long remain() { return balanceCap == null ? remainDoc() : Math.min(balanceCap, remainDoc()); }
 
     /** «Карз» / «Карз перечисление» — xodim qarzga berganini belgilagan («Карз туланди» EMAS). */
     public boolean isDebtState() {

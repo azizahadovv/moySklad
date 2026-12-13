@@ -43,6 +43,15 @@ public class ShipmentControlService {
     static final DateTimeFormatter DTF = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm");
     /** Fayl nomlari uchun (Excel/PNG) — ':' kabi belgilarsiz. */
     static final DateTimeFormatter FDF = DateTimeFormatter.ofPattern("yyyyMMdd-HHmm");
+    /** Q3: balans chegarasi 0 ga tushirgan QARZ qatorning yopilish sababi. */
+    static final String BALANS_REASON = "MoySklad: kontragent balansi bo'yicha to'langan (bog'lanmagan to'lov)";
+    /** Q9: qoldiqni qaytarish (return_sum o'sishi) 0 ga tushirgan QARZ qatorning yopilish sababi — xabarsiz. */
+    static final String QAYTARISH_REASON = "MoySklad: tovar qaytarilgan";
+    /** closeManual natijasi: verify_only (test bot) — qator o'zgarmadi. */
+    public static final String VERIFY_ONLY = "VERIFY_ONLY";
+    /** applyBalance so'rovi: ochiqlar + yopiqlar (yopiqdan faqat close_kind = BALANS va cap_at bor — Java'da filtrlanadi). */
+    private static final Set<Shipment.Status> BALANCE_STATUSES = EnumSet.of(Shipment.Status.KUTILMOQDA,
+            Shipment.Status.QARZ, Shipment.Status.YOPILDI, Shipment.Status.TOLANGAN);
 
     private final ShipmentRepo repo;
     private final ReminderRepo reminderRepo;
@@ -55,8 +64,16 @@ public class ShipmentControlService {
     private final uz.kassa.service.NotifySwitches sw;
     private final uz.kassa.webapp.ExcelReportService excel;
     private final uz.kassa.service.jarima.JarimaService jarima;
+    private final ReturnSync returnSync;
+    private final FixApplier fixApplier;
     /** Qoidalar o'zgarganda ommaviy qayta baholash — ⚖️ jarima yozilmaydi. */
     private volatile boolean bulkReeval = false;
+    /**
+     * Q8 birinchi qo'llash ({@link FixApplier}) davomida: close() — closed_by_fix, «✅ Qarz to'landi» yo'q;
+     * updateIssues() — yangi kamchilik «xabar qilingan, eskalatsiya o'tgan» deb belgilanadi, ⚖️ jarima yo'q.
+     * Faqat qulf ichida (tick) yoqiladi — UI amallari qulfni kutadi, aralashmaydi.
+     */
+    private volatile boolean fixMode = false;
 
     /** balanceTick'da QARZ otgruzkalarni navbat bilan qayta o'qish (o'chirilganini sezish). */
     private int refreshCursor = 0;
@@ -69,6 +86,7 @@ public class ShipmentControlService {
     /* ==================== POLLING (har 2 daqiqa) ==================== */
 
     public void tick() {
+        if (cfg.verifyOnly()) return;   // Q12: test botda nazorat oqimi yo'q (tugma / Mini App orqali ham) — faqat 🔍 solishtirish
         if (!cfg.enabled()) return;
         String token = msClient.currentToken();
         if (token == null || token.isBlank()) return;
@@ -78,6 +96,10 @@ public class ShipmentControlService {
 
 
     private void tickLocked() {
+        // Q8: birinchi qo'llash tugamaguncha oddiy oqim yo'q — aks holda yangi qoidalar bo'yicha yopilishlar xabar bilan
+        // (va closed_by_fix siz) ketardi; uzilsa keyingi tick qaytadan urinadi. Tugagan tick ham shu yerda to'xtaydi —
+        // oddiy oqim keyingi tick'dan (tuzatish bir necha daqiqa qulfni ushlagan bo'lishi mumkin)
+        if (fixApplier.run(this) != FixApplier.Result.ALREADY_DONE) return;
         initialLoadIfNeeded();
         if (cfg.get(ControlConfig.ISSUES_BACKFILLED).isEmpty()) {   // V25: mavjud qarzlar uchun bir marta
             reevaluateAllIssues();
@@ -98,11 +120,45 @@ public class ShipmentControlService {
             try { apply(d, false, null, false); n++; }
             catch (Exception e) { log.warn("Otgruzka №{} qayta ishlashda xato: {}", d.docNo(), e.getMessage()); }
         }
+        pollReturns(from);   // Q9: qaytarish bog'lanishi otgruzka updated'ini o'zgartirmasligi mumkin
         cfg.set(ControlConfig.LAST_DEMAND_SYNC, now);
         if (n > 0) log.debug("Otgruzka nazorati: {} ta hujjat yangilandi", n);
         dueChecks(true);
         notifyIssues();
         escalateIssues();
+    }
+
+
+    /**
+     * Q9: {@code from} dan keyin o'zgargan qaytarishlar (salesreturn) — bog'langan ochiq ({@code KUTILMOQDA},
+     * {@code QARZ}) otgruzka qayta o'qiladi va qaytarishlari majburiy qayta yig'iladi (kalit o'zgarmasa ham:
+     * o'tkazilishi bekor qilingan / summasi tuzatilgan). Bitta otgruzka bir marta; xato — warn, davom.
+     */
+    private void pollReturns(LocalDateTime from) {
+        List<MoySkladClient.MsReturn> changed;
+        try {
+            changed = msClient.fetchSalesReturnsUpdated(from);
+        } catch (Exception e) {
+            log.warn("Otgruzka nazorati: qaytarishlar (salesreturn) o'qilmadi: {}", e.getMessage());
+            return;
+        }
+        Set<String> seen = new HashSet<>();
+        for (MoySkladClient.MsReturn r : changed) {
+            String demandId = r.demandId();
+            if (demandId == null || demandId.isBlank() || !seen.add(demandId)) continue;
+            try {
+                Shipment s = repo.findByMsId(demandId).orElse(null);
+                if (s == null || (s.getControlStatus() != Shipment.Status.KUTILMOQDA
+                        && s.getControlStatus() != Shipment.Status.QARZ)) continue;
+                MsDemand d = msClient.fetchDemand(demandId);
+                if (d == null) continue;   // o'chirilgan — refresh kursori / balanceTick sezadi
+                // majburiy qayta yig'ish apply ichida (fill), prevReturn o'qilgandan KEYIN — aks holda Q9 turi
+                // (QAYTARISH/TOLOV) noto'g'ri aniqlanadi
+                apply(d, false, null, false, true);
+            } catch (Exception e) {
+                log.warn("Qaytarish {} (otgruzka {}) qayta ishlashda xato: {}", r.id(), demandId, e.getMessage());
+            }
+        }
     }
 
 
@@ -115,11 +171,19 @@ public class ShipmentControlService {
         try {
             LocalDateTime from = since.atStartOfDay();
             int total = 0;
+            Set<String> added = new HashSet<>();
             while (from.isBefore(now)) {
                 LocalDateTime to = from.plusMonths(1).minusSeconds(1);
                 if (to.isAfter(now)) to = now;
                 for (MsDemand d : msClient.fetchDemandsByMoment(from, to)) {
-                    try { apply(d, true, null, true); total++; }
+                    try {
+                        // Q4: faqat bazada yo'qlari — mavjud qatorlar oddiy refresh bilan yuradi (aks holda balans bo'yicha
+                        // TOLANGAN qatorlar KUTILMOQDA ga qaytib «🧾 ro'yxatga qo'shildi» bo'roni bo'lardi)
+                        if (repo.findByMsId(d.id()).isPresent()) continue;
+                        apply(d, true, null, true);
+                        total++;
+                        added.add(d.id());
+                    }
                     catch (Exception e) { log.warn("Eski otgruzka №{}: {}", d.docNo(), e.getMessage()); }
                 }
                 from = from.plusMonths(1);
@@ -129,9 +193,27 @@ public class ShipmentControlService {
             cfg.set(ControlConfig.LAST_DEMAND_SYNC, now);
             log.info("Otgruzka nazorati: {} ta eski otgruzka yuklandi, qarzda {} ta", total,
                     repo.countByControlStatus(Shipment.Status.QARZ));
+            reportLoaded(added);
         } catch (Exception e) {
             log.warn("Eski qarzlarni yuklash uzildi (keyingi siklda davom etadi): {}", e.getMessage());
         }
+    }
+
+    /**
+     * Q4/Q8: eski otgruzkalar yuklanishi jamlamasi → SuperAdmin ({@code OT_HISOB_TUZATISH}). «Yangi qator» — shu
+     * yuklashda qo'shilib qarzda (QARZ) qolganlar va ularning qoldig'i; to'langanlari sanalmaydi. Yo'q bo'lsa xabar yo'q.
+     */
+    private void reportLoaded(Set<String> added) {
+        if (added.isEmpty()) return;
+        long n = 0, sum = 0, total = 0;
+        for (Shipment s : repo.findByControlStatusOrderByDueAtAscMomentAsc(Shipment.Status.QARZ)) {
+            total += s.remain();
+            if (added.contains(s.getMsId())) { n++; sum += s.remain(); }
+        }
+        if (n == 0) return;
+        notifier.send(uz.kassa.service.NotifySwitches.OT_HISOB_TUZATISH, notifier.superadmins(),
+                "🧮 <b>Eski otgruzkalar yuklandi</b>\n\nYangi qator: <b>" + fmt(n) + "</b> · <b>" + fmt(sum)
+                        + "</b> so'm\n━━━━━━━━━━━━━━━━━━━━\nJami qarz: <b>" + fmt(total) + "</b> so'm", null);
     }
 
 
@@ -140,27 +222,39 @@ public class ShipmentControlService {
      * balances — oldindan olingan balanslar (to'plam); defer — qarorni dueChecks'ga qoldirish.
      */
     void apply(MsDemand d, boolean silent, Map<String, Long> balances, boolean defer) {
+        apply(d, silent, balances, defer, false);
+    }
+
+    /** forceReturns — qaytarishlar kalitga qaramay qayta yig'iladi (salesreturn poll, Q9; Q8 birinchi qo'llash). */
+    void apply(MsDemand d, boolean silent, Map<String, Long> balances, boolean defer, boolean forceReturns) {
         Shipment s = repo.findByMsId(d.id()).orElse(null);
         boolean isNew = s == null;
         if (isNew) {
             if (!d.applicable()) return;
             s = Shipment.builder().msId(d.id()).silent(silent).build();
         }
-        fill(s, d);
+        long prevPayed = s.getPayedSum();   // to'lov o'chirilganini sezish uchun — fill'dan OLDIN
+        long prevReturn = s.getReturnSum(); // Q9: qoldiqni nima 0 qilgani (qaytarish yoki to'lov) — fill'dan OLDIN
+        fill(s, d, forceReturns);
         Instant now = Instant.now();
 
         if (!d.applicable()) {
             if (s.getControlStatus() == Shipment.Status.KUTILMOQDA || s.getControlStatus() == Shipment.Status.QARZ)
                 cancel(s, "MoySklad'da o'tkazilmagan (Проведено olib tashlangan)", silent);
-            else if (s.getControlStatus() == Shipment.Status.TOLANGAN) { s.setControlStatus(Shipment.Status.BEKOR); repo.save(s); }
+            else if (s.getControlStatus() == Shipment.Status.TOLANGAN) {
+                s.setControlStatus(Shipment.Status.BEKOR);
+                s.setCloseKind(Shipment.CloseKind.BEKOR);
+                repo.save(s);
+            }
             else repo.save(s);
             updateIssues(s);
             return;
         }
-        boolean paid = s.getPayedSum() >= s.getSum();
+        boolean paid = s.remainDoc() == 0;
         switch (s.getControlStatus()) {
             case KUTILMOQDA -> {
-                if (paid) { s.setControlStatus(Shipment.Status.TOLANGAN); s.setCheckAt(null); repo.save(s); }
+                // to'langan (remain_doc 0: to'lov va/yoki qaytarish) — TOLOV (V49 back-fill bilan bir xil)
+                if (paid) { s.setControlStatus(Shipment.Status.TOLANGAN); s.setCloseKind(Shipment.CloseKind.TOLOV); s.setCheckAt(null); repo.save(s); }
                 else {
                     Instant due = graceEnd(s);
                     if (defer) { s.setCheckAt(now.isAfter(due) || s.isDebtState() ? now : due); repo.save(s); }
@@ -169,15 +263,24 @@ public class ShipmentControlService {
                 }
             }
             case TOLANGAN -> {
-                if (!paid) {   // to'lov o'chirilgan/uzilgan — qayta kutishga
+                // to'lov o'chirilgan/uzilgan — qayta kutishga; balans bo'yicha to'langan (BALANS) qator payedSum < sum
+                // bo'lgani uchun emas, faqat payedSum KAMAYSA qaytadi (Q3)
+                if (!paid && (s.getCloseKind() != Shipment.CloseKind.BALANS || d.payedSom() < prevPayed)) {
                     s.setControlStatus(Shipment.Status.KUTILMOQDA);
+                    s.setCloseKind(null);
+                    s.setBalanceCap(null);
+                    s.setUnlinkedSum(0);
+                    s.setCapAt(null);
                     Instant due = graceEnd(s);
                     s.setCheckAt(now.isAfter(due) ? now.plusSeconds(60) : due);
                 }
                 repo.save(s);
             }
             case QARZ -> {
-                if (paid) close(s, "MoySklad: otgruzka to'lovi to'liq", null, false);
+                // Q9: qaytarish o'sdi, to'lov o'smadi → QAYTARISH (jim, undirish emas); to'lov o'sgan bo'lsa TOLOV
+                if (paid && s.getReturnSum() > prevReturn && s.getPayedSum() <= prevPayed)
+                    close(s, QAYTARISH_REASON, null, false, Shipment.CloseKind.QAYTARISH, false);
+                else if (paid) close(s, "MoySklad: otgruzka to'lovi to'liq", null, false, Shipment.CloseKind.TOLOV, true);
                 else { syncReminder(s); repo.save(s); }
             }
             case BEKOR -> {
@@ -185,6 +288,9 @@ public class ShipmentControlService {
                     s.setControlStatus(Shipment.Status.KUTILMOQDA);
                     s.setCheckAt(now.plusSeconds(60L * cfg.graceMin()));
                 } else s.setControlStatus(Shipment.Status.TOLANGAN);
+                s.setCloseKind(null);     // V49 back-fill BEKOR — qayta o'tkazilgan hujjatga o'tmasin
+                s.setClosedAt(null);
+                s.setCloseReason(null);
                 repo.save(s);
             }
             case YOPILDI -> repo.save(s);
@@ -194,6 +300,10 @@ public class ShipmentControlService {
 
 
     private void fill(Shipment s, MsDemand d) {
+        fill(s, d, false);
+    }
+
+    private void fill(Shipment s, MsDemand d, boolean forceReturns) {
         s.setDocNo(cut(d.docNo(), 80));
         s.setMoment(d.moment());
         s.setMsCreated(d.created());
@@ -209,6 +319,17 @@ public class ShipmentControlService {
         s.setMsGroupId(d.groupId());
         s.setSum(d.sumSom());
         s.setPayedSum(d.payedSom());
+        s.setPaymentsN(d.paymentsN());
+        try {
+            returnSync.sync(s, d.returnIds(), forceReturns);
+        } catch (uz.kassa.service.moysklad.MsAuthException | ReturnSync.ReturnReadException e) {
+            // Q8 tuzatishi: qaytarishi o'qilmagan qator «yangilangan» deb sanalmaydi (FixApplier: 401/403 — uzilish,
+            // boshqa xato — sanaladigan urinish; ikkalasida ham yakunlanmaydi)
+            if (fixMode) throw e;
+            // oddiy oqim: kalit eski qoldi — keyingi o'qishda qayta uriniladi, qolgan maydonlar (to'lov) yangilanadi;
+            // 403 faqat salesreturn bo'limida bo'lsa — o'sha bo'lim to'xtaydi, otgruzka nazorati ishlayveradi
+            log.warn("Qaytarishni o'qib bo'lmadi (otgruzka {}): {}", s.getMsId(), e.getMessage());
+        }
         s.setState(cut(d.stateName(), 120));
         s.setDueAt(d.dueAt());
         s.setComment(d.description());
@@ -240,11 +361,12 @@ public class ShipmentControlService {
     }
 
 
-    /** T3: otgruzka to'lovi to'liq emas — balans; balans ≥ 0 → to'langan, aks holda QARZ. */
+    /** T3: otgruzka to'lovi to'liq emas — balans, avval Q3 taqsimoti: cap 0 → to'langan (BALANS), cap > 0 → QARZ. */
     private void decide(Shipment s, Map<String, Long> balances, boolean silent) {
         Long bal = null;
-        if (balances != null && s.getAgentMsId() != null) bal = balances.get(s.getAgentMsId());
-        if (bal == null && s.getAgentMsId() != null && balances == null) {
+        boolean wait = fixPending();   // Q8: tuzatish tugamaguncha taqsimot yo'q (🔄 / ✅ Yopish orqali ham) — keyinroq qayta
+        if (!wait && balances != null && s.getAgentMsId() != null) bal = balances.get(s.getAgentMsId());
+        if (!wait && bal == null && s.getAgentMsId() != null && balances == null) {
             try { bal = msClient.fetchAgentBalanceSom(s.getAgentMsId()); } catch (Exception ignored) { }
         }
         if (bal == null) {   // olinmadi — 5 daqiqadan keyin qayta
@@ -253,11 +375,10 @@ public class ShipmentControlService {
             return;
         }
         s.setAgentBalance(bal);
-        if (bal >= 0) {
-            s.setControlStatus(Shipment.Status.TOLANGAN);
-            s.setCheckAt(null);
-            repo.save(s);
-        } else toDebt(s, silent);
+        if (s.getId() == null) repo.save(s);   // yangi hujjat — taqsimotda qatnashishi uchun id kerak
+        // avval taqsimot: cap 0 (balans ≥ 0 yoki yangiroq qatorlar qarzni olgan) → TOLANGAN + BALANS, xabarsiz
+        applyBalance(s.getAgentMsId(), bal, silent, s);
+        if (s.getControlStatus() == Shipment.Status.KUTILMOQDA) toDebt(s, silent);   // cap > 0 — qarz (remain = cap)
     }
 
 
@@ -297,11 +418,20 @@ public class ShipmentControlService {
     }
 
 
-    /** Yopish: to'lov (avtomatik) yoki qo'lda (by, reason). Hammaga «✅ to'landi». */
-    private void close(Shipment s, String reason, AppUser by, boolean manual) {
+    /**
+     * Yopish: to'lov / balans / qaytarish (avtomatik) yoki qo'lda (by, reason); kind — close_kind (Q11).
+     * «✅ Qarz to'landi» faqat notify bo'lsa (+ mavjud shartlar: qarzda edi, jim status, kalit); jim (silent) qatorning
+     * BALANS yopilishi xabarsiz, TOLOV/QOLDA — avvalgidek xabar bilan. Q8 birinchi qo'llashda (fixMode) — xabarsiz (audit
+     * qoladi), BALANS/QAYTARISH — closed_by_fix (tuzatish, undirish emas); TOLOV — haqiqiy to'lov (hali yangilanmagan
+     * hujjat), undirish bo'lib qoladi. Qayta ochilib keyin oddiy oqimda yopilgan qatorda closed_by_fix tushadi.
+     */
+    private void close(Shipment s, String reason, AppUser by, boolean manual, Shipment.CloseKind kind, boolean notify) {
         boolean wasDebt = s.getControlStatus() == Shipment.Status.QARZ;
-        long days = s.getDebtSince() == null ? 0 : ChronoUnit.DAYS.between(s.getDebtSince(), Instant.now());
+        long days = s.daysSinceMoment(cfg.zone());
+        if (fixMode) notify = false;
+        s.setClosedByFix(fixMode && kind != Shipment.CloseKind.TOLOV);
         s.setControlStatus(Shipment.Status.YOPILDI);
+        s.setCloseKind(kind);
         s.setClosedAt(Instant.now());
         s.setCloseReason(reason);
         s.setClosedBy(by == null ? null : by.getId());
@@ -310,14 +440,16 @@ public class ShipmentControlService {
         updateIssues(s);
         reminderRepo.findFirstByShipmentId(s.getId()).ifPresent(r -> {
             if (r.getStatus() == Reminder.Status.FAOL) {
+                if (kind == Shipment.CloseKind.QAYTARISH) r.setAmount(Math.max(0, s.getSum() - s.getReturnSum()));   // qaytarish undirish emas
                 r.setRepaid(Math.max(r.getRepaid(), r.getAmount()));
                 r.setStatus(Reminder.Status.BAJARILDI);
                 reminderRepo.save(r);
             }
         });
         audit.log(by == null ? s.getOwnerUserId() : by.getId(), manual ? "OTG_QOLDA_YOPILDI" : "OTG_QARZ_YOPILDI",
-                "shipment", s.getId(), "№" + s.getDocNo() + " " + s.getAgentName() + " " + reason);
-        if (!wasDebt || (!manual && cfg.isQuietState(s.getState()))
+                "shipment", s.getId(), "№" + s.getDocNo() + " " + s.getAgentName() + " " + reason + " [" + kind + "]");
+        if (!notify || (kind == Shipment.CloseKind.BALANS && s.isSilent()) || !wasDebt   // jim qator: faqat balans yopilishi
+                || (!manual && cfg.isQuietState(s.getState()))
                 || !sw.on(uz.kassa.service.NotifySwitches.OT_QARZ_YOPILDI)) return;   // jim status: to'langani ham xabarsiz
         String text = "✅ <b>Qarz to'landi</b> — №" + esc(s.getDocNo()) + " · " + esc(s.getAgentName())
                 + " · <b>" + fmt(s.getSum()) + "</b> so'm\n👤 Xodim: " + esc(ownerLabel(s))
@@ -331,6 +463,7 @@ public class ShipmentControlService {
     private void cancel(Shipment s, String reason, boolean silent) {
         boolean wasDebt = s.getControlStatus() == Shipment.Status.QARZ;
         s.setControlStatus(Shipment.Status.BEKOR);
+        s.setCloseKind(Shipment.CloseKind.BEKOR);
         s.setClosedAt(Instant.now());
         s.setCloseReason(reason);
         s.setCheckAt(null);
@@ -357,18 +490,21 @@ public class ShipmentControlService {
         String recipients = String.join(",", rec.stream().map(String::valueOf).toList());
         LocalDate due = s.getDueAt() != null ? s.getDueAt()
                 : s.getMoment() != null ? s.getMoment().toLocalDate() : LocalDate.now(cfg.zone());
+        long amount = Math.max(0, s.getSum() - s.getReturnSum());   // qaytarilgan summa qarz daftarida yo'q
         if (r == null) {
             Long creator = s.getOwnerUserId();
             if (creator == null)
                 creator = userRepo.findByRoleAndActiveTrue(Role.SUPERADMIN).stream().map(AppUser::getId).findFirst().orElse(null);
             if (creator == null) return;
             r = Reminder.builder().creatorUserId(creator).agentMsId(s.getAgentMsId()).agentName(s.getAgentName())
-                    .agentInfo(s.getAgentPhone()).direction(Reminder.Direction.U_QARZDOR).amount(s.getSum())
+                    .agentInfo(s.getAgentPhone()).direction(Reminder.Direction.U_QARZDOR).amount(amount)
                     .dueDate(due).comment(reminderComment(s)).remindDays("").recipients(recipients)
-                    .source("OTGRUZKA").shipmentId(s.getId()).repaid(s.getPayedSum()).build();
+                    .source("OTGRUZKA").shipmentId(s.getId()).repaid(Math.max(0, amount - s.remain())).build();
         } else {
-            r.setAmount(s.getSum());
-            r.setRepaid(Math.max(r.getRepaid(), s.getPayedSum()));
+            r.setAmount(amount);
+            r.setRepaid(Math.max(r.getRepaidManual(), Math.max(0, amount - s.remain())));
+            boolean live = s.getControlStatus() == Shipment.Status.QARZ || s.getControlStatus() == Shipment.Status.KUTILMOQDA;
+            if (live && r.getStatus() == Reminder.Status.BAJARILDI && s.remain() > 0) r.setStatus(Reminder.Status.FAOL);
             r.setDueDate(due);
             r.setAgentName(s.getAgentName());
             r.setAgentInfo(s.getAgentPhone());
@@ -399,7 +535,15 @@ public class ShipmentControlService {
                     if (d == null) { cancel(s, "MoySklad'da o'chirilgan", s.isSilent()); continue; }
                     fill(s, d);
                     if (!d.applicable()) { cancel(s, "MoySklad'da o'tkazilmagan", s.isSilent()); continue; }
-                    if (s.getPayedSum() >= s.getSum()) { s.setControlStatus(Shipment.Status.TOLANGAN); s.setCheckAt(null); repo.save(s); continue; }
+                    // to'langan = remain_doc 0 (qaytarish ham hisobga olinadi) — TOLOV, balans taqsimotiga kirmaydi
+                    if (s.remainDoc() == 0) {
+                        s.setControlStatus(Shipment.Status.TOLANGAN);
+                        s.setCloseKind(Shipment.CloseKind.TOLOV);
+                        s.setCheckAt(null);
+                        repo.save(s);
+                        continue;
+                    }
+                    repo.save(s);   // yangi raqamlar bazada — sherik qatorning taqsimoti (applyBalance) eski qoldiqni ko'rmasin
                     still.add(s);
                 } catch (Exception e) {
                     log.warn("Otgruzka №{} qayta o'qilmadi: {}", s.getDocNo(), e.getMessage());
@@ -411,7 +555,13 @@ public class ShipmentControlService {
         for (Shipment s : due) if (s.getAgentMsId() != null) agents.add(s.getAgentMsId());
         Map<String, Long> balances = agents.isEmpty() ? Map.of() : msClient.fetchAgentBalancesSom(agents);
         for (Shipment s : due) {
-            try { decide(s, balances, s.isSilent()); }
+            try {
+                // oldingi qatorning taqsimoti (applyBalance) bu qatorni allaqachon TOLANGAN qilgan bo'lishi mumkin
+                Shipment.Status st = s.getId() == null ? s.getControlStatus()
+                        : repo.findById(s.getId()).map(Shipment::getControlStatus).orElse(s.getControlStatus());
+                if (st != Shipment.Status.KUTILMOQDA) continue;
+                decide(s, balances, s.isSilent());
+            }
             catch (Exception e) { log.warn("Otgruzka №{} qarori: {}", s.getDocNo(), e.getMessage()); }
         }
     }
@@ -420,6 +570,7 @@ public class ShipmentControlService {
     /* ==================== BALANS TEKSHIRUVI (har check_min daqiqa) ==================== */
 
     public void balanceTick() {
+        if (cfg.verifyOnly()) return;   // Q12: verify_only — balans bo'yicha yopish/qayta ochish yo'q
         if (!cfg.enabled()) return;
         String token = msClient.currentToken();
         if (token == null || token.isBlank()) return;
@@ -429,8 +580,10 @@ public class ShipmentControlService {
 
 
     private void balanceTickLocked() {
+        // Q8: birinchi qo'llash tick'da (jim) — tugamaguncha balans bo'yicha xabarli yopilish bo'lmasin
+        if (fixPending()) return;
         List<Shipment> debts = repo.findByControlStatusOrderByDueAtAscMomentAsc(Shipment.Status.QARZ);
-        if (debts.isEmpty()) return;
+        // qarz bo'lmasa ham 2-qism ishlaydi: chegara bilan yopilgan klientlar balansi yomonlashsa qayta ochiladi (Q3)
 
         // 1) qayta o'qish — o'chirilgan/to'langan hujjatni sezish: avval OXIRGI 3 KUN otgruzkalari (yangi hujjat
         //    o'chirilishi/tuzatilishi ko'p — har tickda), so'ng eskilar navbat bilan; jami 40 ta (429 limiti)
@@ -458,23 +611,138 @@ public class ShipmentControlService {
         }
         refreshCursor = (refreshCursor + Math.max(1, step)) % Math.max(1, n);
 
-        // 2) balanslar — to'plam bilan
+        // 2) balanslar — to'plam bilan; har klientga bitta taqsimot (Q3). debts nusxalari shundan keyin saqlanmaydi.
         debts = repo.findByControlStatusOrderByDueAtAscMomentAsc(Shipment.Status.QARZ);
         Set<String> agents = new LinkedHashSet<>();
         for (Shipment s : debts) if (s.getAgentMsId() != null) agents.add(s.getAgentMsId());
+        agents.addAll(repo.findCapClosedAgentIds(Shipment.CloseKind.BALANS));   // ochiq qarzi yo'q, chegara bilan yopilganlar
         if (agents.isEmpty()) return;
         Map<String, Long> balances;
         try { balances = msClient.fetchAgentBalancesSom(agents); }
         catch (Exception e) { log.warn("Balanslar o'qilmadi: {}", e.getMessage()); return; }
-        int closed = 0;
-        for (Shipment s : debts) {
-            Long bal = s.getAgentMsId() == null ? null : balances.get(s.getAgentMsId());
-            if (bal == null) continue;
-            s.setAgentBalance(bal);
-            if (bal >= 0) { close(s, "MoySklad: kontragent balansi 0", null, false); closed++; }
-            else repo.save(s);
+        int closed = 0, reopened = 0;
+        for (String agent : agents) {
+            try {
+                BalanceApplied r = applyBalance(agent, balances.get(agent), false, null);   // null — o'qilmagan, tegilmaydi
+                closed += r.closed();
+                reopened += r.reopened();
+            } catch (Exception e) { log.warn("Kontragent {} balansi qo'llanmadi: {}", agent, e.getMessage()); }
         }
         if (closed > 0) log.info("Otgruzka nazorati: {} ta qarz balans bo'yicha yopildi", closed);
+        if (reopened > 0) log.info("Otgruzka nazorati: {} ta qarz balans bo'yicha qayta ochildi", reopened);
+    }
+
+
+    /* ==================== BALANS CHEGARASI (Q3) ==================== */
+
+    /** applyBalance natijasi: balansda qo'shimcha (so'm), yopilgan va qayta ochilgan qatorlar soni. */
+    private record BalanceApplied(long leftover, int closed, int reopened) {
+        static final BalanceApplied NONE = new BalanceApplied(0, 0, 0);
+    }
+
+    /**
+     * Q3: klient balansini uning ochiq ({@code KUTILMOQDA}, {@code QARZ}) va chegara bilan yopilgan
+     * ({@code close_kind = BALANS}, {@code cap_at} bor) qatorlariga yangisidan taqsimlash ({@link BalanceAllocator}).
+     * bal null — balans o'qilmagan: hech narsa o'zgarmaydi. QARZ cap 0 → YOPILDI (BALANS); KUTILMOQDA cap 0 →
+     * TOLANGAN (BALANS); BALANS-yopiq cap > 0 → QARZ, jim. silent — close() xabarini o'chiradi (notify = !silent).
+     * Qaytaradi: «balansda qo'shimcha» — qatorlarga sig'magan qarz (so'm).
+     */
+    long applyBalance(String agentMsId, Long bal, boolean silent) {
+        return applyBalance(agentMsId, bal, silent, null).leftover();
+    }
+
+    /**
+     * self — chaqiruvchi qo'lidagi qator: bazadan o'qilgan nusxa o'rniga SHU yangilanadi (eskirgan nusxa saqlanmasin).
+     * Q8: klient {@code control.fix.pending_agents} da bo'lsa (tuzatish uning balansini o'qiy olmay yakunlangan) —
+     * birinchi o'qilgan balans tuzatish sifatida: jim, BALANS yopilishi closed_by_fix, «✅ Qarz to'landi» yo'q; so'ng
+     * klient ro'yxatdan olinadi (bo'shasa kalit tozalanadi). Har qaysi yo'l (balanceTick, decide, 🔄, ✅ Yopish) birinchi
+     * bo'lsa — o'sha.
+     */
+    private BalanceApplied applyBalance(String agentMsId, Long bal, boolean silent, Shipment self) {
+        if (agentMsId == null || bal == null) return BalanceApplied.NONE;
+        if (fixMode) return allocate(agentMsId, bal, silent, self);
+        Set<String> pending = pendingFixAgents();
+        if (!pending.contains(agentMsId)) return allocate(agentMsId, bal, silent, self);
+        BalanceApplied r;
+        fixMode = true;
+        try { r = allocate(agentMsId, bal, true, self); }
+        finally { fixMode = false; }
+        pending.remove(agentMsId);   // faqat muvaffaqiyatdan keyin — xato bo'lsa keyingi o'qishda yana tuzatish sifatida
+        cfg.set(ControlConfig.FIX_PENDING_AGENTS, String.join(",", pending));
+        log.info("Qarz hisobi tuzatishi: kontragent {} balansi keyin o'qildi — tuzatish sifatida qo'llandi (yopildi {} ta)",
+                agentMsId, r.closed());
+        return r;
+    }
+
+    /** Q8: tuzatish balansini o'qiy olmay yakunlangan klientlar (sozlama, vergul bilan). */
+    private Set<String> pendingFixAgents() {
+        Set<String> out = new LinkedHashSet<>();
+        for (String p : cfg.get(ControlConfig.FIX_PENDING_AGENTS).orElse("").split(","))
+            if (!p.isBlank()) out.add(p.trim());
+        return out;
+    }
+
+    /** Q3 taqsimoti va natijasini qo'llash (applyBalance'ning o'zi; pending_agents tekshiruvisiz). */
+    private BalanceApplied allocate(String agentMsId, Long bal, boolean silent, Shipment self) {
+        List<Shipment> rows = new ArrayList<>();
+        boolean selfIn = false;
+        for (Shipment s : repo.findByAgentMsIdAndControlStatusIn(agentMsId, BALANCE_STATUSES)) {
+            if (self != null && self.getId() != null && self.getId().equals(s.getId())) { s = self; selfIn = true; }
+            // V49 back-fill qilingan BALANS (cap_at bo'sh) qayta ochilmaydi
+            if (isOpen(s) || (s.getCloseKind() == Shipment.CloseKind.BALANS && s.getCapAt() != null)) rows.add(s);
+        }
+        if (self != null && !selfIn && self.getId() != null && agentMsId.equals(self.getAgentMsId()) && isOpen(self))
+            rows.add(self);
+        // qo'zg'almas nuqta bitta chaqiruvda: qayta ochilgan yangi qator eski ochiq qatordan oldin turadi
+        BalanceAllocator.Stable res = BalanceAllocator.allocateStable(rows, bal);
+        Instant now = Instant.now();
+        int closed = 0, reopened = 0;
+        for (Shipment s : rows) {
+            long cap = res.cap().getOrDefault(s.getId(), 0L);   // 0 ≤ cap ≤ remainDoc
+            long unlinked = s.remainDoc() - cap;
+            boolean open = isOpen(s);
+            boolean settle = open && cap == 0;                              // QARZ → YOPILDI, KUTILMOQDA → TOLANGAN
+            boolean reopen = !open && res.reopen().contains(s.getId());     // yopiq BALANS → QARZ (cap > 0)
+            boolean same = Objects.equals(s.getBalanceCap(), cap) && s.getUnlinkedSum() == unlinked
+                    && Objects.equals(s.getAgentBalance(), bal) && s.getCapAt() != null;
+            if (!settle && !reopen && same) continue;   // o'zgarmagan — saqlanmaydi (takroriy chaqiruv jim)
+            s.setAgentBalance(bal);
+            s.setBalanceCap(cap);
+            s.setUnlinkedSum(unlinked);
+            s.setCapAt(now);
+            if (settle && s.getControlStatus() == Shipment.Status.QARZ) {
+                close(s, BALANS_REASON, null, false, Shipment.CloseKind.BALANS, !silent);   // bitta saqlash
+                closed++;
+            } else if (settle) {
+                s.setControlStatus(Shipment.Status.TOLANGAN);
+                s.setCloseKind(Shipment.CloseKind.BALANS);
+                s.setCheckAt(null);
+                repo.save(s);
+            } else if (reopen) {
+                reopenByBalance(s);
+                reopened++;
+            } else repo.save(s);
+        }
+        return new BalanceApplied(res.leftover(), closed, reopened);
+    }
+
+    private static boolean isOpen(Shipment s) { return BalanceAllocator.isOpen(s); }
+
+    /** Q3: balans yomonlashdi — chegara bilan yopilgan qator QARZ ga jim (silent) qaytadi: xabar yo'q, faqat audit. */
+    private void reopenByBalance(Shipment s) {
+        s.setControlStatus(Shipment.Status.QARZ);
+        s.setClosedAt(null);
+        s.setCloseKind(null);
+        s.setCloseReason(null);
+        s.setClosedBy(null);
+        s.setCheckAt(null);
+        s.setSilent(true);
+        if (s.getDebtSince() == null) s.setDebtSince(Instant.now());   // TOLANGAN dan qaytgan — qarzda bo'lmagan
+        syncReminder(s);   // BAJARILDI daftar yozuvi FAOL ga qaytadi
+        repo.save(s);
+        updateIssues(s);   // kamchiliklar qayta baholanadi; silent — ⚖️ jarima darhol yozilmaydi
+        audit.log(s.getOwnerUserId(), "OTG_QARZ_QAYTA_OCHILDI", "shipment", s.getId(),
+                "№" + s.getDocNo() + " " + s.getAgentName() + " " + s.remain());
     }
 
 
@@ -765,7 +1033,7 @@ public class ShipmentControlService {
     }
 
     private TableImage.Row issueRow(Shipment s) {
-        return TableImage.Row.of(s.getDocNo(), s.getAgentName(), fmt(s.remain()), issueLabelsPlain(s.issueList()));
+        return TableImage.Row.of(s.getDocNo(), s.getAgentName(), fmt(s.remain()), issueLabelsPlain(s));
     }
 
     /** Kamchilikli otgruzkalar — PNG jadval + Excel. {@code extraHead} — ustiga qo'shimcha ogohlantirish (masalan "xodim bog'lanmagan"), null — yo'q. */
@@ -830,30 +1098,56 @@ public class ShipmentControlService {
         if (cfg.ruleOn("O3") && s.getState().isBlank()) out.add("O3");
         if (cfg.ruleOn("O4") && (s.getComment() == null || s.getComment().isBlank())) out.add("O4");
         if (cfg.ruleOn("O5") && s.getAgentPhone().isBlank()) out.add("O5");
+        String st = MoySkladClient.normAttr(s.getState());
+        // O6 — qaytarishlar haqiqatan o'qilgan (returnsKey bor; null — hali o'qilmagan/o'qishda xato) va hujjat yo'q
+        if (cfg.ruleOn("O6") && st.contains("возврат") && s.getReturnsKey() != null && s.getReturnsN() == 0) out.add("O6");
+        if (cfg.ruleOn("O7") && st.contains("тулов") && (st.contains("килинди") || st.contains("қилинди"))
+                && s.getPayedSum() < s.getSum() - s.getReturnSum()) out.add("O7");
         return out;
     }
 
 
-    /** Faqat QARZ holatida tekshiriladi; o'zgarsa saqlanadi, yangi paydo bo'lsa xabar navbatiga (issues_notified_at=null). */
-    private void updateIssues(Shipment s) {
+    /**
+     * Faqat QARZ holatida tekshiriladi; o'zgarsa saqlanadi, yangi paydo bo'lsa xabar navbatiga (issues_notified_at=null).
+     * Q8/Q6 birinchi qo'llashda (fixMode) yangi paydo bo'lgan kamchilik «xabar qilingan» va ikkala eskalatsiya bosqichi
+     * «o'tgan» deb belgilanadi (escalateIssues faqat bo'sh belgilarni oladi) — xabar, eskalatsiya, ⚖️ jarima yo'q.
+     */
+    void updateIssues(Shipment s) {
         String codes = s.getControlStatus() == Shipment.Status.QARZ ? String.join(",", evaluateIssues(s)) : "";
         if (codes.equals(s.getIssues())) return;
         boolean wasEmpty = s.getIssues().isEmpty();
         String before = s.getIssues();
         s.setIssues(codes);
         if (codes.isEmpty()) { s.setIssuesSince(null); s.setIssuesNotifiedAt(null); s.setIssuesEscalatedAt(null); s.setIssuesEscalated2At(null); }
-        else if (wasEmpty) { s.setIssuesSince(Instant.now()); s.setIssuesNotifiedAt(null); s.setIssuesEscalatedAt(null); s.setIssuesEscalated2At(null); }
+        else if (wasEmpty) {
+            Instant now = Instant.now(), mark = fixMode ? now : null;
+            s.setIssuesSince(now); s.setIssuesNotifiedAt(mark); s.setIssuesEscalatedAt(mark); s.setIssuesEscalated2At(mark);
+        }
         repo.save(s);
         // 📊 statistika uchun: kamchilik topildi / xodim tuzatdi (qarz yopilib ketgani tuzatish emas)
         if (wasEmpty && !codes.isEmpty()) {
             audit.log(s.getOwnerUserId(), "OTG_KAMCHILIK_TOPILDI", "shipment", s.getId(), "№" + s.getDocNo() + " " + codes);
-            // ⚖️ jarima.xato_payt=TOPILDI bo'lsa darhol; jim statuslar, tarixiy (silent) va ommaviy qayta baholash — yo'q
-            if (!bulkReeval && !s.isSilent() && !cfg.isQuietState(s.getState()))
+            // ⚖️ jarima.xato_payt=TOPILDI bo'lsa darhol; jim statuslar, tarixiy (silent), ommaviy qayta baholash va
+            // birinchi qo'llash (Q8) — yo'q
+            if (!bulkReeval && !fixMode && !s.isSilent() && !cfg.isQuietState(s.getState()))
                 try { jarima.otgruzka(s, false); } catch (Exception e) { log.warn("Jarima (otgruzka №{}): {}", s.getDocNo(), e.getMessage()); }
         }
         else if (!wasEmpty && codes.isEmpty() && s.getControlStatus() == Shipment.Status.QARZ)
             audit.log(s.getOwnerUserId(), "OTG_KAMCHILIK_TUZATILDI", "shipment", s.getId(), "№" + s.getDocNo() + " " + before);
     }
+
+
+    /** Q8: {@link FixApplier} — birinchi qo'llash rejimi (try/finally bilan yoqiladi va o'chiriladi). */
+    void setFixMode(boolean on) { fixMode = on; }
+
+    /**
+     * Q8: birinchi qo'llash hali tugamagan — balans bo'yicha taqsimot/yopilish (balanceTick, decide, 🔄, ✅ Yopish)
+     * kutadi; UI'da «⏳ Qarz hisobi tuzatilmoqda».
+     */
+    public boolean fixPending() { return cfg.get(ControlConfig.FIX_APPLIED).isEmpty(); }
+
+    /** Q12 verify_only (test bot): tick/balanceTick/🔄/✅ Yopish hech narsa qilmaydi; UI shu bilan oldindan tekshiradi. */
+    public boolean verifyOnly() { return cfg.verifyOnly(); }
 
 
     /** Qoidalar o'zgarganda / V25 dan keyin: barcha qarzlar qayta baholanadi (MoySklad'siz). */
@@ -983,7 +1277,7 @@ public class ShipmentControlService {
             for (Shipment s : e.getValue()) {
                 if (++n > 25) { sb.append("… yana ").append(list.size() - 25).append(" ta\n"); return sb.toString(); }
                 sb.append("  • №").append(esc(s.getDocNo())).append(" · ").append(esc(s.getAgentName()))
-                  .append(" · ").append(fmt(s.remain())).append(" · ").append(issueLabels(s.issueList())).append("\n");
+                  .append(" · ").append(fmt(s.remain())).append(" · ").append(issueLabels(s)).append("\n");
             }
         }
         return sb.toString();
@@ -1009,7 +1303,7 @@ public class ShipmentControlService {
         for (Shipment s : list) {
             if (++n > 20) { sb.append("… yana ").append(list.size() - 20).append(" ta\n"); break; }
             sb.append(n).append(". №").append(esc(s.getDocNo())).append(" · ").append(esc(s.getAgentName()))
-              .append(" · ").append(fmt(s.remain())).append(" · ").append(issueLabels(s.issueList())).append("\n");
+              .append(" · ").append(fmt(s.remain())).append(" · ").append(issueLabels(s)).append("\n");
         }
         sb.append("\nMoySklad'da otgruzkani ochib to'ldiring: «Тўлов муддати» — mijoz qachon to'laydi"
                 + (cfg.ruleOn("O2") ? ", «Масъул»" : "") + ". Bot o'zi tekshiradi.\n"
@@ -1027,9 +1321,13 @@ public class ShipmentControlService {
         return String.join(" · ", parts);
     }
 
-    public static String issueLabels(List<String> codes) {
-        return String.join(", ", codes.stream().map(ShipmentControlService::issueShort).toList());
+    /** Otgruzka bilan render: O7 matni to'lov bog'langan-bog'lanmaganini ko'rsatadi. */
+    public static String issueLabels(Shipment s) {
+        return String.join(", ", s.issueList().stream()
+                .map(c -> "O7".equals(c) ? (s.getPaymentsN() > 0 ? "💳 to'lov bog'langan, o'tkazilmagan" : "💳 to'lov bog'lanmagan") : issueShort(c))
+                .toList());
     }
+
 
     public static String issueShort(String code) {
         return switch (code) {
@@ -1038,14 +1336,19 @@ public class ShipmentControlService {
             case "O3" -> "🏷 status yo'q";
             case "O4" -> "💬 izoh yo'q";
             case "O5" -> "📞 kontragent telefoni yo'q";
+            case "O6" -> "↩️ qaytarish hujjati yo'q";
+            case "O7" -> "💳 to'lov bog'lanmagan";
             default -> code;
         };
     }
 
     /** issueLabels() kabi, lekin emojisiz — rasm jadvali uchun (headless shrift emoji chizmaydi). */
-    private static String issueLabelsPlain(List<String> codes) {
-        return String.join(", ", codes.stream().map(ShipmentControlService::issueShortPlain).toList());
+    private static String issueLabelsPlain(Shipment s) {
+        return String.join(", ", s.issueList().stream()
+                .map(c -> "O7".equals(c) ? (s.getPaymentsN() > 0 ? "to'lov bog'langan, o'tkazilmagan" : "to'lov bog'lanmagan") : issueShortPlain(c))
+                .toList());
     }
+
 
     private static String issueShortPlain(String code) {
         return switch (code) {
@@ -1054,6 +1357,8 @@ public class ShipmentControlService {
             case "O3" -> "status yo'q";
             case "O4" -> "izoh yo'q";
             case "O5" -> "kontragent telefoni yo'q";
+            case "O6" -> "qaytarish hujjati yo'q";
+            case "O7" -> "to'lov bog'lanmagan";
             default -> code;
         };
     }
@@ -1166,8 +1471,12 @@ public class ShipmentControlService {
     }
 
 
-    /** 🔄 MoySklad'dan qayta o'qib qo'llash (UI). false — hujjat topilmadi. */
+    /**
+     * 🔄 MoySklad'dan qayta o'qib qo'llash (UI). false — hujjat topilmadi. verify_only — hech narsa qilinmaydi (true;
+     * UI {@link #verifyOnly()} bilan oldindan tekshirib «⚠️ verify_only rejimi» deydi).
+     */
     public boolean refresh(Shipment s) {
+        if (cfg.verifyOnly()) return true;
         lock.lock();
         try { return refreshLocked(s); } finally { lock.unlock(); }
     }
@@ -1176,24 +1485,20 @@ public class ShipmentControlService {
         MsDemand d = msClient.fetchDemand(s.getMsId());
         if (d == null) { cancel(s, "MoySklad'da o'chirilgan", false); return false; }
         apply(d, false, null, false);
-        if (s.getControlStatus() == Shipment.Status.QARZ && s.getAgentMsId() != null) {
-            Long bal = msClient.fetchAgentBalanceSom(s.getAgentMsId());
-            Shipment cur = repo.findById(s.getId()).orElse(s);
-            if (bal != null) {
-                cur.setAgentBalance(bal);
-                if (bal >= 0) close(cur, "MoySklad: kontragent balansi 0", null, false);
-                else repo.save(cur);
-            }
-        }
+        // Q3: null — o'qilmadi, tegilmaydi; Q8 tuzatish tugamaguncha balans chegarasi/yopilishi yo'q
+        if (s.getControlStatus() == Shipment.Status.QARZ && s.getAgentMsId() != null && !fixPending())
+            applyBalance(s.getAgentMsId(), msClient.fetchAgentBalanceSom(s.getAgentMsId()), false);
         return true;
     }
 
 
     /**
      * ✅ Yopish (T8): avval MoySklad balansi qayta o'qiladi — to'langan bo'lsa yopiladi (bux/SA).
-     * Aks holda faqat SuperAdmin sabab bilan. Natija: "OK" | "NEED_REASON:<balans>" | "DENIED:<balans>" | "GONE".
+     * Aks holda faqat SuperAdmin sabab bilan. Natija: "OK" | "NEED_REASON:<balans>" | "DENIED:<balans>" | "GONE" |
+     * "VERIFY_ONLY" (test bot — hech narsa qilinmadi).
      */
     public String closeManual(Shipment s, AppUser by, String reason) {
+        if (cfg.verifyOnly()) return VERIFY_ONLY;
         lock.lock();
         try { return closeManualLocked(s, by, reason); } finally { lock.unlock(); }
     }
@@ -1204,13 +1509,16 @@ public class ShipmentControlService {
         apply(d, false, null, false);
         Shipment cur = repo.findById(s.getId()).orElse(s);
         if (cur.getControlStatus() != Shipment.Status.QARZ) return "OK";
-        Long bal = cur.getAgentMsId() == null ? null : msClient.fetchAgentBalanceSom(cur.getAgentMsId());
-        if (bal != null) { cur.setAgentBalance(bal); repo.save(cur); }
-        if (bal != null && bal >= 0) { close(cur, "MoySklad: kontragent balansi 0 (tekshirildi)", by, true); return "OK"; }
+        // Q8 tuzatish tugamaguncha balans o'qilmaydi (chegara/BALANS yopilishi yo'q) — faqat qo'lda QOLDA, sabab bilan
+        Long bal = cur.getAgentMsId() == null || fixPending() ? null : msClient.fetchAgentBalanceSom(cur.getAgentMsId());
+        if (bal != null) {
+            applyBalance(cur.getAgentMsId(), bal, false, cur);   // Q3: balans qoplagan (cap 0) qator BALANS bilan yopiladi
+            if (cur.getControlStatus() != Shipment.Status.QARZ) return "OK";
+        }
         String b = bal == null ? "?" : fmt(bal);
         if (by.getRole() != Role.SUPERADMIN) return "DENIED:" + b;
         if (reason == null || reason.isBlank()) return "NEED_REASON:" + b;
-        close(cur, reason.trim(), by, true);
+        close(cur, reason.trim(), by, true, Shipment.CloseKind.QOLDA, true);
         return "OK";
     }
 
@@ -1240,9 +1548,9 @@ public class ShipmentControlService {
         sb.append("👔 Масъул: ").append(s.getMasul().isBlank() ? "—" : esc(s.getMasul())).append("\n");
         sb.append("💬 Komentariya: ").append(s.getComment() == null || s.getComment().isBlank() ? "—" : esc(s.getComment()));
         if (!s.getIssues().isEmpty())
-            sb.append("\n⚠️ Kamchilik: ").append(issueLabels(s.issueList())).append(" — MoySklad'da to'ldiring");
+            sb.append("\n⚠️ Kamchilik: ").append(issueLabels(s)).append(" — MoySklad'da to'ldiring");
         if (full && s.getDebtSince() != null)
-            sb.append("\n🕒 Qarzda: ").append(ChronoUnit.DAYS.between(s.getDebtSince(), Instant.now())).append(" kun");
+            sb.append("\n🕒 Qarzda: ").append(s.daysSinceMoment(cfg.zone())).append(" kun");
         return sb.toString();
     }
 

@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.transaction.annotation.Transactional;
 import uz.kassa.domain.Shipment;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -26,6 +27,14 @@ public interface ShipmentRepo extends JpaRepository<Shipment, Long> {
     List<Shipment> findByIssuesNotAndIssuesNotifiedAtIsNotNull(String issues);
     long countByIssuesNot(String issues);
     List<Shipment> findByControlStatusAndClosedAtAfter(Shipment.Status status, Instant after);
+    /** Balans chegarasi (Q3): klientning berilgan statusdagi qatorlari. */
+    List<Shipment> findByAgentMsIdAndControlStatusIn(String agentMsId, Collection<Shipment.Status> st);
+    /** Q8: birinchi qo'llash (qarz hisobi tuzatish) yopgan qatorlar — jamlama shu holatdan hisoblanadi. */
+    List<Shipment> findByClosedByFixTrue();
+
+    /** Balans chegarasi bilan yopilgan (close_kind = kind, cap_at bor) qatorlari bor klientlar — balans qayta o'qiladi. */
+    @Query("select distinct s.agentMsId from Shipment s where s.closeKind = :kind and s.capAt is not null and s.agentMsId is not null")
+    List<String> findCapClosedAgentIds(Shipment.CloseKind kind);
 
     /* xodim ↔ MoySklad bog'lanishi o'zgarganda: eski otgruzkalar yangi foydalanuvchiga ko'chadi */
     @Modifying(clearAutomatically = true) @Transactional

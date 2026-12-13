@@ -148,6 +148,9 @@ public class AdeskConfig {
 
     public LocalDate today() { return LocalDate.now(zone()); }
 
+    /** Q12 verify_only (test bot): Adesk sinxroni (rejadagi tick) va 🤖 MCP tuzatishini bajarish o'chiq. */
+    public boolean verifyOnly() { return props.isVerifyOnly(); }
+
     private volatile boolean hostChecked;
     private volatile String hostWhy;
 

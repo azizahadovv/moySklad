@@ -40,6 +40,8 @@ public class ControlStatsService {
         public long kgFound, kgFixed, kgOpen;
         public long otgFixed, otgOpen;
         public long qarzOpen, qarzOpenSum, qarzClosed;
+        /** qarzClosed ichidan: balans bilan yopilganlar (🏦). */
+        public long qarzClosedBalans;
 
         public long otgFound() { return otgFixed + otgOpen; }
         public long openTotal() { return kgOpen + otgOpen; }
@@ -66,8 +68,13 @@ public class ControlStatsService {
             if (!s.getIssues().isEmpty()) r.otgOpen++;
         }
         for (Shipment s : shipRepo.findByControlStatusAndClosedAtAfter(Shipment.Status.YOPILDI, from)) {
+            // «undirildi» — faqat haqiqiy yopilish: tuzatish (closed_by_fix), qaytarish va bekor sanalmaydi
+            if (s.isClosedByFix()) continue;
+            Shipment.CloseKind k = s.getCloseKind();
+            if (k == Shipment.CloseKind.QAYTARISH || k == Shipment.CloseKind.BEKOR) continue;
             Row r = row(acc, s.getOwnerUserId(), s.getOwnerName(), s.getKassaId());
             r.qarzClosed++;
+            if (k == Shipment.CloseKind.BALANS) r.qarzClosedBalans++;
         }
         for (Object[] o : auditRepo.countByUserAndAction(List.of("OTG_KAMCHILIK_TUZATILDI"), from)) {
             Long uid = (Long) o[0];

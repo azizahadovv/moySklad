@@ -48,6 +48,8 @@ public class ControlAdminHandler {
     private final uz.kassa.bot.MenuSupport menus;
     private final UserMergeService mergeSvc;
     private final InviteService invite;
+    private final ControlCompareService compare;
+    private final uz.kassa.webapp.ExcelReportService excel;
 
     private static final String BACK = "a:ct";
 
@@ -139,6 +141,8 @@ public class ControlAdminHandler {
             case "ctht" -> headToggle(u, arg, chatId, msgId);
             case "ctt" -> test(u, chatId);
             case "ctn" -> runNow(chatId, msgId);
+            case "ctc" -> compareRun(chatId, msgId, false);
+            case "ctcs" -> compareRun(chatId, msgId, true);
             default -> { return false; }
         }
         return true;
@@ -177,6 +181,8 @@ public class ControlAdminHandler {
         rows.add(irow(btn("🏦 Jim statuslar (faqat ro'yxatda)", "a:ctq")));
         rows.add(irow(btn("🏪 Otdel rahbarlari", "a:cth")));   // xodimlar ro'yxati — Настройка → 👥 Фойдаланувчилар (bitta ekran)
         rows.add(irow(btn("🔄 Hammasini yangilash (MoySklad)", "a:ctn")));
+        rows.add(irow(btn("🔍 MoySklad bilan solishtirish", "a:ctc")));
+        rows.add(irow(btn("🔬 Namuna (10 klient)", "a:ctcs")));
         rows.add(irow(btn("🧪 Test (o'zimga)", "a:ctt")));
         rows.add(irow(btn("⬅️ Orqaga", "a:p:set")));
         show(chatId, msgId, sb.toString(), inline(rows));
@@ -901,6 +907,10 @@ public class ControlAdminHandler {
     }
 
     private void runNow(long chatId, int msgId) {
+        if (ships.verifyOnly()) {   // test bot: xodim/kontragent/otgruzka sinxroni yo'q — faqat 🔍 solishtirish
+            sender.edit(chatId, msgId, uz.kassa.config.AppProps.VERIFY_ONLY_TEXT, inline(List.of(irow(btn("⬅️ Назорат", BACK)))));
+            return;
+        }
         sender.edit(chatId, msgId, "⏳ Yangilanmoqda: xodimlar, kontragentlar, otgruzkalar, balanslar… (10–90 soniya)");
         new Thread(() -> {
             StringBuilder sb = new StringBuilder("✅ <b>Yangilash yakunlandi</b>\n");
@@ -910,11 +920,67 @@ public class ControlAdminHandler {
                   .append(", rahbar ").append(r.headsSet()).append(")\n");
             } catch (Exception e) { sb.append("• xodimlar: ⚠️ ").append(esc(String.valueOf(e.getMessage()))).append("\n"); }
             try { agents.tick(); sb.append("• kontragentlar ✔️\n"); } catch (Exception e) { sb.append("• kontragentlar: ⚠️ ").append(esc(String.valueOf(e.getMessage()))).append("\n"); }
-            try { ships.tick(); sb.append("• otgruzkalar ✔️\n"); } catch (Exception e) { sb.append("• otgruzkalar: ⚠️ ").append(esc(String.valueOf(e.getMessage()))).append("\n"); }
+            try { ships.tick(); sb.append(ships.fixPending() ? "• ⏳ Qarz hisobi tuzatilmoqda\n" : "• otgruzkalar ✔️\n"); } catch (Exception e) { sb.append("• otgruzkalar: ⚠️ ").append(esc(String.valueOf(e.getMessage()))).append("\n"); }
             try { ships.balanceTick(); sb.append("• balanslar ✔️\n"); } catch (Exception e) { sb.append("• balanslar: ⚠️ ").append(esc(String.valueOf(e.getMessage()))).append("\n"); }
             sb.append("\n🧾 Qarzda: <b>").append(ships.debtCount()).append("</b> ta · ⚠️ xato: <b>").append(agents.openCount()).append("</b> ta");
             sender.send(chatId, sb.toString(), inline(List.of(irow(btn("⬅️ Назорат", BACK)))));
         }, "control-run-now").start();
+    }
+
+
+    /* ---------- 🔍 MoySklad bilan solishtirish (Q10) — faqat o'qish, natija faqat bosgan SuperAdmin'ga ---------- */
+
+    private static final java.time.format.DateTimeFormatter CMP_FILE_FMT =
+            java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmm");
+
+    private void compareRun(long chatId, int msgId, boolean sample) {
+        if (!compare.tryStart()) { sender.send(chatId, "⏳ Solishtirish allaqachon ketmoqda"); return; }
+        boolean started = false;
+        try {
+            sender.edit(chatId, msgId, sample ? "⏳ Namuna o'qilmoqda (10 klient, bir necha daqiqa)…"
+                    : "⏳ Solishtirilmoqda (" + ships.debtCount() + " qator, bir necha daqiqa)…");
+            new Thread(() -> {
+                var back = inline(List.of(irow(btn("⬅️ Назорат", BACK))));
+                try {
+                    ControlCompareService.CompareResult r = sample
+                            ? new ControlCompareService.CompareResult(List.of(), List.of(), null, compare.sample(List.of()))
+                            : compare.compareAll();
+                    byte[] xlsx = excel.buildCompare(r);
+                    String file = "qarz-solishtiruv-" + java.time.LocalDateTime.now(cfg.zone()).format(CMP_FILE_FMT) + ".xlsx";
+                    String caption = sample ? sampleCaption(r.sample()) : compareCaption(r.s());
+                    if (sender.sendDocumentOk(chatId, xlsx, file, caption))
+                        sender.edit(chatId, msgId, "✅ Solishtirildi — natija Excel faylda.", back);
+                    else
+                        sender.send(chatId, "⚠️ Solishtirish uzildi — Excel fayl yuborilmadi", back);
+                } catch (Throwable e) {   // Error (masalan OOM) ham — «⏳» xabari javobsiz qolmasin
+                    log.warn("MoySklad bilan solishtirish uzildi: {}", e.getMessage(), e);
+                    sender.send(chatId, "⚠️ Solishtirish uzildi — " + esc(String.valueOf(e.getMessage())), back);
+                } finally {
+                    compare.finish();
+                }
+            }, "control-compare").start();
+            started = true;
+        } finally {
+            if (!started) compare.finish();
+        }
+    }
+
+    static String compareCaption(ControlCompareService.Summary s) {
+        String t = "🔍 <b>MoySklad bilan solishtirish</b>\n\nQator: <b>" + s.rows() + "</b> · farq: <b>" + s.rowsDiffering()
+                + "</b>\nKlient: <b>" + s.clientsOver() + "</b> · balansda qo'shimcha: <b>" + fmt(s.extraTotal()) + "</b> so'm";
+        if (s.rowsUnread() > 0 || s.clientsNoBalance() > 0)   // qisman o'qish — raqamlar to'liq emas
+            t += "\nO'qilmadi: <b>" + s.rowsUnread() + "</b> qator · balanssiz: <b>" + s.clientsNoBalance() + "</b> klient";
+        return t;
+    }
+
+    static String sampleCaption(ControlCompareService.SampleResult m) {
+        String t = "🔬 <b>Namuna: " + m.rows().size() + " klient</b>\n\nBalansdagi qarz: <b>" + fmt(m.debtTotal())
+                + "</b> so'm\nTo'lanmagan otgruzka (01.07.2024 dan): <b>" + fmt(m.unpaidTotal())
+                + "</b> so'm\nAsossiz qaytarish: <b>" + fmt(m.unlinkedTotal())
+                + "</b> so'm\nIzohsiz farq: <b>" + fmt(m.unexplainedTotal()) + "</b> so'm";
+        if (m.clientsNoBalance() > 0)
+            t += "\nBalanssiz: <b>" + m.clientsNoBalance() + "</b> klient (jamiga kirmadi)";
+        return t;
     }
 
 

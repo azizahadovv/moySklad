@@ -81,7 +81,9 @@ public class AdeskRunner {
      */
     private volatile boolean closing = false;
 
-    private void tick() {
+    /** Rejadagi yurish (har daqiqa). Paket ichida ochiq — test uchun. */
+    void tick() {
+        if (cfg.verifyOnly()) return;   // Q12: test botda Adesk sinxroni yo'q (o'z rejalovchisi — Jobs.gate qamramaydi)
         try {
             if (!cfg.enabled() || !cfg.hasToken()) return;
             if (cfg.hostGuard() != null) return;   // B2.1: bu mashina Adesk'ni boshqarmaydi (ADESK_HOST) — jim, sababi panelda

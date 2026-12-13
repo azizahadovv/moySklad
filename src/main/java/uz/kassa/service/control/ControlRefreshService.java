@@ -24,8 +24,12 @@ public class ControlRefreshService {
     private volatile long lastRun = 0;
     private volatile String lastResult = "";
 
-    /** @return 0 — boshlandi (onDone alohida oqimda chaqiriladi); >0 — necha soniya kutish; -1 — allaqachon ishlayapti. */
+    /**
+     * @return 0 — boshlandi (onDone alohida oqimda chaqiriladi); >0 — necha soniya kutish; -1 — allaqachon ishlayapti
+     *         yoki verify_only (test bot: hech narsa boshlanmaydi; UI {@code ships.verifyOnly()} bilan oldindan tekshiradi).
+     */
     public long start(Runnable onDone) {
+        if (ships.verifyOnly()) return -1;
         long left = (lastRun + COOLDOWN_MS - System.currentTimeMillis()) / 1000;
         if (left > 0) return left;
         if (!running.compareAndSet(false, true)) return -1;
@@ -33,7 +37,7 @@ public class ControlRefreshService {
             StringBuilder sb = new StringBuilder();
             long t0 = System.currentTimeMillis();
             try { agents.tick(); sb.append("kontragentlar ✔️ "); } catch (Exception e) { sb.append("kontragentlar ⚠️ ").append(e.getMessage()).append(' '); }
-            try { ships.tick(); sb.append("otgruzkalar ✔️ "); } catch (Exception e) { sb.append("otgruzkalar ⚠️ ").append(e.getMessage()).append(' '); }
+            try { ships.tick(); sb.append(ships.fixPending() ? "⏳ Qarz hisobi tuzatilmoqda " : "otgruzkalar ✔️ "); } catch (Exception e) { sb.append("otgruzkalar ⚠️ ").append(e.getMessage()).append(' '); }
             try { ships.balanceTick(); sb.append("balanslar ✔️"); } catch (Exception e) { sb.append("balanslar ⚠️ ").append(e.getMessage()); }
             lastResult = sb.toString().trim() + " · " + ((System.currentTimeMillis() - t0) / 1000) + " s";
             lastRun = System.currentTimeMillis();

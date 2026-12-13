@@ -121,6 +121,15 @@ public class ExcelReportService {
                              java.util.function.Function<Long, String> userName,
                              java.util.function.Function<Long, String> kassaName,
                              java.time.ZoneId zone) {
+        return buildDebts(list, userName, kassaName, zone, List.of());
+    }
+
+    /** gaps bo'sh bo'lmasa — 2-varaq «Klient farqi» (MoySklad balansi bot qarzidan katta klientlar). */
+    public byte[] buildDebts(List<uz.kassa.domain.Shipment> list,
+                             java.util.function.Function<Long, String> userName,
+                             java.util.function.Function<Long, String> kassaName,
+                             java.time.ZoneId zone,
+                             List<uz.kassa.service.control.ClientGapService.Gap> gaps) {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
             CellStyle head = wb.createCellStyle();
             Font hf = wb.createFont(); hf.setBold(true); head.setFont(hf);
@@ -131,8 +140,8 @@ public class ExcelReportService {
 
             Sheet sh = wb.createSheet("Qarzdorlar");
             String[] cols = {"№ otgruzka", "Sana", "Otdel", "Xodim", "Klient", "Telefon", "Summa", "To'langan",
-                    "Qoldiq", "Kontragent balansi", "Status (MS)", "To'lov muddati", "Holat", "Масъул",
-                    "Qarzda (kun)", "Komentariya", "Kamchilik"};
+                    "Qoldiq", "Qaytarish", "Bog'lanmagan to'lov", "Kontragent balansi", "Status (MS)",
+                    "To'lov muddati", "Holat", "Масъул", "Otgruzkadan (kun)", "Komentariya", "Kamchilik"};
             Row hr = sh.createRow(0);
             for (int i = 0; i < cols.length; i++) {
                 Cell c = hr.createCell(i); c.setCellValue(cols[i]); c.setCellStyle(head);
@@ -152,24 +161,160 @@ public class ExcelReportService {
                 Cell c6 = row.createCell(6); c6.setCellValue(s.getSum()); c6.setCellStyle(money);
                 Cell c7 = row.createCell(7); c7.setCellValue(s.getPayedSum()); c7.setCellStyle(money);
                 Cell c8 = row.createCell(8); c8.setCellValue(s.remain()); c8.setCellStyle(money);
-                if (s.getAgentBalance() != null) { Cell c9 = row.createCell(9); c9.setCellValue(s.getAgentBalance()); c9.setCellStyle(money); }
-                row.createCell(10).setCellValue(s.getState());
-                row.createCell(11).setCellValue(s.getDueAt() == null ? "" : s.getDueAt().format(df));
-                row.createCell(12).setCellValue(s.getDueAt() == null ? "muddat yo'q"
+                Cell c9 = row.createCell(9); c9.setCellValue(s.getReturnSum()); c9.setCellStyle(money);
+                Cell c10 = row.createCell(10); c10.setCellValue(s.getUnlinkedSum()); c10.setCellStyle(money);
+                if (s.getAgentBalance() != null) { Cell c11 = row.createCell(11); c11.setCellValue(s.getAgentBalance()); c11.setCellStyle(money); }
+                row.createCell(12).setCellValue(s.getState());
+                row.createCell(13).setCellValue(s.getDueAt() == null ? "" : s.getDueAt().format(df));
+                row.createCell(14).setCellValue(s.getDueAt() == null ? "muddat yo'q"
                         : s.getDueAt().isBefore(today) ? "o'tgan" : s.getDueAt().equals(today) ? "bugun" : "kutilmoqda");
-                row.createCell(13).setCellValue(s.getMasul());
-                if (s.getDebtSince() != null)
-                    row.createCell(14).setCellValue(java.time.temporal.ChronoUnit.DAYS.between(s.getDebtSince(), java.time.Instant.now()));
-                row.createCell(15).setCellValue(s.getComment() == null ? "" : s.getComment());
-                row.createCell(16).setCellValue(uz.kassa.service.control.ShipmentControlService.issueLabels(s.issueList()));
+                row.createCell(15).setCellValue(s.getMasul());
+                row.createCell(16).setCellValue(s.daysSinceMoment(zone));
+                row.createCell(17).setCellValue(s.getComment() == null ? "" : s.getComment());
+                row.createCell(18).setCellValue(uz.kassa.service.control.ShipmentControlService.issueLabels(s));
             }
             for (int i = 0; i < cols.length; i++) sh.autoSizeColumn(i);
+            if (gaps != null && !gaps.isEmpty()) {
+                Sheet gs = wb.createSheet("Klient farqi");
+                String[] gc = {"Klient", "Bot qarzi", "Balans", "Balansda qo'shimcha"};
+                Row ghr = gs.createRow(0);
+                for (int i = 0; i < gc.length; i++) { Cell c = ghr.createCell(i); c.setCellValue(gc[i]); c.setCellStyle(head); }
+                int gr = 1;
+                for (uz.kassa.service.control.ClientGapService.Gap g : gaps) {
+                    Row row = gs.createRow(gr++);
+                    row.createCell(0).setCellValue(g.agentName());
+                    Cell a = row.createCell(1); a.setCellValue(g.botDebt()); a.setCellStyle(money);
+                    if (g.balance() != null) { Cell b = row.createCell(2); b.setCellValue(g.balance()); b.setCellStyle(money); }
+                    Cell d = row.createCell(3); d.setCellValue(g.extra()); d.setCellStyle(money);
+                }
+                for (int i = 0; i < gc.length; i++) gs.autoSizeColumn(i);
+            }
             wb.write(bos);
             return bos.toByteArray();
         } catch (Exception e) {
             log.error("Qarzdorlar Excel xatosi: {}", e.getMessage());
             throw new RuntimeException("Excel tayyorlashda xato: " + e.getMessage());
         }
+    }
+
+    /**
+     * 🔍 MoySklad bilan solishtirish: «Qatorlar» va «Klientlar» (to'liq solishtirish bo'lsa, r.s() != null),
+     * «Namuna» (r.sample() != null), «Xulosa» (har doim — mavjud qismlarning jami).
+     */
+    public byte[] buildCompare(uz.kassa.service.control.ControlCompareService.CompareResult r) {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            CellStyle head = wb.createCellStyle();
+            Font hf = wb.createFont(); hf.setBold(true); head.setFont(hf);
+            head.setFillForegroundColor(IndexedColors.GREY_25_PERCENT.getIndex());
+            head.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            CellStyle money = wb.createCellStyle();
+            money.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
+
+            if (r.s() != null) {
+                Sheet qs = wb.createSheet("Qatorlar");
+                String[] qc = {"№", "Klient", "Bot summa", "MS summa", "Bot to'lov", "MS to'lov", "Bot qaytarish",
+                        "MS qaytarish", "Bot qoldiq", "MS qoldiq", "Izoh"};
+                headRow(qs, head, qc);
+                int i = 1;
+                for (var d : r.rows()) {
+                    Row row = qs.createRow(i++);
+                    row.createCell(0).setCellValue(d.docNo());
+                    row.createCell(1).setCellValue(d.agent());
+                    num(row, 2, d.botSum(), money);
+                    num(row, 3, d.msSum(), money);
+                    num(row, 4, d.botPayed(), money);
+                    num(row, 5, d.msPayed(), money);
+                    num(row, 6, d.botReturn(), money);
+                    num(row, 7, d.msReturn(), money);
+                    num(row, 8, d.botRemain(), money);
+                    num(row, 9, d.msRemain(), money);
+                    row.createCell(10).setCellValue(d.note());
+                }
+                autos(qs, qc.length);
+
+                Sheet ks = wb.createSheet("Klientlar");
+                String[] kc = {"Klient", "Bot qarzi", "Balans", "Balansda qo'shimcha"};
+                headRow(ks, head, kc);
+                i = 1;
+                for (var c : r.clients()) {
+                    Row row = ks.createRow(i++);
+                    row.createCell(0).setCellValue(c.agent());
+                    num(row, 1, c.botDebt(), money);
+                    if (c.balance() != null) num(row, 2, c.balance(), money);
+                    num(row, 3, c.extra(), money);
+                }
+                autos(ks, kc.length);
+            }
+
+            if (r.sample() != null) {
+                Sheet ns = wb.createSheet("Namuna");
+                String[] nc = {"Klient", "Balans", "To'lanmagan otgruzka (n)", "To'lanmagan summa",
+                        "Asossiz qaytarish (n)", "Asossiz summa", "Izohsiz farq"};
+                headRow(ns, head, nc);
+                int i = 1;
+                for (var x : r.sample().rows()) {
+                    Row row = ns.createRow(i++);
+                    row.createCell(0).setCellValue(x.agent());
+                    if (x.balance() != null) num(row, 1, x.balance(), money);
+                    num(row, 2, x.unpaidDemands().n(), null);
+                    num(row, 3, x.unpaidDemands().sum(), money);
+                    num(row, 4, x.unlinkedReturns().n(), null);
+                    num(row, 5, x.unlinkedReturns().sum(), money);
+                    num(row, 6, x.unexplained(), money);
+                }
+                autos(ns, nc.length);
+            }
+
+            Sheet xs = wb.createSheet("Xulosa");
+            int i = 0;
+            if (r.s() != null) {
+                var s = r.s();
+                kv(xs, i++, "Qatorlar (QARZ)", s.rows(), null);
+                kv(xs, i++, "Farqli qatorlar", s.rowsDiffering(), null);
+                kv(xs, i++, "O'qilmagan qatorlar", s.rowsUnread(), null);
+                kv(xs, i++, "Bot qoldig'i", s.botTotal(), money);
+                kv(xs, i++, "MoySklad qoldig'i", s.msTotal(), money);
+                kv(xs, i++, "Balansda qo'shimcha (klient)", s.clientsOver(), null);
+                kv(xs, i++, "Balansda qo'shimcha (so'm)", s.extraTotal(), money);
+                kv(xs, i++, "Balanssiz klientlar", s.clientsNoBalance(), null);
+                cell(xs.createRow(i++), 0, "Izoh", null);
+                cell(xs.getRow(i - 1), 1, "Qoldiq = summa − to'lov − qaytarish (hujjat bo'yicha, balans chegarasisiz). "
+                        + "«Klientlar» varag'idagi bot qarzi — ro'yxatdagi qoldiq (balans chegarasi bilan). "
+                        + "O'qilmagan qatorlar farq va qoldiq jamilariga kirmaydi; balanssiz klientlar "
+                        + "«balansda qo'shimcha»ga kirmaydi.", null);
+            }
+            if (r.sample() != null) {
+                var m = r.sample();
+                kv(xs, i++, "Namuna: klient", m.rows().size(), null);
+                kv(xs, i++, "Namuna: balansdagi qarz", m.debtTotal(), money);
+                kv(xs, i++, "Namuna: to'lanmagan otgruzka", m.unpaidTotal(), money);
+                kv(xs, i++, "Namuna: asossiz qaytarish", m.unlinkedTotal(), money);
+                kv(xs, i++, "Namuna: izohsiz farq", m.unexplainedTotal(), money);
+                kv(xs, i++, "Namuna: balanssiz klient", m.clientsNoBalance(), null);
+                cell(xs.createRow(i++), 0, "Izoh (namuna)", null);
+                cell(xs.getRow(i - 1), 1, "Izohsiz farq = qarz (−balans) − to'lanmagan otgruzka (01.07.2024 dan) + "
+                        + "asossiz qaytarish; manfiy bo'lsa 0. Qaytarish balansni oshiradi (qarzni kamaytiradi), "
+                        + "shuning uchun asossiz qaytarish farqni izohlamaydi. Balansi o'qilmagan klientlar jamiga kirmaydi. "
+                        + "Bog'lanmagan to'lovlar alohida ajratilmaydi.", null);
+            }
+            autos(xs, 2);
+            wb.write(bos);
+            return bos.toByteArray();
+        } catch (Exception e) {
+            log.error("Solishtirish Excel xatosi: {}", e.getMessage());
+            throw new RuntimeException("Excel tayyorlashda xato: " + e.getMessage());
+        }
+    }
+
+    private static void headRow(Sheet sh, CellStyle head, String[] cols) {
+        Row hr = sh.createRow(0);
+        for (int i = 0; i < cols.length; i++) { Cell c = hr.createCell(i); c.setCellValue(cols[i]); c.setCellStyle(head); }
+    }
+
+    private void kv(Sheet sh, int idx, String key, long value, CellStyle st) {
+        Row row = sh.createRow(idx);
+        row.createCell(0).setCellValue(key);
+        num(row, 1, value, st);
     }
 
 

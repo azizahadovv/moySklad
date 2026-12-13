@@ -93,8 +93,9 @@ public class AdeskFixService {
         return view(f);
     }
 
-    /** Telegram'ga tasdiq so'rovi yuboriladi; hech narsa bajarilmaydi. */
+    /** Telegram'ga tasdiq so'rovi yuboriladi; hech narsa bajarilmaydi. verify_only (test bot) — rad etiladi. */
     public FixView requestApply(String fixId, McpPrincipal p) {
+        if (cfg.verifyOnly()) throw new IllegalArgumentException(uz.kassa.config.AppProps.VERIFY_ONLY_TEXT);
         McpFix f = load(fixId);
         if (!PREVIEW.equals(f.getStatus())) throw new IllegalArgumentException("Tuzatish #" + fixId + " holati: " + f.getStatus());
         AppUser owner = users.findById(p.userId()).orElseThrow(() -> new IllegalArgumentException("Kalit egasi topilmadi"));
@@ -123,6 +124,8 @@ public class AdeskFixService {
     /** Telegram tugmasi (a:adqy / a:adqn). */
     public void onTelegram(String fixId, boolean approve, AppUser u, long chatId, int msgId) {
         if (u == null || u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin tasdiqlaydi."); return; }
+        // verify_only: allaqachon kutayotgan tuzatish ham bajarilmaydi (✅); ❌ — oddiy bekor qilish
+        if (approve && cfg.verifyOnly()) { sender.send(chatId, uz.kassa.config.AppProps.VERIFY_ONLY_TEXT); return; }
         Optional<McpFix> o = fixes.findById(fixId);
         if (o.isEmpty()) { sender.send(chatId, "⚠️ Tuzatish #" + fixId + " topilmadi."); return; }
         McpFix f = o.get();
