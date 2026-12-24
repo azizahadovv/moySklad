@@ -117,6 +117,14 @@ public class AdeskConfig {
         return "preview".equals(v) || "on".equals(v) ? v : "off";
     }
 
+    /**
+     * 2026-12-24 (user: ta'mir davrida avtokorrektirovka o'chirilsin): «1» — to'liq sinxron «Корректировка остатков» yozmaydi, tiklamaydi
+     * va o'chirmaydi (bosqich butunlay o'tkazib yuboriladi, faqat eslatma). Standart «0» — avvalgidek.
+     */
+    public static final String ADJ_PAUSED = "adesk.adjPaused";
+    public boolean adjPaused() { return "1".equals(settings.get(ADJ_PAUSED).orElse("0").trim()); }
+    public void setAdjPaused(boolean on) { settings.set(ADJ_PAUSED, on ? "1" : "0"); }
+
     public void setAutoAdj(String mode) { settings.set(AUTO_ADJ, "preview".equals(mode) || "on".equals(mode) ? mode : "off"); }
 
     public boolean openingFrozen() { return "1".equals(settings.get(OPENING_FROZEN).orElse("0").trim()); }

@@ -102,6 +102,21 @@ class AdeskFreezeScreenTest {
      * 2026-12-04 (3-qism): 🤖 avtomat 📝 — bitta tugma holatni almashtiradi: o'chiq → sinov → yoqiq → o'chiq. Ekranda hozirgi holat
      * va bir jumlada nima qilishi yoziladi (bola ham tushunsin).
      */
+    /** 2026-12-24: ⏸ — ta'mir davrida korrektirovka yozish to'xtatiladi; ekranda holat ko'rinadi, tugma qaytaradi. */
+    @Test
+    void pauseButtonTogglesCorrectionWriting() {
+        when(cfg.openingFrozen()).thenReturn(true);
+        when(cfg.autoAdj()).thenReturn("off");
+        when(cfg.adjPaused()).thenReturn(false);
+        h.adminCallback(admin, new Session(), "adzp", "", 10L, 5);
+        verify(cfg).setAdjPaused(true);
+        when(cfg.adjPaused()).thenReturn(true);
+        h.adminCallback(admin, new Session(), "adz", "", 10L, 5);
+        assertTrue(lastEdit().contains("to'xtatilgan"), lastEdit());
+        h.adminCallback(admin, new Session(), "adzp", "", 10L, 5);
+        verify(cfg).setAdjPaused(false);
+    }
+
     @Test
     void autoCorrectionButtonCyclesOffPreviewOn() {
         when(cfg.openingFrozen()).thenReturn(true);

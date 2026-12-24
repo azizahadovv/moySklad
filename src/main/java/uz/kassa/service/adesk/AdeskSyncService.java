@@ -591,6 +591,10 @@ public class AdeskSyncService {
      */
     void adjustments(AdeskRun r) {
         if (!r.full) return;
+        if (cfg.adjPaused()) {   // 2026-12-24: ta'mir davri — Adesk'da korrektirovka yozilmaydi/o'zgarmaydi
+            r.note("⏸ Korrektirovka bosqichi to'xtatilgan (🧊 ekrani) — Adesk'da «Корректировка остатков» yozilmadi");
+            return;
+        }
         int n0 = r.notes.size();
         try { adjustmentsFull(r); }
         finally { saveAdjLog(r, n0); }
