@@ -374,6 +374,19 @@ public class AdeskClient {
                 idOf(j.path("project")), j.path("bankAccount").path("name").asText(""), idOf(j.path("pairedTransactionId")));
     }
 
+    /**
+     * 🧪 DRY RUN: davrdagi fakt operatsiyalar xom JSON ko'rinishida (faqat o'qish). {@link AdTx} da yo'q maydonlar — masalan
+     * «isCommitment» — shu yerdan olinadi; mavjud yozuv turlari o'zgarmaydi.
+     */
+    public List<JsonNode> transactionsRaw(LocalDate from, LocalDate to) {
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("range", "custom");
+        p.put("range_start", from.format(ISO));
+        p.put("range_end", to.format(ISO));
+        p.put("status", "completed");
+        return listAll("transactions", "transactions", p, false, j -> j);
+    }
+
     /** Davrdagi fakt operatsiyalar soni (bitta so'rov); javobda son bo'lmasa -1. */
     public long countTransactions(LocalDate from, LocalDate to) {
         Map<String, String> p = new LinkedHashMap<>();
