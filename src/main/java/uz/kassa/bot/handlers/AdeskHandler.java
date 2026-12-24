@@ -110,6 +110,12 @@ public class AdeskHandler {
             case "adz" -> freezeScreen(chatId, msgId);
             case "adzy" -> askValue(s, "ztot", chatId, msgId);   // avval MoySklad 01.09 «Начальный остаток» jami bilan tekshiruv
             // 2026-12-04: 🤖 avtomat 📝 — o'chiq → sinov → yoqiq → o'chiq
+            // 2026-12-24: ⏸ korrektirovka yozishni to'xtatish / davom ettirish (ta'mir davri)
+            case "adzp" -> {
+                cfg.setAdjPaused(!cfg.adjPaused());
+                audit.log(u.getId(), "ADESK_SOZLAMA", "settings", null, "adjPaused=" + cfg.adjPaused());
+                freezeScreen(chatId, msgId);
+            }
             case "adza" -> {
                 String next = switch (cfg.autoAdj() == null ? "off" : cfg.autoAdj()) { case "off" -> "preview"; case "preview" -> "on"; default -> "off"; };
                 cfg.setAutoAdj(next);
@@ -833,6 +839,7 @@ public class AdeskHandler {
                   .append(" №").append(esc(k.number())).append(" · ").append(sum(k.signedTiyin())).append("\n");
         }
         String auto = cfg.autoAdj() == null ? "off" : cfg.autoAdj();
+        if (frozen && cfg.adjPaused()) sb.append(RULE).append("\n⏸ <b>Korrektirovka yozish to'xtatilgan</b>\n<i>To'liq sinxron Adesk'da korrektirovka yozmaydi, o'zgartirmaydi va o'chirmaydi.</i>\n");
         if (frozen) sb.append(RULE).append("\n🤖 <b>Avto korrektirovka: ").append(autoLabel(auto)).append("</b>\n<i>").append(switch (auto) {
             case "on" -> "Yangi korrektirovkaning sanasi va raqamini bot MoySklad'dan o'zi oladi va 📝 ro'yxatiga yozadi.";
             case "preview" -> "Bot faqat nima qilishini yozib boradi, hech narsani o'zgartirmaydi.";
@@ -843,6 +850,7 @@ public class AdeskHandler {
         List<List<InlineKeyboardButton>> kb = new ArrayList<>();
         kb.add(irow(btn("✏️ Qiymatlar", "a:adv:zop"), btn("📝 Korrektirovka", "a:adv:zadj")));
         if (frozen) kb.add(irow(btn("🤖 Avto: " + autoLabel(auto), "a:adza")));
+        if (frozen) kb.add(irow(btn(cfg.adjPaused() ? "▶️ Davom ettirish" : "⏸ To'xtatish", "a:adzp")));
         boolean draft = rows.stream().anyMatch(r -> r.draft() != null);   // muzlatilgan holatda ham yangi qiymatni qo'llash mumkin
         if (!frozen) kb.add(irow(btn("✅ Ha, muzlatilsin", "a:adzy")));
         else if (draft) kb.add(irow(btn("✅ Ha, qo'llansin", "a:adzy"), btn("🔓 Bekor qilish", "a:adzx")));
