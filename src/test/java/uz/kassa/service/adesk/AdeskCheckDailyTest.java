@@ -383,6 +383,18 @@ class AdeskCheckDailyTest {
         assertTrue(res.equal(), res.html());
     }
 
+    /** ↩️ Qaytgan tovar tannarxi Adesk'da Выручка va Себестоимость'ni bir xil oshiradi — solishtirishda ayiriladi. */
+    @Test
+    void returnedGoodsRecordIsNotARevenueDifference() {
+        when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(105_000_00, 65_000_00)));
+        profit(Map.of(java.time.YearMonth.of(2026, 10), new long[]{100_000_00, 60_000_00}));
+        sales(10, 100_000_00);
+        when(repo.findByKind(AdeskLink.STOCK)).thenReturn(List.of(AdeskLink.builder().kind(AdeskLink.STOCK).msKey("retout:R1").adeskId(9L).status(AdeskLink.OK)
+                .docDate(LocalDate.of(2026, 10, 5)).sumTiyin(5_000_00L).build()));
+        AdeskCheckService.Result res = svc.check();
+        assertTrue(res.html().contains("✅ Выручка ва себестоимость тенг"), res.html());
+    }
+
     @Test
     void pnlDifferenceIsShownPerMonth() {
         when(ad.pnl(any(), any())).thenReturn(Optional.of(pnl(100_000_00, 60_000_00)));

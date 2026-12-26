@@ -63,6 +63,11 @@ public class AdeskRunner {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setStockDocs(AdeskStockDocService s) { this.stockDocs = s; }
 
+    /** 🏁 Boshlang'ich sonlar — ombor hujjatlaridan oldin. */
+    private AdeskBatchService batches;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setBatches(AdeskBatchService s) { this.batches = s; }
+
     private final ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "adesk");
         t.setDaemon(true);
@@ -321,6 +326,7 @@ public class AdeskRunner {
                 sync.run(r);
                 if (debts != null) debts.corrections(r);
                 if (serviceCosts != null) serviceCosts.afterSync(r);
+                if (batches != null) batches.afterSync(r);
                 if (stockDocs != null) stockDocs.afterSync(r);
             } catch (AdeskException e) {
                 r.fatal = e.getMessage();
@@ -343,6 +349,7 @@ public class AdeskRunner {
             if (!r.msFixPending.isEmpty()) notifyMsFix(r.msFixPending);
             queueStaffEvents(r);
             if (!r.adjustmentsWritten.isEmpty()) notifyAdjustments(r.adjustmentsWritten);
+            if (r.capital() != 0) notifyCapital(r);
             String summary = summary(r);
             cfg.set(AdeskConfig.LAST_RUN, summary);
             if (chatId != null) sender.send(chatId, summary);
@@ -571,6 +578,25 @@ public class AdeskRunner {
     }
 
     /** B4 (2026-11-29 user qo'shimchasi): yangi korrektirovka yozildi — SuperAdmin'larga (🔕 «📒 Adesk xatosi»). */
+    private void notifyCapital(AdeskRun r) {
+        if (!sw.on(NotifySwitches.ADESK_XATO)) return;
+        String text = "⚖️ <b>Adesk balansi</b>" + capitalText(r, cfg.start());
+        for (AppUser u : userRepo.findByRoleAndActiveTrue(Role.SUPERADMIN))
+            if (u.getTelegramId() != null && sw.allow(NotifySwitches.ADESK_XATO, u)) sender.send(u.getTelegramId(), text);
+    }
+
+    /** Davr boshidagi yozuv o'zgargan bo'lsa — nega va nima qilish kerakligi; o'zgarmagan bo'lsa bo'sh. */
+    public static String capitalText(AdeskRun r, LocalDate start) {
+        if (r.capital() == 0) return "";
+        java.time.format.DateTimeFormatter f = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy");
+        List<String> why = r.capitalWhy();
+        StringBuilder sb = new StringBuilder("\n\n" + start.minusDays(1).format(f) + " sanali yozuvlar o'zgardi, Активы va Пассивы farqi taxminan <b>"
+                + (r.capital() < 0 ? "−" : "+") + uz.kassa.bot.TextUtil.fmtTiyin(Math.abs(r.capital())) + "</b> so'mga siljiydi:\n");
+        for (String w : why.subList(0, Math.min(5, why.size()))) sb.append("• ").append(esc(w)).append("\n");
+        if (why.size() > 5) sb.append("• yana ").append(why.size() - 5).append(" ta\n");
+        return sb.append("\nTenglash uchun: Adesk → Баланс → «Собрать заново», ").append(start.format(f)).append(" dan.").toString();
+    }
+
     private void notifyAdjustments(List<AdeskRun.AdjNote> l) {
         if (!sw.on(NotifySwitches.ADESK_XATO)) return;
         String text = adjustmentText(l);

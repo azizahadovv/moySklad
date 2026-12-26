@@ -166,7 +166,7 @@ public class AdeskDebtService {
         for (AdeskLink l : new ArrayList<>(sync.links(r, DEBT).values())) {
             if (r.stopped()) break;
             if (!AdeskSyncService.linked(l)) continue;
-            if (remove(l)) ok++; else bad++;
+            if (remove(r, l)) ok++; else bad++;
             r.progress = String.valueOf(ok + bad);
         }
         return new Outcome(0, 0, ok, bad, 0, "");
@@ -238,7 +238,9 @@ public class AdeskDebtService {
                 // avval yangisi: Adesk rad etsa eskisi joyida qoladi. Uzilib qolgan yurish yozgani bo'lsa — nusxa yaratilmaydi
                 long id = same != null && !same.isEmpty() ? same.poll().id() : ad.createCommitment(p);
                 if (id <= 0) throw new IllegalStateException("Adesk javobida id yo'q");
+                long was = had && l.getSumTiyin() != null ? l.getSumTiyin() : 0;
                 l = save(r, w, id, hash, OK, null);
+                r.capital("Qarz yozuvi №" + w.number(), was - w.signed());   // «out» (signed < 0) aktivni oshiradi
                 if (old != null && old != id && !drop(old))
                     r.note("Adesk'da eski qarz yozuvi #" + old + " o'chirilmadi (" + w.number() + ") — qo'lda o'chiring");
                 c[old == null ? 0 : 1]++;
@@ -273,12 +275,13 @@ public class AdeskDebtService {
             return 0;
         }
         int n = 0;
-        for (AdeskLink l : rm) if (remove(l)) { n++; r.inc("db.removed"); }
+        for (AdeskLink l : rm) if (remove(r, l)) { n++; r.inc("db.removed"); }
         return n;
     }
 
-    private boolean remove(AdeskLink l) {
+    private boolean remove(AdeskRun r, AdeskLink l) {
         boolean ok = drop(l.getAdeskId());
+        if (ok && l.getSumTiyin() != null) r.capital("Qarz yozuvi №" + l.getName() + " olib tashlandi", l.getSumTiyin());
         l.setStatus(ok ? DELETED : ERROR);
         l.setError(ok ? null : "Adesk'dan qarz yozuvi o'chirilmadi");
         l.setUpdatedAt(Instant.now());

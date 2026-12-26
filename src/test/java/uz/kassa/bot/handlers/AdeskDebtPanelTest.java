@@ -32,7 +32,8 @@ class AdeskDebtPanelTest {
     uz.kassa.service.adesk.AdeskPayFixService pays = mock(uz.kassa.service.adesk.AdeskPayFixService.class);
     final uz.kassa.service.adesk.AdeskStockDocService stock = mock(uz.kassa.service.adesk.AdeskStockDocService.class);
     final uz.kassa.service.adesk.AdeskSyncService sync = mock(uz.kassa.service.adesk.AdeskSyncService.class);
-    AdeskDebtPanel p = new AdeskDebtPanel(sender, cfg, runner, debts, balance, costs, pays, sync, stock, mock(AuditService.class), mock(ExcelReportService.class));
+    final uz.kassa.service.adesk.AdeskBatchService batches = mock(uz.kassa.service.adesk.AdeskBatchService.class);
+    AdeskDebtPanel p = new AdeskDebtPanel(sender, cfg, runner, debts, balance, costs, pays, sync, stock, batches, mock(AuditService.class), mock(ExcelReportService.class));
     AppUser u = AppUser.builder().id(1L).role(Role.SUPERADMIN).build();
 
     @BeforeEach
@@ -138,6 +139,27 @@ class AdeskDebtPanelTest {
         p.callback(u, "sty", 10L, 5);
         verify(stock).apply(any());
         verify(cfg).setStockDocs(true);
+    }
+
+    @Test
+    void returnedGoodsAndOpeningQuantitiesNeedATrialFirst() {
+        when(cfg.stockDocs()).thenReturn(true);
+        when(batches.counts()).thenReturn(new int[2]);
+        for (String a : List.of("sra", "sry", "sba", "sby")) p.callback(u, a, 10L, 5);
+        verify(cfg, never()).setStockReturns(anyBoolean());
+        verify(batches, never()).apply(any());
+        when(stock.returnsCount()).thenReturn(1);
+        when(batches.counts()).thenReturn(new int[]{1, 0});
+        when(stock.apply(any())).thenReturn(new uz.kassa.service.adesk.AdeskStockDocService.Outcome(2, 0, 0, 0, 0));
+        p.callback(u, "sry", 10L, 5);
+        verify(cfg).setStockReturns(true);
+        when(batches.apply(any())).thenAnswer(i -> { i.<AdeskRun>getArgument(0).capital("Monoblok", 500_00L); return new uz.kassa.service.adesk.AdeskBatchService.Outcome(1, 1, 1, 500_00L); });
+        p.callback(u, "sby", 10L, 5);
+        verify(cfg, never()).setStockBatches(true);   // qolgani bor — avtomatik yoqilmaydi
+        verify(sender).send(eq(10L), contains("Собрать заново"));
+        for (String a : List.of("sro", "sbo")) p.callback(u, a, 10L, 5);
+        verify(stock, never()).removeReturns(any());
+        verify(batches, never()).removeAll(any());
     }
 
     @Test

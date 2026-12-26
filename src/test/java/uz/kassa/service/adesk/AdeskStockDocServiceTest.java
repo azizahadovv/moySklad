@@ -231,6 +231,92 @@ class AdeskStockDocServiceTest {
         verifyNoInteractions(ad);
     }
 
+    /** a: 3 dona bor edi, 3 tasi oktabrda sotildi, 2 tasi qaytdi; tannarxi 600 ming. */
+    void returned() {
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_SUM);
+        when(msr.stockQty(LocalDate.of(2026, 9, 1))).thenReturn(Map.of("a", 3.0));
+        when(msr.stockQty(LocalDate.of(2026, 12, 26))).thenReturn(Map.of("a", 2.0));
+        when(msr.goodsDocs(eq("demand"), any(), any(), any())).thenReturn(List.of(doc("demand", "D1", LocalDate.of(2026, 10, 1), 3 * SUM, pos("a", 3, SUM))));
+        when(msr.goodsDocs(eq("salesreturn"), any(), any(), any())).thenReturn(List.of(doc("salesreturn", "R1", LocalDate.of(2026, 10, 5), 2 * SUM, pos("a", 2, SUM))));
+        when(msr.returnCosts(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 10, 31))).thenReturn(Map.of("a", 600_000_00L));
+    }
+
+    @Test
+    void returnedGoodsEnterStockAtCostWithoutDebt() {
+        returned();
+        assertEquals("R1", svc.trialReturn(run()).number());
+        Map<String, String> out = commits.get(0), in = commits.get(1);
+        for (var p : commits) {
+            assertEquals("1200000.00", p.get("amount"), "sotuv narxi emas, tannarx");
+            assertEquals("2026-10-05", p.get("date"));
+            assertEquals("31", p.get("contractor"));
+            assertNull(AdeskSyncService.goodsHead(p.get("description")));
+        }
+        assertEquals("out", out.get("type"));
+        assertEquals("77", out.get("project"));
+        assertFalse(out.containsKey("product-0-product_id"));
+        assertEquals("in", in.get("type"));
+        assertFalse(in.containsKey("project"));
+        assertEquals("2", in.get("product-0-quantity"));
+        assertArrayEquals(new int[]{0, 0, 0}, svc.counts(), "оприходование soniga qo'shilmaydi");
+        svc.afterSync(run());                                        // hali yoqilmagan: sinov yozuvi joyida qoladi
+        verify(ad, never()).removeCommitment(anyLong());
+        assertNull(svc.trialReturn(run()));
+        when(cfg.stockReturns()).thenReturn(true);
+        svc.afterSync(run());
+        assertEquals(2, commits.size(), "nusxa yozilmaydi");
+        assertArrayEquals(new int[]{2, 0}, svc.removeReturns(run()));
+        verify(cfg).setStockReturns(false);
+        assertEquals(0, svc.returnsCount());
+    }
+
+    /** Keyin sotilgan tovar sinovga olinmaydi: ta'siri keyingi oyda yo'qoladi. Rejim almashsa boshqa hujjatlar to'xtamaydi. */
+    @Test
+    void trialSkipsResoldGoodsAndModeChangeDoesNotStopOtherDocuments() {
+        returned();
+        when(msr.stockQty(LocalDate.of(2026, 12, 26))).thenReturn(Map.of("a", 1.0));
+        when(msr.goodsDocs(eq("demand"), any(), any(), any())).thenReturn(List.of(doc("demand", "D1", LocalDate.of(2026, 10, 1), 3 * SUM, pos("a", 3, SUM)), doc("demand", "D2", LocalDate.of(2026, 11, 1), SUM, pos("a", 1, SUM))));
+        assertEquals(1, svc.returnPlan(run()).docs());
+        assertThrows(IllegalStateException.class, () -> svc.trialReturn(run()));
+        when(cfg.stockReturns()).thenReturn(true);
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_OFF);
+        loss.add(doc("loss", "L1", LocalDate.of(2026, 10, 5), SUM, pos("a", 1, SUM)));
+        AdeskRun r = run();
+        svc.afterSync(r);
+        assertEquals(1, expenses.size());
+        assertTrue(commits.isEmpty());
+        assertTrue(r.notes.stream().anyMatch(n -> n.contains("Qaytgan tovar yozilmadi")));
+    }
+
+    @Test
+    void returnPlanCountsUnknownCostAndNeedsSumMode() {
+        returned();
+        when(msr.returnCosts(any(), any())).thenReturn(Map.of());
+        var p = svc.returnPlan(run());
+        assertEquals(0, p.docs());
+        assertEquals(1, p.noCost());
+        when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_OFF);
+        assertThrows(IllegalStateException.class, () -> svc.returnPlan(run()));
+        verifyNoInteractions(ad);
+    }
+
+    /** 31.08 yozuvi qo'shilsa, o'zgarsa yoki olinsa — balans qancha siljishi yig'iladi. */
+    @Test
+    void openingDatedRecordsAreCountedForTheBalanceNotice() {
+        enter.add(doc("enter", "E1", LocalDate.of(2026, 10, 7), 2 * SUM, pos("a", 2, SUM)));
+        AdeskRun a = run(), b = run(), c = run(), d = run();
+        svc.apply(a);
+        svc.apply(b);
+        enter.set(0, doc("enter", "E1", LocalDate.of(2026, 10, 7), 3 * SUM, pos("a", 3, SUM)));
+        svc.apply(c);
+        enter.clear();
+        svc.apply(d);
+        assertEquals(List.of(2 * SUM, 0L, SUM, -3 * SUM), List.of(a.capital(), b.capital(), c.capital(), d.capital()));
+        String t = AdeskRunner.capitalText(d, LocalDate.of(2026, 9, 1));
+        assertTrue(t.contains("31.08.2026") && t.contains("−") && t.contains("Собрать заново"), t);
+        assertEquals("", AdeskRunner.capitalText(b, LocalDate.of(2026, 9, 1)));
+    }
+
     @Test
     void offMeansNothingIsReadOrWritten() {
         when(cfg.stockDocs()).thenReturn(false);

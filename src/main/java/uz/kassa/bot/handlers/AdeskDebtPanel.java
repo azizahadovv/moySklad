@@ -51,6 +51,7 @@ public class AdeskDebtPanel {
     private final AdeskPayFixService pays;
     private final uz.kassa.service.adesk.AdeskSyncService sync;
     private final uz.kassa.service.adesk.AdeskStockDocService stock;
+    private final uz.kassa.service.adesk.AdeskBatchService batches;
     private final AuditService audit;
     private final ExcelReportService excel;
 
@@ -103,6 +104,66 @@ public class AdeskDebtPanel {
                 audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "minuslar=0");
                 if (cfg.stockDocs()) stockApply(u, chatId); else stockScreen(chatId, msgId);
             }
+            case "srm" -> returnPlan(chatId);
+            case "sr1" -> job(chatId, "qaytgan tovar sinovi", r -> {
+                if (!cfg.stockDocs()) { sender.send(chatId, "❗️ Avval «✅ Hammasi» ni bajaring.", stockBack()); return; }
+                var x = stock.trialReturn(r);
+                if (x == null) { sender.send(chatId, "ℹ️ Sinov yozuvi Adesk'da turibdi. Avval uni tekshiring.", stockBack()); return; }
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "qaytgan tovar sinovi: №" + x.number());
+                sender.send(chatId, "🧪 <b>Sinov yozuvi Adesk'ka yozildi</b>\n\nВозврат №" + esc(x.number()) + " · " + x.date().format(DF) + " · tannarxi <b>" + sum(x.tiyin())
+                        + "</b> so'm\n\nAdesk → Баланс da shu oydan boshlab Запасы va foyda shu summaga oshishi, Активы va Пассивы farqi o'zgarmasligi kerak.",
+                        inline(List.of(irow(btn("🗑 O'chirish", "a:addb:sro"), btn("⬅️ Orqaga", STOCK)))));
+            });
+            case "sra" -> {
+                if (!returnsTried(chatId)) return;
+                sender.edit(chatId, msgId, "↩️ <b>Qaytgan tovarni Adesk omboriga kiritish</b>\n\nOy oxirida omborda qolgan qaytarishlar tannarxi bilan yoziladi. Foyda shu tannarxga oshadi, Adesk'da Выручка ham shuncha ko'p ko'rinadi. Keyingilari har to'liq sinxronda o'zi yoziladi.\n\nYozilsinmi?",
+                        inline(List.of(irow(btn("✅ Ha, yozilsin", "a:addb:sry"), btn("❌ Yo'q", STOCK)))));
+            }
+            case "sry" -> {
+                if (!returnsTried(chatId)) return;
+                cfg.setStockReturns(true);
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "qaytgan tovar=1");
+                stockApply(u, chatId);
+            }
+            case "sro" -> sender.edit(chatId, msgId, "🗑 <b>Qaytgan tovar yozuvlarini olib tashlash</b>\n\nBot yozgan <b>" + stock.returnsCount() + "</b> ta qaytarish Adesk omboridan olinadi, avtomatik yozish ham o'chadi.\n\nO'chirilsinmi?",
+                    inline(List.of(irow(btn("✅ Ha, o'chirilsin", "a:addb:srx"), btn("❌ Yo'q", STOCK)))));
+            case "srx" -> job(chatId, "qaytgan tovar yozuvlarini o'chirish", r -> {
+                int[] c = stock.removeReturns(r);
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "qaytgan tovar=0, o'chirildi " + c[0] + ", xato " + c[1]);
+                sender.send(chatId, (c[1] > 0 ? "⚠️" : "✅") + " O'chirildi: <b>" + c[0] + "</b> ta yozuv" + (c[1] > 0 ? " · o'chmadi: <b>" + c[1] + "</b> ta, qayta bosing" : ""), stockBack());
+            });
+            case "sbm" -> batchPlan(chatId);
+            case "sb1" -> job(chatId, "boshlang'ich son sinovi", r -> {
+                var l = batches.trial(r);
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "boshlang'ich son sinovi: " + l.size());
+                if (l.isEmpty()) { sender.send(chatId, "ℹ️ Sinovga mos tovar topilmadi.", stockBack()); return; }
+                StringBuilder t = new StringBuilder("🧪 <b>Sinov: boshlang'ich son o'zgardi</b>\n");
+                for (var d : l) t.append(batchLine(d));
+                sender.send(chatId, t.append("\n\nAdesk → Товарные запасы da shu tovarlarning qoldig'ini tekshiring.").toString(),
+                        inline(List.of(irow(btn("🗑 Qaytarish", "a:addb:sbo"), btn("⬅️ Orqaga", STOCK)))));
+            });
+            case "sba" -> {
+                if (!batchesTried(chatId)) return;
+                sender.edit(chatId, msgId, "🏁 <b>Boshlang'ich sonlarni to'g'rilash</b>\n\nFarq qilgan hamma tovarning " + cfg.start().format(DF) + " dagi soni MoySklad'dagiga tenglashadi. Keyin har to'liq sinxronda o'zi tekshiriladi. O'sha tovarlar sotilgan bo'lsa, oldingi oylar foydasi ham o'zgaradi.\n\nTo'g'rilansinmi?",
+                        inline(List.of(irow(btn("✅ Ha, to'g'rilansin", "a:addb:sby"), btn("❌ Yo'q", STOCK)))));
+            }
+            case "sby" -> {
+                if (!batchesTried(chatId)) return;
+                job(chatId, "boshlang'ich sonlar", r -> {
+                    var o = batches.apply(r);
+                    if (!r.stopped() && o.left() == 0) cfg.setStockBatches(true);
+                    audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "boshlang'ich sonlar: " + o.done() + ", xato " + o.failed());
+                    sender.send(chatId, (o.left() > 0 ? "⚠️" : "✅") + " <b>Boshlang'ich sonlar</b>\n\n• To'g'rilandi: <b>" + o.done() + "</b> ta\n• Xato: <b>" + o.failed() + "</b> ta"
+                            + (o.left() > 0 ? "\n• Qolgani: <b>" + o.left() + "</b> ta\n\nAvtomatik tuzatish yoqilmadi. Sababini 📒 Adesk → ⚠️ Xatolar'da ko'ring." : ""), stockBack());
+                });
+            }
+            case "sbo" -> sender.edit(chatId, msgId, "🗑 <b>Boshlang'ich sonlarni qaytarish</b>\n\nBot o'zgartirgan <b>" + (batches.counts()[0] + batches.counts()[1]) + "</b> ta tovarning avvalgi soni qaytadi, avtomatik tuzatish ham o'chadi.\n\nQaytarilsinmi?",
+                    inline(List.of(irow(btn("✅ Ha, qaytarilsin", "a:addb:sbx"), btn("❌ Yo'q", STOCK)))));
+            case "sbx" -> job(chatId, "boshlang'ich sonlarni qaytarish", r -> {
+                int[] c = batches.removeAll(r);
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "boshlang'ich sonlar qaytdi: " + c[0] + ", xato " + c[1]);
+                sender.send(chatId, (c[1] > 0 ? "⚠️" : "✅") + " Qaytarildi: <b>" + c[0] + "</b> ta tovar" + (c[1] > 0 ? " · xato: <b>" + c[1] + "</b> ta, qayta bosing" : ""), stockBack());
+            });
             case "std" -> sender.edit(chatId, msgId, "🗑 <b>Ombor hujjatlarini Adesk'dan olib tashlash</b>\n\nBot yozgan <b>" + stock.counts()[0] + "</b> ta списание va <b>" + stock.counts()[1]
                     + "</b> ta оприходование o'chiriladi, avtomatik o'tkazish ham o'chadi. Boshqa yozuvlarga tegilmaydi.\n\nO'chirilsinmi?",
                     inline(List.of(irow(btn("✅ Ha, o'chirilsin", "a:addb:stx"), btn("❌ Yo'q", STOCK)))));
@@ -272,11 +333,13 @@ public class AdeskDebtPanel {
     private void stockScreen(long chatId, int msgId) {
         int[] c = stock.counts();
         String s = "📦 <b>Ombor hujjatlari</b>\n\nMoySklad'dagi списание va оприходование Adesk'ka o'tkaziladi, ombor ikkalasida bir xil o'zgaradi.\n" + RULE
-                + "\nHolat: " + (cfg.stockDocs() ? "🟢 yoqiq" : "⚪ o'chiq") + "\nAdesk'da списание: <b>" + c[0] + "</b> ta\nAdesk'da оприходование: <b>" + c[1] + "</b> ta\nMinuslarni tuzatish: " + (cfg.stockMinus() ? "🟢 yoqiq" : "⚪ o'chiq")
+                + "\nHolat: " + (cfg.stockDocs() ? "🟢 yoqiq" : "⚪ o'chiq") + "\nAdesk'da списание: <b>" + c[0] + "</b> ta\nAdesk'da оприходование: <b>" + c[1] + "</b> ta\nMinuslarni tuzatish: " + onOff(cfg.stockMinus())
+                + "\nQaytgan tovar: " + onOff(cfg.stockReturns()) + "\nBoshlang'ich sonlar: " + onOff(cfg.stockBatches())
                 + (c[2] > 0 ? "\n⚠️ Xato: <b>" + c[2] + "</b> ta" : "") + "\n\nAmalni tanlang:";
         List<List<InlineKeyboardButton>> kb = new ArrayList<>();
         kb.add(irow(btn("🧮 Hisoblash", "a:addb:stp"), btn("🧪 Sinov", "a:addb:st1")));
         kb.add(irow(btn("✅ Hammasi", "a:addb:sta"), btn("➖ Minuslar", "a:addb:stm")));
+        kb.add(irow(btn("↩️ Qaytgan tovar", "a:addb:srm"), btn("🏁 Bosh son", "a:addb:sbm")));
         if (c[0] + c[1] + c[2] > 0) kb.add(irow(btn("🗑 Adesk'dan o'chirish", "a:addb:std")));
         kb.add(irow(btn("⬅️ Orqaga", BACK)));
         if (msgId > 0) sender.edit(chatId, msgId, s, inline(kb)); else sender.send(chatId, s, inline(kb));
@@ -292,6 +355,61 @@ public class AdeskDebtPanel {
                     .append("</b> ta\nAdesk'da yozilgani: <b>").append(p.written()).append("</b> ta\n\nHech narsa o'zgartirilmadi.").toString(), stockBack());
         });
     }
+
+    private static String onOff(boolean on) { return on ? "🟢 yoqiq" : "⚪ o'chiq"; }
+
+    private boolean returnsTried(long chatId) {
+        if (!cfg.stockDocs()) { sender.send(chatId, "❗️ Avval «✅ Hammasi» ni bajaring.", stockBack()); return false; }
+        if (stock.returnsCount() > 0) return true;
+        sender.send(chatId, "❗️ Avval «🧪 Sinov» ni bajaring.", stockBack());
+        return false;
+    }
+
+    private boolean batchesTried(long chatId) {
+        if (batches.counts()[0] > 0) return true;
+        sender.send(chatId, "❗️ Avval «🧪 Sinov» ni bajaring.", stockBack());
+        return false;
+    }
+
+    private void returnPlan(long chatId) {
+        job(chatId, "qaytgan tovarni hisoblash", r -> {
+            var p = stock.returnPlan(r);
+            StringBuilder t = new StringBuilder("↩️ <b>Qaytgan tovar</b>\n\nXaridor qaytargan tovar MoySklad omboriga tushadi, Adesk omboriga tushmaydi. Shu oyda qayta sotilgani hisobga olinmaydi, faqat oy oxirida omborda qolgani yoziladi.\n").append(RULE);
+            p.months().forEach((m, v) -> t.append("\n• ").append(m.format(DateTimeFormatter.ofPattern("MM.yyyy"))).append(": <b>").append(sum(v)).append("</b> so'm"));
+            t.append("\n\nJami: <b>").append(p.docs()).append("</b> ta qaytarish · tannarxi <b>").append(sum(p.tiyin())).append("</b> so'm\n");
+            for (var i : p.items()) t.append("\n• ").append(esc(i.name())).append(" · ").append(i.qty()).append(" dona · <b>").append(sum(i.tiyin())).append("</b> so'm");
+            if (p.skipped() > 0) t.append("\n\n⚠️ Hisobi MoySklad qoldig'iga to'g'ri kelmagan, tegilmaydi: <b>").append(p.skipped()).append("</b> ta tovar");
+            if (p.noCost() > 0) t.append("\n⚠️ Tannarxi topilmadi, o'tmaydi: <b>").append(p.noCost()).append("</b> ta qator");
+            t.append("\n\nHolat: ").append(onOff(cfg.stockReturns())).append("\nHech narsa o'zgartirilmadi.");
+            List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+            if (!cfg.stockReturns()) kb.add(irow(btn("🧪 Sinov", "a:addb:sr1"), btn("✅ Hammasi", "a:addb:sra")));
+            if (stock.returnsCount() > 0) kb.add(irow(btn("🗑 O'chirish", "a:addb:sro")));
+            kb.add(irow(btn("⬅️ Orqaga", STOCK)));
+            sender.send(chatId, t.toString(), inline(kb));
+        });
+    }
+
+    private void batchPlan(long chatId) {
+        job(chatId, "boshlang'ich sonlarni solishtirish", r -> {
+            var s = batches.scan(r);
+            StringBuilder t = new StringBuilder("🏁 <b>Boshlang'ich sonlar</b>\n\n" + cfg.start().format(DF) + " dagi tovar soni Adesk'da MoySklad'dagidan farq qiladiganlar.\n").append(RULE)
+                    .append("\nFarqli: <b>").append(s.diffs().size()).append("</b> ta tovar\nQo'shiladi: <b>").append(sum(s.up())).append("</b> so'm\nKamayadi: <b>").append(sum(s.down())).append("</b> so'm\n");
+            for (var d : s.diffs().subList(0, Math.min(15, s.diffs().size()))) t.append(batchLine(d));
+            if (s.skipped() > 0) t.append("\n\nMoySklad'da arxivda, tegilmaydi: <b>").append(s.skipped()).append("</b> ta");
+            t.append("\n\nHolat: ").append(onOff(cfg.stockBatches())).append("\nHech narsa o'zgartirilmadi.");
+            List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+            if (!s.diffs().isEmpty()) kb.add(irow(btn("🧪 Sinov", "a:addb:sb1"), btn("✅ Hammasi", "a:addb:sba")));
+            if (batches.counts()[0] + batches.counts()[1] > 0) kb.add(irow(btn("🗑 Qaytarish", "a:addb:sbo")));
+            kb.add(irow(btn("⬅️ Orqaga", STOCK)));
+            sender.send(chatId, t.toString(), inline(kb));
+        });
+    }
+
+    private static String batchLine(uz.kassa.service.adesk.AdeskBatchService.Diff d) {
+        return "\n• " + esc(d.name()) + ": Adesk'da <b>" + num(d.have()) + "</b>, MoySklad'da <b>" + num(d.want()) + "</b> · " + sum(d.delta()) + " so'm";
+    }
+
+    private static String num(double q) { return java.math.BigDecimal.valueOf(q).stripTrailingZeros().toPlainString(); }
 
     private void minusPlan(long chatId) {
         job(chatId, "minuslarni hisoblash", r -> {
@@ -505,6 +623,7 @@ public class AdeskDebtPanel {
                 log.warn("Adesk qarz ({}): {}", stage, e.toString());
                 sender.send(chatId, "⚠️ Bajarilmadi — " + esc(String.valueOf(e.getMessage())), back());
             }
+            if (r.capital() != 0) sender.send(chatId, "⚖️ <b>Adesk balansi</b>" + AdeskRunner.capitalText(r, cfg.start()));   // xatoda ham: bir qismi yozilgan bo'lishi mumkin
         });
         sender.send(chatId, started ? "⏳ Bajarilmoqda (1–10 daqiqa). Natija shu yerga keladi." : "⏳ Sinxron yurmoqda — tugagach qayta bosing.");
     }

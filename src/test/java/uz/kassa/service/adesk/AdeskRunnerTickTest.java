@@ -55,6 +55,27 @@ class AdeskRunnerTickTest {
         org.junit.jupiter.api.Assertions.assertTrue(s.contains("qoldiq farqi") && s.contains("qoldiq surildi"), s);
     }
 
+    /** 31.08 yozuvi o'zgargan avtomatik yurish SuperAdmin'ga «Собрать заново» kerakligini aytadi; o'zgarmasa jim. */
+    @Test
+    void openingRecordChangeIsReported() throws Exception {
+        AppUserRepo users = mock(AppUserRepo.class);
+        NotifySwitches sw = mock(NotifySwitches.class);
+        when(users.findByRoleAndActiveTrue(uz.kassa.domain.Role.SUPERADMIN)).thenReturn(java.util.List.of(uz.kassa.domain.AppUser.builder().id(1L).telegramId(10L).build()));
+        when(sw.on(NotifySwitches.ADESK_XATO)).thenReturn(true);
+        when(sw.allow(eq(NotifySwitches.ADESK_XATO), any())).thenReturn(true);
+        when(cfg.start()).thenReturn(java.time.LocalDate.of(2026, 9, 1));
+        runner = new AdeskRunner(cfg, sync, check, sender, users, sw, mock(ExcelReportService.class), mock(AdeskCleanupService.class));
+        AdeskStockDocService stock = mock(AdeskStockDocService.class);
+        runner.setStockDocs(stock);
+        var run = AdeskRunner.class.getDeclaredMethod("doRun", boolean.class, Long.class, boolean.class);
+        run.setAccessible(true);
+        run.invoke(runner, true, null, false);
+        verify(sender, never()).send(anyLong(), anyString());
+        doAnswer(i -> { i.<AdeskRun>getArgument(0).capital("Оприходование №7", 500_00L); return null; }).when(stock).afterSync(any());
+        run.invoke(runner, true, null, false);
+        verify(sender).send(eq(10L), contains("Собрать заново"));
+    }
+
     @Test
     void otherMachineDoesNothing() {
         when(cfg.hostGuard()).thenReturn("Bu nusxa Adesk'ni boshqarmaydi: ADESK_HOST=nsb-prod, bu mashina — docker-desktop.");

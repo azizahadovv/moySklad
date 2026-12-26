@@ -120,7 +120,11 @@ public class AdeskClient {
         return out;
     }
     public record AdUnit(long id, String name, String symbol) {}
-    public record AdProduct(long id, String name, String sku, int type) {}
+    /** batch — boshlang'ich partiya; yo'q bo'lsa null. */
+    public record AdProduct(long id, String name, String sku, int type, AdBatch batch) {
+        public AdProduct(long id, String name, String sku, int type) { this(id, name, sku, type, null); }
+    }
+    public record AdBatch(LocalDate date, BigDecimal quantity, BigDecimal price, Long legalEntity) {}
     /**
      * pairedId — perevodning ikkinchi legi (Adesk «pairedTransactionId»), oddiy operatsiyada null.
      * commitment — «Учитывать в обязательствах» (javobda bo'lmasa null — noma'lum); accrual — начисление sanasi, qo'yilmagan bo'lsa null.
@@ -284,13 +288,31 @@ public class AdeskClient {
 
     public List<AdProduct> products() {
         return listAll("warehouse/products", "products", Map.of(), false,
-                j -> new AdProduct(j.path("id").asLong(), j.path("name").asText(""), j.path("sku").asText(""), j.path("type").asInt(1)));
+                j -> new AdProduct(j.path("id").asLong(), j.path("name").asText(""), j.path("sku").asText(""), j.path("type").asInt(1), batch(j)));
     }
 
     /** params — Adesk form maydonlari (type, name, sku, unit/unit_name, with_initial_batch, initial_batch_*). */
     public AdProduct createProduct(Map<String, String> params) {
         JsonNode j = http.postForm("warehouse/product", params, false).path("product");
         return new AdProduct(j.path("id").asLong(), j.path("name").asText(params.get("name")), j.path("sku").asText(""), j.path("type").asInt(1));
+    }
+
+    private static AdBatch batch(JsonNode product) {
+        JsonNode b = product.path("initialBatch");
+        if (!b.isObject() || b.path("quantity").asText("").isBlank()) return null;
+        JsonNode le = b.path("legalEntity");
+        long legal = le.isObject() ? le.path("id").asLong() : le.asLong();
+        String date = b.path("date").asText("");
+        LocalDate day = null;
+        try { if (date.length() >= 10) day = LocalDate.parse(date.substring(0, 10)); } catch (java.time.DateTimeException ignore) { /* sanasi noma'lum — davr boshi qo'yiladi */ }
+        return new AdBatch(day, new BigDecimal(b.path("quantity").asText()), new BigDecimal(b.path("price").asText("0").isBlank() ? "0" : b.path("price").asText("0")), legal > 0 ? legal : null);
+    }
+
+    /** Mavjud tovarning boshlang'ich partiyasi (initial_batch_* maydonlari); qaytadi — Adesk javobidagi partiya (yo'q bo'lsa null). */
+    public AdBatch updateBatch(long id, Map<String, String> params) {
+        JsonNode p = http.postForm("warehouse/product/" + id, params).path("product");
+        if (!p.isObject()) throw new IllegalStateException("Adesk javobida tovar yo'q");
+        return batch(p);
     }
 
     public void updateProduct(long id, Map<String, String> params) {

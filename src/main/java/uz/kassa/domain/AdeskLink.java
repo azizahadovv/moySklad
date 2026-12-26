@@ -25,8 +25,10 @@ public class AdeskLink {
             SVCCOST = "SVCCOST",
             /** 2026-12-26: xarajat to'lovining tuzatishdan oldingi holati (kalit — MoySklad hujjati, adCat — eski statya). */
             PAYFIX = "PAYFIX",
-            /** 2026-12-26: списание («loss:»), оприходование («enter:») va uning qarzini yopuvchi yozuv («back:») + MoySklad id. */
-            STOCK = "STOCK";
+            /** 2026-12-26: списание («loss:»), оприходование («enter:») va uning qarzini yopuvchi yozuv («back:»), ➖ «minus:», ↩️ «retin:»/«retout:» + MoySklad id. */
+            STOCK = "STOCK",
+            /** 2026-12-26: MoySklad tovar id ↔ boshlang'ich partiyasi tuzatilgan Adesk tovari (msCat — avvalgi «son|narx»). */
+            BATCH = "BATCH";
     public static final String OK = "OK", ERROR = "ERROR", DELETED = "DELETED", SKIP = "SKIP";
     public static final String FROM_MS = "MS", FROM_AD = "AD";
 

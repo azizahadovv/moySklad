@@ -452,6 +452,25 @@ public class AdeskMsReader {
         return new long[]{Math.round(sell - ret), Math.round(sellCost - retCost)};
     }
 
+    /** Qaytarilgan tovarning bitta birlik tannarxi (tovar id → tiyin), [from, to] uchun o'rtacha; tannarxsizlari yo'q. */
+    public Map<String, Long> returnCosts(LocalDate from, LocalDate to) {
+        String q = "report/profit/byproduct?limit=1000&momentFrom=" + enc(ms.filterTime(from.atStartOfDay()))
+                + "&momentTo=" + enc(ms.filterTime(to.plusDays(1).atStartOfDay()));
+        Map<String, Long> out = new HashMap<>();
+        for (JsonNode r : ms.listAll(q, 50)) {
+            double qty = r.path("returnQuantity").asDouble(0), cost = r.path("returnCostSum").asDouble(0);
+            if (qty > 0 && cost > 0) out.put(ms.idOf(r.path("assortment")), Math.round(cost / qty));
+        }
+        return out;
+    }
+
+    /** Arxivdagi tovarlar: qoldiq hisobotida ko'rinmasligi mumkin. */
+    public Set<String> archivedProducts() {
+        Set<String> out = new HashSet<>();
+        for (JsonNode r : ms.listAll("entity/product?limit=1000&filter=" + enc("archived=true"), 200)) out.add(r.path("id").asText());
+        return out;
+    }
+
     /** Tovar hujjatlari (pozitsiyalari bilan): supply / demand / salesreturn / purchasereturn. */
     public List<MsGoodsDoc> goodsDocs(String entity, LocalDate from, LocalDate to, LocalDateTime updatedFrom) {
         List<MsGoodsDoc> out = new ArrayList<>();

@@ -80,6 +80,17 @@ class AdeskPnlTest {
     }
 
     @Test
+    void returnCostIsPerUnit() throws Exception {
+        MoySkladClient ms = mock(MoySkladClient.class);
+        when(ms.filterTime(any())).thenReturn("t");
+        when(ms.idOf(any())).thenAnswer(i -> i.<JsonNode>getArgument(0).path("id").asText());
+        when(ms.listAll(startsWith("report/profit/byproduct"), anyInt())).thenReturn(List.of(
+                OM.readTree("{\"assortment\":{\"id\":\"a\"},\"returnQuantity\":2,\"returnCostSum\":120000}"),
+                OM.readTree("{\"assortment\":{\"id\":\"b\"},\"returnQuantity\":1,\"returnCostSum\":0}")));
+        assertEquals(java.util.Map.of("a", 60_000L), new AdeskMsReader(ms).returnCosts(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 10, 31)));
+    }
+
+    @Test
     void moySkladProfitIsSummed() throws Exception {
         MoySkladClient ms = mock(MoySkladClient.class);
         when(ms.filterTime(any())).thenAnswer(inv -> ((LocalDateTime) inv.getArgument(0)).minusHours(2).toString().replace('T', ' ') + ":00");

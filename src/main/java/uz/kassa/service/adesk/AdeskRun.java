@@ -92,6 +92,17 @@ public class AdeskRun {
     public void inc(String key, int n) { if (n != 0) stats.merge(key, n, Integer::sum); }
     public int get(String key) { return stats.getOrDefault(key, 0); }
 
+    /** 31.08 (davr boshi) yozuvlari o'zgargani: Adesk boshlang'ich kapitalni o'zi yangilamaydi — «Собрать заново» gacha Активы − Пассивы shuncha siljiydi. */
+    private long capital;
+    private final List<String> capitalWhy = new ArrayList<>();
+    public synchronized void capital(String why, long tiyin) {
+        if (tiyin == 0) return;
+        capital += tiyin;
+        capitalWhy.add(why);
+    }
+    public synchronized long capital() { return capital; }
+    public synchronized List<String> capitalWhy() { return List.copyOf(capitalWhy); }
+
     public void note(String s) { if (notes.size() < 40) notes.add(s); }
 
     public Map<String, AdeskLink> links(String kind) { return links.get(kind); }

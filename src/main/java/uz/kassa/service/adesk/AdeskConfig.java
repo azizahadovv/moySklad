@@ -131,6 +131,16 @@ public class AdeskConfig {
     public boolean stockMinus() { return "1".equals(settings.get(STOCK_MINUS).orElse("0").trim()); }
     public void setStockMinus(boolean on) { settings.set(STOCK_MINUS, on ? "1" : "0"); }
 
+    /** 2026-12-26 «↩️ Qaytgan tovar»: xaridor qaytargan va oy oxirida omborda qolgan tovar Adesk omboriga kiradi (1) — standart o'chiq. */
+    public static final String STOCK_RETURNS = "adesk.stockReturns";
+    public boolean stockReturns() { return "1".equals(settings.get(STOCK_RETURNS).orElse("0").trim()); }
+    public void setStockReturns(boolean on) { settings.set(STOCK_RETURNS, on ? "1" : "0"); }
+
+    /** 2026-12-26 «🏁 Boshlang'ich son»: davr boshidagi son MoySklad'dagiga tenglanadi (1) — standart o'chiq. */
+    public static final String STOCK_BATCHES = "adesk.stockBatches";
+    public boolean stockBatches() { return "1".equals(settings.get(STOCK_BATCHES).orElse("0").trim()); }
+    public void setStockBatches(boolean on) { settings.set(STOCK_BATCHES, on ? "1" : "0"); }
+
     /** 2026-12-26 «👤 To'lov egalari»: MoySklad'da egasi almashgan to'lov Adesk'da ham almashadi (1) — standart o'chiq, faqat ro'yxat. */
     public static final String PAY_AGENTS = "adesk.payAgents";
     public boolean payAgents() { return "1".equals(settings.get(PAY_AGENTS).orElse("0").trim()); }
