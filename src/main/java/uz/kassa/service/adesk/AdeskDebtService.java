@@ -127,7 +127,11 @@ public class AdeskDebtService {
         return new Outcome(c[0], c[1], removed, c[2], want.size() - c[3], "");
     }
 
-    /** Har sinxronda (yoqilgan bo'lsa): «Корректировка взаиморасчетов» — yangi, o'zgargan va o'chirilganlari. */
+    /**
+     * Har sinxronda (yoqilgan bo'lsa): «Корректировка взаиморасчетов» — yangi, o'zgargan va o'chirilganlari.
+     * Sana — davr boshidan bir kun oldin: qarshi tomoni yo'q yozuv o'z sanasida tursa Adesk'da o'sha oydan boshlab Активы ≠ Пассивы.
+     * Xodim va o'z firmamizniki o'tmaydi: MoySklad ularni kontragentlar qarziga qo'shmaydi.
+     */
     public void corrections(AdeskRun r) {
         if (!cfg.debtCorrections() || r.stopped() || r.only != null) return;
         r.stage = "qarz korrektirovkalari";
@@ -143,10 +147,11 @@ public class AdeskDebtService {
             return;
         }
         List<Want> want = new ArrayList<>();
+        LocalDate day = cfg.start().minusDays(1);
         for (MsMoneyDoc d : docs)
-            if (d.applicable() && d.sumTiyin() != 0 && !d.agentId().isBlank())
-                want.add(new Want(ADJ + d.id(), d.agentType(), d.agentId(), d.orgId(), d.date(), d.number(), d.sumTiyin(),
-                        "MS Корректировка взаиморасчетов №" + d.number() + (d.description().isBlank() ? "" : " · " + d.description().replaceAll("\\s+", " "))));
+            if (d.applicable() && d.sumTiyin() != 0 && "counterparty".equals(d.agentType()) && !d.agentId().isBlank())
+                want.add(new Want(ADJ + d.id(), d.agentType(), d.agentId(), d.orgId(), day, d.number(), d.sumTiyin(),
+                        "MS Корректировка взаиморасчетов №" + d.number() + " · " + d.date().format(RU) + (d.description().isBlank() ? "" : " · " + d.description().replaceAll("\\s+", " "))));
         write(r, want);
         if (!r.stopped()) dropMissing(r, ADJ, want);
         if (!r.stopped()) r.stage = "tugadi";

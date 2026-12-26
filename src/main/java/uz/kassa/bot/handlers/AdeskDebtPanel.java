@@ -137,7 +137,8 @@ public class AdeskDebtPanel {
                     screen(chatId, msgId);
                 } else sender.edit(chatId, msgId, "📝 <b>Qarz korrektirovkalari</b>\n\n" + cfg.start().format(DF)
                         + " dan beri kiritilgan «Корректировка взаиморасчетов» hujjatlari Adesk'ka yoziladi. Keyin yangi, o'zgargan va o'chirilganlari "
-                        + "har sinxronda o'zi yangilanadi.\n\nYoqilsinmi?",
+                        + "har sinxronda o'zi yangilanadi. Xodimlar va o'z firmalarimizniki o'tmaydi.\n\nAdesk'dagi sanasi " + cfg.start().minusDays(1).format(DF)
+                        + " bo'ladi: oylar balansi buzilmaydi. Yozilgach Adesk → Баланс → «Собрать заново» ni " + cfg.start().format(DF) + " dan bosing.\n\nYoqilsinmi?",
                         inline(List.of(irow(btn("✅ Ha, yoqilsin", "a:addb:adjy"), btn("❌ Yo'q", BACK)))));
             }
             case "adjy" -> {
@@ -184,7 +185,7 @@ public class AdeskDebtPanel {
             if (ok) sender.send(chatId, t + "✅ Teng. Endi bitta yozuv bilan sinang:",
                     inline(List.of(irow(btn("🧪 1 ta yozuv", "a:addb:one")), irow(btn("⬅️ Orqaga", BACK)))));
             else sender.send(chatId, t + "⚠️ Farq: <b>" + sum(o.total() - expected) + "</b> so'm — hech narsa yozilmaydi. "
-                    + "Hisobot sanasi " + cfg.start().format(DF) + " dan boshlanganini tekshiring; vaqti hali kelmagan hujjat bo'lsa, keyinroq qayta hisoblang.", back());
+                    + "Hisobot sanasi " + cfg.start().format(DF) + " dan boshlanganini tekshiring. MoySklad arxivdagi kontragent qarzini hisobotda ko'rsatmaydi: ularning qarzini jamiga qo'shib yuboring. Vaqti hali kelmagan hujjat bo'lsa, keyinroq qayta hisoblang.", back());
         });
     }
 

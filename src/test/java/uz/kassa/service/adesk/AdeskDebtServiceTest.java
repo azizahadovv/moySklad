@@ -178,8 +178,9 @@ class AdeskDebtServiceTest {
         svc.corrections(run());
         assertEquals("out", sent.get(0).get("type"));
         assertEquals("1000000.00", sent.get(0).get("amount"));
-        assertEquals("2026-10-05", sent.get(0).get("date"));
-        assertTrue(sent.get(0).get("description").startsWith("MS Корректировка взаиморасчетов №00497"));
+        // hujjat 05.10 dagi: o'z sanasida yozilsa oktabr balansi buziladi (qarshi tomoni yo'q), shuning uchun boshlang'ich qarzga
+        assertEquals("2026-08-31", sent.get(0).get("date"));
+        assertTrue(sent.get(0).get("description").startsWith("MS Корректировка взаиморасчетов №00497 · 05.10.2026"));
         // ishorasi va summasi o'zgardi: yangisi yaratiladi, keyin eskisi o'chadi
         when(msr.debtCorrections(any(), any(), any())).thenReturn(List.of(money("k1", "counterpartyadjustment", "c", 2 * MLN, true)));
         svc.corrections(run());
@@ -190,6 +191,23 @@ class AdeskDebtServiceTest {
         svc.corrections(run());
         verify(ad).removeCommitment(502L);
         assertEquals(AdeskLink.DELETED, link("adj:k1").getStatus());
+    }
+
+    /** Xodim va o'z firmamiz Adesk debitorida turmaydi (user qarori, 2026-12-26). */
+    @Test
+    void correctionsOfEmployeesAndOwnFirmsAreSkipped() {
+        MsMoneyDoc k = money("k1", "counterpartyadjustment", "c", -MLN, true);
+        when(msr.debtCorrections(any(), any(), any())).thenReturn(List.of(k, agent(k, "k2", "employee"), agent(k, "k3", "organization")));
+        svc.corrections(run());
+        assertEquals(1, sent.size());
+        assertNotNull(link("adj:k1"));
+        assertNull(link("adj:k2"));
+        assertNull(link("adj:k3"));
+    }
+
+    static MsMoneyDoc agent(MsMoneyDoc d, String id, String type) {
+        return new MsMoneyDoc(id, d.entity(), d.number(), d.date(), LocalDateTime.of(2026, 10, 5, 9, 0), d.sumTiyin(), d.sumTiyin(), "", 1, "org-1", "org-1:CASH",
+                "x", type, "", "", "", true);
     }
 
     @Test
@@ -241,7 +259,7 @@ class AdeskDebtServiceTest {
         svc.corrections(run());
         assertEquals(AdeskLink.OK, link("adj:k1").getStatus());
         assertEquals(777L, link("adj:k1").getAdeskId());
-        LocalDate day = LocalDate.of(2026, 10, 5);
+        LocalDate day = START.minusDays(1);
         verify(ad, times(2)).commitments(day, day);   // butun davr emas
     }
 
