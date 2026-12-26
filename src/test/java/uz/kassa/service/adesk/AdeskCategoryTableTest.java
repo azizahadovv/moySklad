@@ -153,6 +153,80 @@ class AdeskCategoryTableTest {
         assertEquals(21L, db.get("d1").getAdCat(), "eski bog'lanish — eski kod yuborgan statya");
     }
 
+    /** MoySklad'da egasi 902 → 901 almashgan to'lov; Adesk qayta o'qilganda after kontragenti bilan ko'rinadi. */
+    private AdeskRun agentRun(boolean on, long after) { return agentRun(on, 902L, after, 55L, true); }
+
+    private AdeskRun agentRun(boolean on, Long before, long after, long catAfter, boolean flagAfter) {
+        when(cfg.payAgents()).thenReturn(on);
+        MsMoneyDoc d = cashout("d1", "02873", 2_200_000_00L, "ei-zp", "employee", "emp-1");
+        db.put("emp-1", AdeskLink.builder().kind(AdeskLink.EMPLOYEE).msKey("emp-1").adeskId(901L).name("Yangi").status(AdeskLink.OK).build());
+        MsMoneyDoc d2 = cashout("d2", "02874", 2_200_000_00L, "ei-zp", "employee", "emp-1");
+        long id = 7001L;
+        for (MsMoneyDoc x : List.of(d, d2)) db.put(x.id(), AdeskLink.builder().kind(AdeskLink.MONEY).msKey(x.id()).msType("cashout").adeskId(id++).status(AdeskLink.OK)
+                .hash(AdeskSyncService.txHash("outcome", 501L, "2200000.00", DAY, AdeskSyncService.txDesc(x), null))
+                .updatedAt(Instant.now().minusSeconds(3600)).build());
+        when(ad.transactions(any(), any())).thenReturn(List.of(paid(d, 7001L, before, 55L, true), paid(d2, 7002L, before, 55L, true)),
+                List.of(paid(d, 7001L, after, catAfter, flagAfter), paid(d2, 7002L, after, catAfter, flagAfter)));
+        AdeskRun r = run(true);
+        r.allMoney = List.of(d, d2);
+        svc.money(r);
+        return r;
+    }
+
+    private static AdTx paid(MsMoneyDoc d, long id, Long ctr, long cat, boolean flag) {
+        return new AdTx(id, 2, new BigDecimal("2200000.00"), DAY, 501L, cat, ctr, AdeskSyncService.txDesc(d), false, false, "", "Ойлик", "Eski", null, "Касса", null, flag, null);
+    }
+
+    @Test
+    void changedAgentIsOnlyListedUntilApproved() {
+        agentRun(false, 902L);
+        assertTrue(updated.isEmpty(), updated.toString());
+        assertEquals(2, svc.agentDiffs().size());
+        assertTrue(svc.agentDiffs().contains(new AdeskSyncService.AgentDiff(DAY, "02873", false, 2_200_000_00L, "Eski", "Yangi", 7001L)), svc.agentDiffs().toString());
+    }
+
+    @Test
+    void changedAgentIsSentWithoutTouchingCategory() {
+        AdeskRun r = agentRun(true, 901L);
+        assertEquals(2, updated.size());
+        assertEquals(901L, updated.get(0).path("contractorId").asLong());
+        assertFalse(updated.get(0).has("categoryId"), "statya Adesk egasiniki");
+        assertFalse(updated.get(0).has("isCommitment"), "belgi o'zgarmaydi");
+        assertEquals(2, r.get("tx.agent"));
+        assertTrue(svc.agentDiffs().isEmpty());
+    }
+
+    /** Adesk statyani yoki belgini ham o'zgartirsa — birinchisidayoq to'xtaydi. */
+    @Test
+    void sideEffectStopsAfterFirst() {
+        AdeskRun r = agentRun(true, 902L, 901L, 77L, true);
+        assertEquals(1, updated.size(), "ikkinchisiga tegilmaydi");
+        assertEquals(1, r.get("tx.agentError"));
+        assertEquals(1, svc.agentDiffs().size());
+        updated.clear();
+        AdeskRun f = agentRun(true, 902L, 901L, 55L, false);
+        assertEquals(1, updated.size());
+        assertEquals(1, f.get("tx.agentError"));
+    }
+
+    /** Kontragentsiz to'lovga egasi qo'yilsa — yaratilgandagi kabi «в обязательствах» ham qo'yiladi. */
+    @Test
+    void agentAddedToPaymentWithoutOne() {
+        AdeskRun r = agentRun(true, null, 901L, 55L, true);
+        assertTrue(updated.get(0).path("isCommitment").asBoolean());
+        assertEquals(2, r.get("tx.agent"));
+    }
+
+    /** Adesk xatosiz e'tiborsiz qoldirsa — muvaffaqiyat deb sanalmaydi, ro'yxatda qoladi. */
+    @Test
+    void ignoredAgentChangeIsReported() {
+        AdeskRun r = agentRun(true, 902L);
+        assertEquals(0, r.get("tx.agent"));
+        assertEquals(1, r.get("tx.agentError"));
+        assertEquals(1, updated.size(), "birinchisi o'tmasa, qolganiga tegilmaydi");
+        assertEquals(2, svc.agentDiffs().size());
+    }
+
     /** To'liq sinxron Adesk'dagi statyani MoySklad'nikiga qaytarmaydi. */
     @Test
     void fullSyncKeepsAdeskCategory() {

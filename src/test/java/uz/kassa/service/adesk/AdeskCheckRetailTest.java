@@ -58,6 +58,15 @@ class AdeskCheckRetailTest {
         assertTrue(on.contains("Отгрузка + розница + возврат поставщику: MoySklad 17"), on);
     }
 
+    /** 2026-12-25: 💳 qarz korrektirovkasi «out» bo'lsa ham kunlik hisobotda otgruzka, tushum yoki ortiqcha yozuv emas. */
+    @Test
+    void debtCorrectionDoesNotChangeTheReport() {
+        String before = svc.check().html();
+        when(ad.commitments(any(), any())).thenReturn(List.of(new AdeskClient.AdCommit(900L, 2, new java.math.BigDecimal("5000000"),
+                LocalDate.of(2026, 10, 5), 11L, "MS Корректировка взаиморасчетов №00497", true, null)));
+        assertEquals(before, svc.check().html());
+    }
+
     @Test
     void forbiddenRetailDoesNotBreakTheReport() {
         when(cfg.retail()).thenReturn(true);

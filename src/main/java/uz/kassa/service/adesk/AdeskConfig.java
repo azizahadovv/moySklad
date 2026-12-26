@@ -110,6 +110,27 @@ public class AdeskConfig {
      */
     public static final String PNL_RETURNS_OK = "adesk.pnlReturnsOk";
 
+    /** 2026-12-25 «💳 Eski qarzlar»: корректировка взаиморасчетов har sinxronda o'tadi (1) — standart o'chiq; tasdiqlangan boshlang'ich jami (tiyin). */
+    public static final String DEBT_ADJ = "adesk.debtCorrections", DEBT_TOTAL = "adesk.debtOpeningTotal";
+
+    public boolean debtCorrections() { return "1".equals(settings.get(DEBT_ADJ).orElse("0").trim()); }
+    public void setDebtCorrections(boolean on) { settings.set(DEBT_ADJ, on ? "1" : "0"); }
+
+    /** 2026-12-26 «🧰 Xizmat xarajatlari»: xizmat priyomkasi o'sha sanada себестоимость'ga yoziladi (1) — standart o'chiq. */
+    public static final String SVC_COST = "adesk.serviceCosts";
+    public boolean serviceCosts() { return "1".equals(settings.get(SVC_COST).orElse("0").trim()); }
+    public void setServiceCosts(boolean on) { settings.set(SVC_COST, on ? "1" : "0"); }
+
+    /** 2026-12-26 «📦 Ombor hujjatlari»: списание va оприходование har sinxronda o'tadi (1) — standart o'chiq. */
+    public static final String STOCK_DOCS = "adesk.stockDocs";
+    public boolean stockDocs() { return "1".equals(settings.get(STOCK_DOCS).orElse("0").trim()); }
+    public void setStockDocs(boolean on) { settings.set(STOCK_DOCS, on ? "1" : "0"); }
+
+    /** 2026-12-26 «👤 To'lov egalari»: MoySklad'da egasi almashgan to'lov Adesk'da ham almashadi (1) — standart o'chiq, faqat ro'yxat. */
+    public static final String PAY_AGENTS = "adesk.payAgents";
+    public boolean payAgents() { return "1".equals(settings.get(PAY_AGENTS).orElse("0").trim()); }
+    public void setPayAgents(boolean on) { settings.set(PAY_AGENTS, on ? "1" : "0"); }
+
     public boolean pnlReturnsExplained() { return !"0".equals(settings.get(PNL_RETURNS_OK).orElse("1").trim()); }
 
     public String autoAdj() {

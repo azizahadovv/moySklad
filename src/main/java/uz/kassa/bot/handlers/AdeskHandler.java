@@ -60,6 +60,11 @@ public class AdeskHandler {
     private final AdeskMcpPanel mcpPanel;
     private final uz.kassa.service.adesk.AdeskOpeningService opening;
     private final uz.kassa.service.adesk.AdeskCatTableService catTable;
+    /** 💳 Eski qarzlar ekrani (konstruktorda emas — ekran testlari tegilmasin). */
+    private AdeskDebtPanel debtPanel;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDebtPanel(AdeskDebtPanel p) { this.debtPanel = p; }
 
     public boolean adminCallback(AppUser u, Session s, String cmd, String arg, long chatId, int msgId) {
         if (u.getRole() != Role.SUPERADMIN) { sender.send(chatId, "⚠️ Faqat SuperAdmin uchun."); return true; }
@@ -106,6 +111,12 @@ public class AdeskHandler {
                 menu(s, chatId, msgId);
             }
             case "ade" -> errors(arg, chatId, msgId);
+            // 💳 Eski qarzlar: addb — ekran, addb:<amal>
+            case "addb" -> {
+                if (!cfg.hasToken()) { sender.send(chatId, "❗️ Adesk tokeni kiritilmagan."); return true; }
+                if ("tot".equals(arg)) askValue(s, "dtot", chatId, msgId);
+                else debtPanel.callback(u, arg, chatId, msgId);
+            }
             // B4: «🧊 Muzlatish» — boshlang'ich qoldiq
             case "adz" -> freezeScreen(chatId, msgId);
             case "adzy" -> askValue(s, "ztot", chatId, msgId);   // avval MoySklad 01.09 «Начальный остаток» jami bilan tekshiruv
@@ -234,6 +245,7 @@ public class AdeskHandler {
                 r2.add(irow(btn("🛡 Nusxa himoyasi", "a:adfo"), btn("🧊 Muzlatish", "a:adz")));
                 r2.add(irow(btn("🏷 Statyalar jadvali", "a:adk:0"), btn("🛒 Chakana savdo", "a:adrt")));
                 r2.add(irow(btn("↩️ Возврат → Выручка", "a:adrn:"), btn("🧪 Vozvrat sinovi", "a:adrx")));
+                r2.add(irow(btn("💳 Eski qarzlar", "a:addb")));
                 r2.add(irow(btn("⬅️ Orqaga", BACK)));
                 sender.edit(chatId, msgId, "⚙️ <b>Adesk sozlamalari</b>\n\n"
                         + "⏱ Oraliq — MoySklad → Adesk sinxroni: har <b>" + cfg.intervalMin() + "</b> daqiqada\n"
@@ -355,6 +367,8 @@ public class AdeskHandler {
             case "ztot" -> "🧾 <b>Muzlatishdan oldin tekshiruv</b>\nMoySklad → «Движение денежных средств» hisobotidagi " + cfg.start().format(DF)
                     + " «Начальный остаток» (jami) ni kiriting.\nBog'langan hisoblar jami (shu ekranda): <b>" + sum(rowsTotal()) + "</b>\n"
                     + "Teng bo'lsagina muzlatiladi.\n\nJamini kiriting:";
+            case "dtot" -> "🧾 MoySklad → Деньги → Взаиморасчеты hisobotini " + cfg.start().format(DF) + " dan bugungacha oching.\n"
+                    + "Pastdagi «Начальный остаток» jamini minusi bilan yuboring.\n\nJamini kiriting:";
             case "zadj" -> "📝 <b>Ma'lum korrektirovka</b> — o'sha sana va MoySklad raqami bilan yoziladi. Chiqim — minus bilan.\n"
                     + "Shakli: «raqam = sana № summa». Masalan:\n<code>2 = 31.10.2026 00009 -54 580 521</code>\n"
                     + "MoySklad'da summasi o'zgargan bo'lsa — yangi summa bilan qayta yuboring; o'chirilgan bo'lsa — summa <code>0</code>.\n"
@@ -364,7 +378,7 @@ public class AdeskHandler {
         if (prompt == null) { menu(s, chatId, msgId); return; }
         s.state = Session.State.ADM_AD_VAL;
         s.data.put("adKey", key);
-        sender.edit(chatId, msgId, prompt, inline(List.of(irow(btn("❌ Bekor", key.startsWith("z") ? "a:adz" : BACK)))));
+        sender.edit(chatId, msgId, prompt, inline(List.of(irow(btn("❌ Bekor", key.startsWith("z") ? "a:adz" : key.equals("dtot") ? "a:addb" : BACK)))));
     }
 
     /** Matn emoji bilan boshlansa — bu menyu tugmasi bosilgani (qiymat emas). «-» va «-100…» chat ID'lari qiymat. */
@@ -378,6 +392,7 @@ public class AdeskHandler {
         String key = s.getStr("adKey");
         s.reset();
         String t = text.trim();
+        if ("dtot".equals(key)) { debtPanel.onTotal(u, t, chatId); return; }   // 💳 ekrani
         if ("zop".equals(key) || "zadj".equals(key) || "ztot".equals(key)) { onFreezeText(u, key, t, chatId); return; }   // B4: 🧊 ekrani
         if (key == null || t.equals("-")) { sender.send(chatId, "❌ Bekor qilindi."); menu(s, chatId, 0); return; }
         try {

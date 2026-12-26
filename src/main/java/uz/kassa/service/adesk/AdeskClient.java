@@ -121,10 +121,20 @@ public class AdeskClient {
     }
     public record AdUnit(long id, String name, String symbol) {}
     public record AdProduct(long id, String name, String sku, int type) {}
-    /** pairedId — perevodning ikkinchi legi (Adesk «pairedTransactionId»), oddiy operatsiyada null. */
+    /**
+     * pairedId — perevodning ikkinchi legi (Adesk «pairedTransactionId»), oddiy operatsiyada null.
+     * commitment — «Учитывать в обязательствах» (javobda bo'lmasa null — noma'lum); accrual — начисление sanasi, qo'yilmagan bo'lsa null.
+     */
     public record AdTx(long id, int type, BigDecimal amount, LocalDate date, Long accountId, Long categoryId,
                        Long contractorId, String description, boolean transfer, boolean planned, String importedId,
-                       String categoryName, String contractorName, Long projectId, String accountName, Long pairedId) {
+                       String categoryName, String contractorName, Long projectId, String accountName, Long pairedId,
+                       Boolean commitment, LocalDate accrual) {
+        public AdTx(long id, int type, BigDecimal amount, LocalDate date, Long accountId, Long categoryId,
+                    Long contractorId, String description, boolean transfer, boolean planned, String importedId,
+                    String categoryName, String contractorName, Long projectId, String accountName, Long pairedId) {
+            this(id, type, amount, date, accountId, categoryId, contractorId, description, transfer, planned, importedId,
+                    categoryName, contractorName, projectId, accountName, pairedId, null, null);
+        }
         public AdTx(long id, int type, BigDecimal amount, LocalDate date, Long accountId, Long categoryId,
                     Long contractorId, String description, boolean transfer, boolean planned, String importedId,
                     String categoryName, String contractorName, Long projectId, String accountName) {
@@ -287,6 +297,18 @@ public class AdeskClient {
         http.postForm("warehouse/product/" + id, params);
     }
 
+    /**
+     * «Списать в себестоимость» (warehouse/expenses): date, legal_entity, project, products (JSON: product_id, price, quantity).
+     * Izoh va kontragent maydoni yo'q — nusxani keyin topib bo'lmaydi, shuning uchun yaratish qayta yuborilmaydi.
+     */
+    public long createExpense(Map<String, String> params) {
+        return http.postForm("warehouse/expenses", params, false).path("shipment").path("id").asLong();
+    }
+
+    public void updateExpense(long id, Map<String, String> params) { http.postForm("warehouse/expenses/" + id, params); }
+
+    public void removeExpense(long id) { http.postForm("warehouse/expenses/" + id + "/remove", Map.of()); }
+
     /* ==================== operatsiyalar ==================== */
 
     /** v2 to'plamli yaratish. Har elementda importedId bo'lishi shart — javob shu kalit bo'yicha moslanadi. importedId → Adesk id. */
@@ -371,7 +393,13 @@ public class AdeskClient {
                 j.path("description").asText(""), j.path("isTransfer").asBoolean(false),
                 j.path("isPlanned").asBoolean(false), j.path("importedId").asText(""),
                 j.path("category").path("name").asText(""), j.path("contractor").path("name").asText(""),
-                idOf(j.path("project")), j.path("bankAccount").path("name").asText(""), idOf(j.path("pairedTransactionId")));
+                idOf(j.path("project")), j.path("bankAccount").path("name").asText(""), idOf(j.path("pairedTransactionId")),
+                j.path("isCommitment").isBoolean() ? j.path("isCommitment").asBoolean() : null, accrual(j));
+    }
+
+    private static LocalDate accrual(JsonNode j) {
+        LocalDate d = date(j.path("relatedDateIso").asText(""));
+        return d != null ? d : date(j.path("relatedDate").asText(""));
     }
 
     /** Davrdagi fakt operatsiyalar soni (bitta so'rov); javobda son bo'lmasa -1. */

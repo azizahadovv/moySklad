@@ -268,7 +268,7 @@ public class AdeskSyncService {
      * 2026-12-03: ro'yxatning o'zi o'qilmasa (5xx / tarmoq, qayta urinishlardan keyin) — yurish to'xtaydi, hech narsa yozilmaydi.
      * Avval xato yutilardi: projectId=null → har hujjat xeshi o'zgarib, hamma otgruzka «Asosiy»siz qayta yaratilardi (Adesk Выручка ≈ 0).
      */
-    private Long resolveProject(AdeskRun r) {
+    Long resolveProject(AdeskRun r) {
         String name = cfg.project();
         if (name == null || name.equals("-")) return null;
         List<AdeskClient.AdProject> list;
@@ -1439,6 +1439,9 @@ public class AdeskSyncService {
     }
 
     /** Pozitsiyadagi tovar → Adesk id (bog'lanmagan bo'lsa MoySklad'dan o'qib yaratiladi). */
+    /** Tovarning Adesk id'si (kerak bo'lsa yaratiladi) — 📦 ombor hujjatlari uchun. */
+    Long productId(AdeskRun r, String type, String id) { return productFor(r, new ProdCtx(), type, id); }
+
     private Long productFor(AdeskRun r, ProdCtx pc, String type, String id) {
         AdeskLink l = links(r, PRODUCT).get(id);
         if (linked(l)) return l.getAdeskId();
@@ -2262,14 +2265,17 @@ public class AdeskSyncService {
         Map<Long, AdTx> byId = new HashMap<>();
         txs.forEach(t -> byId.put(t.id(), t));
         Map<String, AdeskLink> L = links(r, MONEY);
-        List<TxWant> recreate = new ArrayList<>(), fix = new ArrayList<>();
+        List<TxWant> recreate = new ArrayList<>(), fix = new ArrayList<>(), agents = new ArrayList<>();
         for (TxWant w : wants.values()) {
             AdeskLink l = L.get(w.d().id());
             if (!linked(l) || ERROR.equals(l.getStatus())) continue;
             if (l.getUpdatedAt() != null && !l.getUpdatedAt().isBefore(r.startedInstant)) continue;   // shu yurishda yozilgan — ishonchli
             AdTx t = byId.get(l.getAdeskId());
             if (t == null) recreate.add(w);
-            else if (differs(t, w)) fix.add(w);
+            else {
+                if (differs(t, w)) fix.add(w);
+                if (agentDiffers(t, w)) agents.add(w);
+            }
         }
         if (recreate.size() > 20 && recreate.size() * 10 > wants.size()) {   // ro'yxat chala o'qilgan bo'lishi mumkin — dublikat xavfi
             r.note("Adesk operatsiyalar ro'yxatida " + recreate.size() + " ta bog'langan operatsiya ko'rinmadi — avtomatik tiklash o'tkazib yuborildi");
@@ -2278,6 +2284,7 @@ public class AdeskSyncService {
         for (TxWant w : recreate) { L.get(w.d().id()).setAdeskId(null); }
         createTx(r, recreate, "tx.restored");
         updateTx(r, fix, "tx.fixed");
+        updateAgents(r, agents, byId);
         if (!r.stopped()) reverse.syncEdits(r, txs, from, to);   // Adesk'da tahrirlangan/o'chirilgan (origin AD) → MoySklad
         Set<Long> linkedIds = new HashSet<>();
         for (AdeskLink l : L.values()) if (linked(l)) linkedIds.add(l.getAdeskId());
@@ -2288,13 +2295,103 @@ public class AdeskSyncService {
         if (!r.stopped()) reverse.handle(r, manual);
     }
 
+    /**
+     * 2026-12-26 (user: qarzlar MoySklad bilan bir xil bo'lsin): MoySklad'da to'lovning egasi almashtirilsa, Adesk'da ham almashadi. Avval faqat
+     * yaratishda yozilardi: xodimga yozilib, ertasiga ta'minotchiga o'tkazilgan to'lov Adesk'da xodim qarzi bo'lib qolardi.
+     */
+    static boolean agentDiffers(AdTx t, TxWant w) {
+        return !w.origAd() && !t.transfer() && w.ctr() != null && !w.ctr().equals(t.contractorId());
+    }
+
+    /** Ko'pi bilan: bundan ortig'i egasi almashgani emas, kontragent bog'lanishlari buzilganining belgisi. */
+    static final int AGENTS_MAX = 300;
+
+    /** Oxirgi to'liq sinxronda egasi MoySklad'dagidan farq qilgan to'lovlar (yozilmaganlari). null — bot yongandan beri to'liq sinxron bo'lmagan. */
+    public record AgentDiff(LocalDate date, String number, boolean income, long tiyin, String was, String now, long adeskId) {}
+    private volatile List<AgentDiff> agentDiffs;
+    public List<AgentDiff> agentDiffs() { return agentDiffs; }
+
+    private void updateAgents(AdeskRun r, List<TxWant> list, Map<Long, AdTx> byId) {
+        Map<Long, String> names = new HashMap<>();
+        for (String k : List.of(CONTRACTOR, EMPLOYEE, ORGC)) for (AdeskLink l : links(r, k).values()) if (linked(l) && l.getName() != null) names.put(l.getAdeskId(), l.getName());
+        Map<Long, TxWant> left = new LinkedHashMap<>();
+        for (TxWant w : list) left.put(links(r, MONEY).get(w.d().id()).getAdeskId(), w);
+        try {
+            if (list.isEmpty()) return;
+            if (!cfg.payAgents()) {   // tasdiqlanmaguncha faqat ro'yxat: 💳 Eski qarzlar → 👤 To'lov egalari
+                r.note("Egasi MoySklad'dagidan farq qiladigan to'lovlar: " + list.size() + " ta — 💳 Eski qarzlar → 👤 To'lov egalari");
+                return;
+            }
+            if (list.size() > AGENTS_MAX) {
+                r.note("Egasi farq qiladigan to'lovlar juda ko'p (" + list.size() + ") — o'zgartirilmadi, kontragent bog'lanishlarini tekshiring");
+                return;
+            }
+            // birinchisi yozilib tekshiriladi: Adesk rad etsa yoki boshqa maydonni ham o'zgartirsa, qolganiga tegilmaydi
+            List<Map.Entry<Long, TxWant>> todo = new ArrayList<>(left.entrySet());
+            if (!sendAgents(r, todo.subList(0, 1), byId, left)) {
+                if (todo.size() > 1) r.note("Birinchi to'lov egasi to'g'ri almashmadi — qolgan " + (todo.size() - 1) + " tasiga tegilmadi");
+                return;
+            }
+            sendAgents(r, todo.subList(1, todo.size()), byId, left);
+        } finally {
+            List<AgentDiff> out = new ArrayList<>();
+            left.forEach((id, w) -> {
+                AdTx t = byId.get(id);
+                String was = t.contractorId() == null ? "—" : t.contractorName() != null && !t.contractorName().isBlank() ? t.contractorName() : names.getOrDefault(t.contractorId(), "#" + t.contractorId());
+                out.add(new AgentDiff(w.d().date(), w.d().number(), w.d().income(), w.d().sumTiyin(), was, names.getOrDefault(w.ctr(), "#" + w.ctr()), id));
+            });
+            agentDiffs = List.copyOf(out);
+        }
+    }
+
+    /** Yozadi va Adesk'dan qayta o'qib tekshiradi; to'g'ri almashgani left'dan chiqadi. false — bittasi bo'lsa ham o'tmadi. */
+    private boolean sendAgents(AdeskRun r, List<Map.Entry<Long, TxWant>> part, Map<Long, AdTx> byId, Map<Long, TxWant> left) {
+        List<Map.Entry<Long, TxWant>> sent = new ArrayList<>();
+        boolean ok = true;
+        for (var e : part) {
+            if (r.stopped()) break;
+            TxWant w = e.getValue();
+            ObjectNode n = updNode(w, e.getKey());
+            n.put("contractorId", w.ctr());
+            if (byId.get(e.getKey()).contractorId() == null) n.put("isCommitment", true);   // kontragentsiz edi — yaratilgandagi qoida
+            try { ad.updateTransactions(List.of(n)); sent.add(Map.entry(e.getKey(), w)); }
+            catch (AdeskException x) {
+                if (x.fatal) throw x;
+                ok = false;
+                r.inc("tx.agentError");
+                r.note("MS №" + w.d().number() + " egasi almashmadi: " + x.getMessage());
+            }
+        }
+        if (sent.isEmpty()) return ok;
+        LocalDate lo = sent.stream().map(e -> e.getValue().d().date()).min(Comparator.naturalOrder()).orElseThrow();
+        LocalDate hi = sent.stream().map(e -> e.getValue().d().date()).max(Comparator.naturalOrder()).orElseThrow();
+        Map<Long, AdTx> now = new HashMap<>();
+        for (AdTx t : ad.transactions(lo, hi)) now.put(t.id(), t);
+        for (var e : sent) {
+            AdTx was = byId.get(e.getKey()), t = now.get(e.getKey());
+            String bad = t == null ? "qayta o'qilganda topilmadi" : !e.getValue().ctr().equals(t.contractorId()) ? "Adesk o'zgarishni qabul qilmadi"
+                    : !Objects.equals(was.categoryId(), t.categoryId()) ? "egasi almashdi, lekin Adesk statyani ham o'zgartirdi (avval: " + was.categoryName() + ")"
+                    : was.contractorId() != null && was.commitment() != null && !was.commitment().equals(t.commitment()) ? "egasi almashdi, lekin «в обязательствах» belgisi ham o'zgardi" : null;
+            if (t != null && e.getValue().ctr().equals(t.contractorId())) left.remove(e.getKey());
+            if (bad == null) {
+                r.inc("tx.agent");
+                log.info("Adesk: #{} (MS {}) egasi MoySklad bo'yicha almashtirildi: {} → {}", e.getKey(), e.getValue().d().number(), was.contractorId(), t.contractorId());
+            } else {
+                ok = false;
+                r.inc("tx.agentError");
+                r.note("MS №" + e.getValue().d().number() + " (Adesk #" + e.getKey() + "): " + bad);
+            }
+        }
+        return ok;
+    }
+
     private static boolean differs(AdTx t, TxWant w) {
         if (t.type() != (w.d().income() ? 1 : 2)) return true;
         if (!Objects.equals(t.accountId(), w.acc())) return true;
         if (tiyin(t.amount()) != w.d().sumTiyin()) return true;
         if (!Objects.equals(t.date(), w.d().date())) return true;
         if (w.origAd()) return false;
-        // B5: statya va kontragent solishtirilmaydi — Adesk'da egasi o'zgartirgan bo'lsa MoySklad'nikiga qaytarilmaydi
+        // B5: statya solishtirilmaydi — Adesk'da egasi o'zgartirgan bo'lsa MoySklad'nikiga qaytarilmaydi; kontragent — agentDiffers
         Long wp = w.node().hasNonNull("projectId") ? w.node().path("projectId").asLong() : null;
         return !Objects.equals(t.projectId(), wp);
     }
@@ -2652,11 +2749,8 @@ public class AdeskSyncService {
         for (var e : merged.entrySet()) {
             MsPos ps = first.get(e.getKey());
             double q = e.getValue()[0];
-            long avg = q == 0 ? ps.priceTiyin() : Math.round(e.getValue()[1] / q);
-            if (q != 0 && Math.abs(e.getValue()[1] / q - avg) > 0.0001)   // butun tiyinga bo'linmasa — 4 xonagacha aniq narx
-                p.put("product-" + i + "-price", BigDecimal.valueOf((neg ? -1 : 1) * e.getValue()[1] / q / 100).setScale(4, java.math.RoundingMode.HALF_UP)
-                        .stripTrailingZeros().toPlainString());
-            else p.put("product-" + i + "-price", som(neg ? -avg : avg).toPlainString());
+            p.put("product-" + i + "-price", q == 0 ? som(neg ? -ps.priceTiyin() : ps.priceTiyin()).toPlainString()
+                    : priceText((neg ? -1 : 1) * e.getValue()[1], q));
             Long pid = productFor(r, pc, ps.assortmentType(), ps.assortmentId());
             p.put("product-" + i + "-product_id", String.valueOf(pid));
             p.put("product-" + i + "-quantity", qty(q));
@@ -2797,6 +2891,13 @@ public class AdeskSyncService {
         return som == null ? 0 : som.movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).longValue();
     }
 
+    /** Birlashtirilgan qator narxi (so'm): butun tiyinga bo'linmasa — 4 xonagacha. */
+    static String priceText(double sumTiyin, double q) {
+        long avg = Math.round(sumTiyin / q);
+        if (Math.abs(sumTiyin / q - avg) > 0.0001)
+            return BigDecimal.valueOf(sumTiyin / q / 100).setScale(4, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
+        return som(avg).toPlainString();
+    }
     static String qty(double q) { return BigDecimal.valueOf(q).stripTrailingZeros().toPlainString(); }
 
     static String norm(String s) {

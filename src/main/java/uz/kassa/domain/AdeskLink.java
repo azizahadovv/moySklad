@@ -18,7 +18,15 @@ public class AdeskLink {
             /** Adesk → MoySklad yozilmagan operatsiya (kalit «ad:<Adesk id>») — ⚠️ Xatolar ro'yxatida sababi bilan ko'rinadi. */
             ADESK = "ADESK",
             /** B4: MoySklad qoldig'idagi farq (korrektirovka) ↔ Adesk «Корректировка остатков» operatsiyasi (kalit «msadj:&lt;hisob&gt;:&lt;sana&gt;»). */
-            ADJUST = "ADJUST";
+            ADJUST = "ADJUST",
+            /** 2026-12-25: boshlang'ich qarz («open:&lt;kontragent&gt;») va корректировка взаиморасчетов («adj:&lt;hujjat&gt;») ↔ Adesk majburiyati. */
+            DEBT = "DEBT",
+            /** 2026-12-26: xizmat priyomkasi (MoySklad id) ↔ Adesk «Списать в себестоимость» yozuvi. */
+            SVCCOST = "SVCCOST",
+            /** 2026-12-26: xarajat to'lovining tuzatishdan oldingi holati (kalit — MoySklad hujjati, adCat — eski statya). */
+            PAYFIX = "PAYFIX",
+            /** 2026-12-26: списание («loss:»), оприходование («enter:») va uning qarzini yopuvchi yozuv («back:») + MoySklad id. */
+            STOCK = "STOCK";
     public static final String OK = "OK", ERROR = "ERROR", DELETED = "DELETED", SKIP = "SKIP";
     public static final String FROM_MS = "MS", FROM_AD = "AD";
 

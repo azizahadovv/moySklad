@@ -47,6 +47,21 @@ public class AdeskRunner {
     private final NotifySwitches sw;
     private final ExcelReportService excel;
     private final AdeskCleanupService cleanup;
+    /** 💳 Qarz korrektirovkalari. Konstruktorda emas: testlar 8 argumentli konstruktorni ishlatadi. */
+    private AdeskDebtService debts;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDebts(AdeskDebtService d) { this.debts = d; }
+
+    /** 🧰 Xizmat xarajatlari — majburiyatlardan keyin (priyomka Adesk'da turgan bo'lishi kerak). */
+    private AdeskServiceCostService serviceCosts;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setServiceCosts(AdeskServiceCostService s) { this.serviceCosts = s; }
+
+    /** 📦 Списание va оприходование. */
+    private AdeskStockDocService stockDocs;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStockDocs(AdeskStockDocService s) { this.stockDocs = s; }
 
     private final ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "adesk");
@@ -304,6 +319,9 @@ public class AdeskRunner {
         try {
             try {
                 sync.run(r);
+                if (debts != null) debts.corrections(r);
+                if (serviceCosts != null) serviceCosts.afterSync(r);
+                if (stockDocs != null) stockDocs.afterSync(r);
             } catch (AdeskException e) {
                 r.fatal = e.getMessage();
                 if (e.fatal && !e.hostGuard()) notifyFatal(e.getMessage());
@@ -608,11 +626,16 @@ public class AdeskRunner {
         part(sb, r, "Tovar/xizmat", "pr.created", "yangi", "pr.batch", "boshlang'ich partiya", "pr.linked", "bog'landi", "pr.updated", "yangilandi", "pr.error", "xato");
         part(sb, r, "Operatsiyalar", "tx.created", "yangi", "tx.updated", "yangilandi", "tx.relinked", "qayta bog'landi", "tx.removed", "o'chirildi",
                 "tx.restored", "tiklandi", "tx.fixed", "to'g'rilandi", "tx.dupRemoved", "dublikat o'chirildi", "tx.error", "xato",
-                "tx.rehashed", "izi yangilandi (B5)", "tx.catChanged", "MoySklad'da statya o'zgardi");
+                "tx.rehashed", "izi yangilandi (B5)", "tx.catChanged", "MoySklad'da statya o'zgardi",
+                "tx.agent", "kontragenti almashtirildi", "tx.agentError", "kontragenti almashmadi");
         part(sb, r, "Perevodlar", "tr.created", "yangi", "tr.relinked", "qayta bog'landi", "tr.oldRemoved", "eski qator o'chirildi",
                 "tr.dropped", "bekor qilindi", "tr.fixed", "Adesk'da o'zgargani MoySklad bo'yicha tiklandi",
                 "tr.msFixed", "MoySklad'da o'zgargani Adesk bo'yicha qaytarildi", "tr.error", "xato");
         part(sb, r, "Otgruzka/priyomka", "cm.created", "yangi", "cm.updated", "yangilandi", "cm.adopted", "bog'landi", "cm.removed", "o'chirildi", "cm.restored", "tiklandi", "cm.error", "xato");
+        part(sb, r, "Qarz korrektirovkasi", "db.created", "yangi", "db.updated", "yangilandi", "db.removed", "o'chirildi", "db.error", "xato");
+        part(sb, r, "Xizmat xarajati", "sc.created", "yangi", "sc.updated", "yangilandi", "sc.removed", "o'chirildi", "sc.error", "xato");
+        part(sb, r, "Ombor hujjatlari", "st.created", "yangi", "st.updated", "yangilandi", "st.removed", "o'chirildi", "st.error", "xato");
+        part(sb, r, "To'lov tuzatish", "pf.updated", "tuzatildi", "pf.error", "xato");
         part(sb, r, "Adesk'da qo'lda", "ad.manual", "operatsiya", "ad.toMs", "MoySklad'ga yozildi", "ad.transferToMs", "perevod", "ad.toMsError", "yozilmadi", "ad.manualTransfer", "o'tkazma",
                 "ad.edited", "MoySklad'da tahrirlandi", "ad.deleted", "MoySklad korzinasiga", "ad.unposted", "проведение olib tashlandi",
                 "ad.msFixed", "MoySklad'da o'zgargani Adesk bo'yicha qaytarildi");

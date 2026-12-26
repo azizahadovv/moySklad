@@ -377,6 +377,16 @@ public class AdeskCheckService {
                 if (p.materialCost() != null) {
                     adCost = new TreeMap<>();
                     for (int i = 0; i < p.periods().size(); i++) adCost.put(p.periods().get(i), p.materialCost().get(i));
+                    // 🧰 xizmat xarajatlari ham shu qatorga tushadi, MoySklad Себестоимость'ida esa yo'q — solishtirishdan chiqariladi
+                    long svc = 0;
+                    List<AdeskLink> extra = new ArrayList<>(repo.findByKind(AdeskLink.SVCCOST));
+                    for (AdeskLink l : repo.findByKind(AdeskLink.STOCK)) if (l.getMsKey().startsWith(AdeskStockDocService.LOSS)) extra.add(l);   // 📦 списание ham
+                    for (AdeskLink l : extra)
+                        if (AdeskSyncService.linked(l) && l.getDocDate() != null && !l.getDocDate().isBefore(from) && !l.getDocDate().isAfter(to)) {
+                            adCost.merge(java.time.YearMonth.from(l.getDocDate()), -l.getSumTiyin(), Long::sum);
+                            svc += l.getSumTiyin();
+                        }
+                    if (svc != 0) pnlInfo.add("ℹ️ Adesk Себестоимость'дан хизмат харажатлари ва списание чиқарилди: " + fmtTiyin(svc) + " сўм");
                 } else pnlInfo.add("ℹ️ Adesk P&L: Себестоимость топилмади" + (ad.pnlNote() == null ? "" : " — " + ad.pnlNote()));
             } else {   // zaxira: Adesk Выручка — «out» majburiyatlar (yetkazuvchiga qaytarish — tushum emas, chiqariladi)
                 for (AdCommit c : goods) {
@@ -472,7 +482,7 @@ public class AdeskCheckService {
 
         int loss = msr.countDocs("loss", from, to), enter = msr.countDocs("enter", from, to);
         if (loss + enter > 0)
-            sb.append("ℹ️ Списание ").append(loss).append(" та · оприходование ").append(enter).append(" та — Adesk API'да йўқ, ўтказилмайди\n");
+            sb.append("ℹ️ Списание ").append(loss).append(" та · оприходование ").append(enter).append(cfg.stockDocs() ? " та — Adesk'га ўтказилади (📦 Ombor hujjatlari)\n" : " та — ўтказилмайди (💳 Eski qarzlar → 📦 Ombor hujjatlari ўчиқ)\n");
 
         List<AdeskLink> errs = repo.findByStatusOrderByUpdatedAtDesc(ERROR);
         if (!errs.isEmpty()) {

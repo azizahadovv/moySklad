@@ -105,6 +105,9 @@ public class AdeskMsReader {
         }
     }
 
+    /** Kontragentning joriy balansi (tiyin; manfiy — bizga qarzdor). */
+    public record MsBalance(String id, String name, long tiyin) {}
+
     public record MsStock(String productId, double qty, long costTiyin) {}
 
     /** MoySklad kunlik pul harakati: day — MoySklad (Moskva) sanasi, credit — kirim, debit — chiqim (tiyin). */
@@ -335,6 +338,19 @@ public class AdeskMsReader {
 
     private String movedFilter(LocalDate start, LocalDateTime updatedFrom) {
         return "moment<" + ms.filterTime(start.atStartOfDay()) + ";updated>=" + ms.filterTime(updatedFrom);
+    }
+
+    /** «Взаиморасчеты» hisoboti: hamma kontragentlarning joriy balansi. */
+    public List<MsBalance> counterpartyBalances() {
+        List<MsBalance> out = new ArrayList<>();
+        for (JsonNode r : ms.listAll("report/counterparty?limit=1000", 200))
+            out.add(new MsBalance(ms.idOf(r.path("counterparty")), r.path("counterparty").path("name").asText(""), Math.round(r.path("balance").asDouble(0))));
+        return out;
+    }
+
+    /** «Корректировка взаиморасчетов»: sumTiyin ISHORALI (manfiy — kontragentning bizga qarzi oshadi). to == null — chegarasiz. */
+    public List<MsMoneyDoc> debtCorrections(LocalDate from, LocalDate to, Map<String, String> currencies) {
+        return moneyDocs("counterpartyadjustment", from, to, null, currencies);
     }
 
     /** Bitta tur pul hujjatlari (masalan 403 dan keyin orqada qolgan tur o'z kursoridan o'qilganda). */
