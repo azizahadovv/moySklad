@@ -164,9 +164,11 @@ class AdeskDebtPanelTest {
 
     @Test
     void minusFixIsConfirmedAndNeedsStockDocsOn() {
-        when(stock.minusPlan(any())).thenReturn(new uz.kassa.service.adesk.AdeskStockDocService.MinusPlan(1, 1_200_00L, 0, 0, 1, 0,
-                List.of(new uz.kassa.service.adesk.AdeskStockDocService.MinusItem("Monoblok", "12", 1_200_00L))));
+        when(stock.minusPlan(any())).thenReturn(new uz.kassa.service.adesk.AdeskStockDocService.MinusPlan(1, 1_200_00L, 0, 0, 1, List.of("Kabel"),
+                List.of(new uz.kassa.service.adesk.AdeskStockDocService.MinusItem("Monoblok", "12", 1_200_00L)),
+                List.of(new uz.kassa.service.adesk.AdeskStockDocService.FreeDoc("D7", LocalDate.of(2026, 9, 15), "Televizor 5"))));
         p.callback(u, "stm", 10L, 5);
+        verify(sender).send(eq(10L), argThat((String s) -> s != null && s.contains("№D7") && s.contains("Televizor 5") && s.contains("• Kabel")), any(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class));
         verify(cfg, never()).setStockMinus(anyBoolean());
         p.callback(u, "stmy", 10L, 5);
         verify(cfg, never()).setStockMinus(anyBoolean());

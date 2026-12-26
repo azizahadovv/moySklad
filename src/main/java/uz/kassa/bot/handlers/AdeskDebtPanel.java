@@ -420,15 +420,24 @@ public class AdeskDebtPanel {
             if (p.supplies() > 0) t.append("Приёмка: <b>").append(p.supplies()).append("</b> ta · <b>").append(sum(p.supplyTiyin())).append("</b> so'm\n");
             t.append("Tovarlar: <b>").append(p.products()).append("</b> ta\n");
             for (var i : p.items()) t.append("\n• ").append(esc(i.name())).append(" · ").append(i.qty()).append(" dona · <b>").append(sum(i.tiyin())).append("</b> so'm");
-            if (p.skipped() > 0) t.append("\n\n⚠️ Hisobi MoySklad qoldig'iga to'g'ri kelmagan, tegilmaydi: <b>").append(p.skipped()).append("</b> ta tovar");
+            if (!p.free().isEmpty()) {
+                t.append("\n\n<b>Narxi 0 otgruzkalar: ").append(p.free().size()).append(" ta</b>\nSummasi nol bo'lgani uchun Adesk'ka o'tmagan, tovari omborda ortiqcha turibdi.");
+                for (var f : p.free().subList(0, Math.min(15, p.free().size())))
+                    t.append("\n• №").append(esc(f.number())).append(" · ").append(f.date().format(DF)).append(" · ").append(esc(f.goods().length() > 90 ? f.goods().substring(0, 89) + "…" : f.goods()));
+            }
+            if (!p.skipped().isEmpty()) {
+                t.append("\n\n⚠️ Hisobi MoySklad qoldig'iga to'g'ri kelmagan, tegilmaydi: <b>").append(p.skipped().size()).append("</b> ta tovar");
+                for (String n : p.skipped().subList(0, Math.min(10, p.skipped().size()))) t.append("\n• ").append(esc(n));
+            }
             if (on) {
                 sender.send(chatId, t.append("\n\n🟢 Tuzatish yoqiq, har to'liq sinxronda o'zi yangilanadi.").toString(),
                         inline(List.of(irow(btn("⚪ O'chirish", "a:addb:stmo")), irow(btn("⬅️ Orqaga", STOCK)))));
                 return;
             }
-            if (p.products() == 0) { sender.send(chatId, t.append("\n\n✅ Tuzatadigan minus yo'q.").toString(), stockBack()); return; }
+            if (p.products() == 0 && p.free().isEmpty()) { sender.send(chatId, t.append("\n\n✅ Tuzatadigan minus yo'q.").toString(), stockBack()); return; }
             t.append("\n\nTuzatilsa:\n• оприходование'dagi shu donalar Adesk omboriga qo'shilmaydi, foyda o'zgarmaydi\n");
             if (p.supplies() > 0) t.append("• приёмка'dagisi tannarxga yoziladi, foyda shu summaga kamayadi\n");
+            if (!p.free().isEmpty()) t.append("• narxi 0 otgruzkadagi tovar tannarxga yoziladi, foyda shu tannarxga kamayadi\n");
             t.append("• Adesk → Баланс farqi vaqtincha o'zgaradi: keyin «Собрать заново» bir marta bosiladi\n\nTuzatilsinmi?");
             sender.send(chatId, t.toString(), inline(List.of(irow(btn("✅ Ha, tuzatilsin", "a:addb:stmy"), btn("❌ Yo'q", STOCK)))));
         });

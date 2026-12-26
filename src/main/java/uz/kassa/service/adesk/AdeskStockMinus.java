@@ -37,7 +37,10 @@ final class AdeskStockMinus {
      */
     static Cover compute(Map<String, Double> opening, List<MsGoodsDoc> docs, LocalDate check, Map<String, Double> actual, boolean minus) {
         SortedMap<LocalDate, List<MsGoodsDoc>> days = new TreeMap<>();
-        for (MsGoodsDoc d : docs) if (d.applicable()) days.computeIfAbsent(d.date(), k -> new ArrayList<>()).add(d);
+        for (MsGoodsDoc x : docs) {
+            MsGoodsDoc d = goods(x);   // xizmatning qoldig'i yo'q
+            if (d.applicable()) days.computeIfAbsent(d.date(), k -> new ArrayList<>()).add(d);
+        }
         Map<String, Double> bal = new HashMap<>(opening), atCheck = null;
         Map<String, Map<String, Double>> enter = new LinkedHashMap<>(), supply = new LinkedHashMap<>(), returned = new LinkedHashMap<>();
         Map<String, Double> adesk = new HashMap<>();
@@ -64,7 +67,7 @@ final class AdeskStockMinus {
             }
             for (MsGoodsDoc d : day.getValue()) if (out(d)) for (MsPos p : d.positions()) {
                 double have = adesk.getOrDefault(p.assortmentId(), 0.0), over = p.quantity();
-                if (d.sumTiyin() > 0) { over = Math.max(0, p.quantity() - have); adesk.put(p.assortmentId(), Math.max(0, have - p.quantity())); }
+                if (d.sumTiyin() > 0 || minus && free(d)) { over = Math.max(0, p.quantity() - have); adesk.put(p.assortmentId(), Math.max(0, have - p.quantity())); }
                 Deque<Pending> q = pend.get(p.assortmentId());
                 while (over > EPS && q != null && !q.isEmpty()) {
                     double t = Math.min(over, q.peek().qty);
@@ -84,6 +87,16 @@ final class AdeskStockMinus {
         }
         return new Cover(enter, supply, returned, skipped);
     }
+
+    /** Hujjatning faqat tovar qatorlari. */
+    static MsGoodsDoc goods(MsGoodsDoc d) {
+        List<MsPos> ps = d.positions().stream().filter(p -> "product".equals(p.assortmentType())).toList();
+        return ps.size() == d.positions().size() ? d : new MsGoodsDoc(d.id(), d.entity(), d.number(), d.date(), d.sumTiyin(), d.orgId(), d.agentId(), d.agentType(), d.description(),
+                d.applicable(), ps, d.state(), d.currencyIso(), d.rate(), d.origTiyin(), d.updated());
+    }
+
+    /** Narxi 0 otgruzka: Adesk nol summani qabul qilmaydi, tovar uning omborida qoladi — tannarxga alohida yoziladi. */
+    static boolean free(MsGoodsDoc d) { return d.sumTiyin() <= 0 && d.entity().endsWith("demand"); }
 
     /** Oy tugadi: sotilmay qolgan qaytarishlar Adesk omboriga kiradi. */
     private static void settle(Map<String, Deque<Pending>> pend, Map<String, Double> adesk, Map<String, Map<String, Double>> returned) {

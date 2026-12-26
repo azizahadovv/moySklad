@@ -57,6 +57,14 @@ class AdeskStockMinusTest {
         assertTrue(run(3, 4, draft, doc("enter", "E", d(9, 12), 1, pos("a", 1, 1))).enter().isEmpty());
     }
 
+    /** Xizmatda qoldiq yo'q: otgruzkadan keyin kelgan priyomkasi «minusni yopgan» hisoblanmaydi. */
+    @Test
+    void servicesAreIgnored() {
+        MsPos s = new MsPos("a", "service", 3, 1);
+        var c = run(0, 0, doc("demand", "D", d(9, 5), 3, s), doc("supply", "S", d(9, 9), 3, s));
+        assertTrue(c.supply().isEmpty() && c.skipped().isEmpty());
+    }
+
     static MsGoodsDoc sale(String id, LocalDate day, double q) { return doc("demand", id, day, 9, pos("a", q, 1)); }
     static MsGoodsDoc back(String id, LocalDate day, double q) { return doc("salesreturn", id, day, 9, pos("a", q, 1)); }
 

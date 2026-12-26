@@ -231,6 +231,25 @@ class AdeskStockDocServiceTest {
         verifyNoInteractions(ad);
     }
 
+    /** Narxi 0 otgruzka (tovar + xizmat): summasi nol bo'lgani uchun Adesk'ka o'tmagan — tovari o'sha kuni tannarxga yoziladi. */
+    @Test
+    void freeShipmentLeavesStockAtCost() {
+        when(cfg.stockMinus()).thenReturn(true);
+        when(msr.stockQty(LocalDate.of(2026, 9, 1))).thenReturn(Map.of("a", 5.0));
+        when(msr.goodsDocs(eq("demand"), any(), any(), any())).thenReturn(List.of(doc("demand", "D1", LocalDate.of(2026, 9, 15), 0, pos("a", 5, 0), new MsPos("x", "service", 1, 0))));
+        var p = svc.minusPlan(run());
+        assertEquals(List.of(new AdeskStockDocService.FreeDoc("D1", LocalDate.of(2026, 9, 15), "nomsiz tovar 5")), p.free());
+        assertTrue(expenses.isEmpty());
+        svc.apply(run());
+        svc.afterSync(run());
+        assertEquals(1, expenses.size());
+        assertEquals("2026-09-15", expenses.get(0).get("date"));
+        assertEquals("[{\"product_id\":50,\"price\":\"0\",\"quantity\":\"5\"}]", expenses.get(0).get("products"));
+        when(cfg.stockMinus()).thenReturn(false);
+        svc.apply(run());
+        verify(ad).removeExpense(500L);
+    }
+
     /** a: 3 dona bor edi, 3 tasi oktabrda sotildi, 2 tasi qaytdi; tannarxi 600 ming. */
     void returned() {
         when(cfg.returnsMode()).thenReturn(AdeskConfig.RET_SUM);

@@ -29,14 +29,14 @@ import static uz.kassa.domain.AdeskLink.*;
  * chiqariladi (sotilganda Adesk tannarxni 0 olgan) — hisob {@link AdeskStockMinus}.
  * ↩️ Qaytgan tovar (adesk.stockReturns): tannarxi bilan tovarli «in» o'z tashkilotiga, qarzini shu kundagi tovarsiz, PROYEKTLI «out» yopadi —
  * ombor va foyda tannarxga oshadi (MoySklad'dagidek), Выручка ham shuncha ko'p ko'rinadi. Proyektsiz «out» balansni buzardi.
- * Bog'lanish: adesk_link kind=STOCK, kalit «loss:»/«enter:»/«back:»/«minus:»/«retin:»/«retout:» + MoySklad id. Standart o'chiq.
+ * Bog'lanish: adesk_link kind=STOCK, kalit «loss:»/«enter:»/«back:»/«minus:»/«free:» (narxi 0 otgruzka)/«retin:»/«retout:» + MoySklad id. Standart o'chiq.
  */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class AdeskStockDocService {
 
-    static final String LOSS = "loss:", ENTER = "enter:", BACK = "back:", MINUS = "minus:", RETIN = "retin:", RETOUT = "retout:";
+    static final String LOSS = "loss:", ENTER = "enter:", BACK = "back:", MINUS = "minus:", FREE = "free:", RETIN = "retin:", RETOUT = "retout:";
     /** Sinov uchun eng kichik summa: 100 000 so'm. */
     private static final long TRIAL_MIN = 100_000_00L;
     private static final DateTimeFormatter RU = DateTimeFormatter.ofPattern("dd.MM.yyyy");
@@ -48,13 +48,13 @@ public class AdeskStockDocService {
     private final AdeskSyncService sync;
 
     /** Minus hisobi og'ir (hamma tovar hujjatlari): kunlik to'liq yurishda yoki оприходование o'zgarganda qayta hisoblanadi. */
-    private record Fix(List<MsGoodsDoc> enters, boolean minus, AdeskStockMinus.Cover cover, List<MsGoodsDoc> supplies, List<MsGoodsDoc> returns, int noCost, Map<String, LocalDate> lastOut) {}
+    private record Fix(List<MsGoodsDoc> enters, boolean minus, AdeskStockMinus.Cover cover, List<MsGoodsDoc> supplies, List<MsGoodsDoc> free, List<MsGoodsDoc> returns, int noCost, Map<String, LocalDate> lastOut) {}
     private volatile Fix fix;
 
     /** Adesk'da «Списать в себестоимость» yozuvi (majburiyat emas). */
-    static boolean expense(String key) { return key.startsWith(LOSS) || key.startsWith(MINUS); }
+    static boolean expense(String key) { return key.startsWith(LOSS) || key.startsWith(MINUS) || key.startsWith(FREE); }
 
-    /** Bitta Adesk yozuvi: kalit turi (LOSS/ENTER/BACK/MINUS/RETIN/RETOUT) + hujjat. */
+    /** Bitta Adesk yozuvi: kalit turi (LOSS/ENTER/BACK/MINUS/FREE/RETIN/RETOUT) + hujjat. */
     private record Want(String prefix, MsGoodsDoc doc, LocalDate date) { String key() { return prefix + doc.id(); } }
 
     /** Oy → {списание, оприходование} (tiyin). */
@@ -63,7 +63,8 @@ public class AdeskStockDocService {
     public record Outcome(int created, int updated, int removed, int failed, int left) {}
 
     /** Minuslar: оприходование'dan chiqariladigan va приёмка bo'yicha tannarxga yoziladigan qism (tiyin); items — eng kattalari. */
-    public record MinusPlan(int enters, long enterTiyin, int supplies, long supplyTiyin, int products, int skipped, List<MinusItem> items) {}
+    public record MinusPlan(int enters, long enterTiyin, int supplies, long supplyTiyin, int products, List<String> skipped, List<MinusItem> items, List<FreeDoc> free) {}
+    public record FreeDoc(String number, LocalDate date, String goods) {}
     /** Qaytgan va omborda qolgan tovar: oy → summa; noCost — tannarxi topilmagani uchun o'tmaydigan tovar qatorlari. */
     public record ReturnPlan(SortedMap<YearMonth, Long> months, int docs, long tiyin, int skipped, int noCost, List<MinusItem> items) {}
     public record MinusItem(String name, String qty, long tiyin) {}
@@ -114,7 +115,8 @@ public class AdeskStockDocService {
             add(by, x);
         }
         for (MsGoodsDoc d : f.supplies()) { supply += d.sumTiyin(); add(by, d); }
-        return new MinusPlan(f.cover().enter().size(), enter, f.supplies().size(), supply, by.size(), f.cover().skipped().size(), items(by, names));
+        return new MinusPlan(f.cover().enter().size(), enter, f.supplies().size(), supply, by.size(), f.cover().skipped().stream().map(id -> name(names, id)).toList(), items(by, names), f.free().stream().map(d -> new FreeDoc(d.number(), d.date(),
+                d.positions().stream().map(p -> name(names, p.assortmentId()) + " " + AdeskSyncService.qty(p.quantity())).collect(java.util.stream.Collectors.joining(", ")))).toList());
     }
 
     /** Hech narsa yozmaydi. */
@@ -134,11 +136,14 @@ public class AdeskStockDocService {
         if (!AdeskConfig.RET_SUM.equals(cfg.returnsMode())) throw new IllegalStateException("«↩️ Возврат → Выручка» sozlamasi «faqat summa» emas, bu tuzatish kerak emas");
     }
 
+    private static String name(Map<String, AdeskLink> names, String id) {
+        AdeskLink l = names.get(id);
+        return l == null || l.getName() == null ? "nomsiz tovar" : l.getName();
+    }
+
     private static List<MinusItem> items(Map<String, double[]> by, Map<String, AdeskLink> names) {
-        return by.entrySet().stream().sorted(Comparator.comparingDouble(e -> -e.getValue()[1])).limit(10).map(e -> {
-            AdeskLink l = names.get(e.getKey());
-            return new MinusItem(l == null || l.getName() == null ? "nomsiz tovar" : l.getName(), AdeskSyncService.qty(e.getValue()[0]), Math.round(e.getValue()[1]));
-        }).toList();
+        return by.entrySet().stream().sorted(Comparator.comparingDouble(e -> -e.getValue()[1])).limit(10)
+                .map(e -> new MinusItem(name(names, e.getKey()), AdeskSyncService.qty(e.getValue()[0]), Math.round(e.getValue()[1]))).toList();
     }
 
     private static void add(Map<String, double[]> by, MsGoodsDoc d) {
@@ -164,6 +169,8 @@ public class AdeskStockDocService {
         }
         AdeskStockMinus.Cover c = AdeskStockMinus.compute(opening, all, check, actual, cfg.stockMinus());
         List<MsGoodsDoc> cut = written(supplies).stream().filter(d -> c.supply().containsKey(d.id())).map(d -> AdeskStockMinus.only(d, c.supply().get(d.id()))).toList();
+        List<MsGoodsDoc> free = all.stream().filter(d -> d.applicable() && AdeskStockMinus.free(d)).map(AdeskStockMinus::goods)
+                .filter(d -> d.positions().stream().anyMatch(p -> p.quantity() > 0)).toList();
         Map<YearMonth, Map<String, Long>> costs = new HashMap<>();
         List<MsGoodsDoc> returns = new ArrayList<>();
         int noCost = 0;
@@ -178,11 +185,11 @@ public class AdeskStockDocService {
             MsGoodsDoc x = AdeskStockMinus.atCost(d, left, cost);
             if (x != null) returns.add(x);
         }
-        return fix = new Fix(List.copyOf(enters), cfg.stockMinus(), c, cut, returns, noCost, lastOut);
+        return fix = new Fix(List.copyOf(enters), cfg.stockMinus(), c, cut, free, returns, noCost, lastOut);
     }
 
     private Wants all(AdeskRun r, boolean fresh) {
-        List<MsGoodsDoc> loss = docs("loss"), raw = raw("enter"), enter = written(raw), supplies = List.of();
+        List<MsGoodsDoc> loss = docs("loss"), raw = raw("enter"), enter = written(raw), supplies = List.of(), free = List.of();
         Set<String> gone = new HashSet<>();
         if (cfg.stockMinus()) {
             Fix f = fix(raw, fresh);
@@ -194,11 +201,13 @@ public class AdeskStockDocService {
             }
             enter = kept;
             supplies = f.supplies();
-        } else for (String k : sync.links(r, STOCK).keySet()) if (k.startsWith(MINUS)) gone.add(k);
+            free = f.free();
+        } else for (String k : sync.links(r, STOCK).keySet()) if (k.startsWith(MINUS) || k.startsWith(FREE)) gone.add(k);
         List<Want> all = wants(loss, enter);
         if (cfg.stockReturns() && !returnsOn()) r.note("Qaytgan tovar yozilmadi: «↩️ Возврат → Выручка» sozlamasi «faqat summa» emas");
         if (returnsOn()) { for (MsGoodsDoc d : fix(raw, fresh && !cfg.stockMinus()).returns()) all.addAll(returnWants(d)); }
         for (MsGoodsDoc d : supplies) all.add(new Want(MINUS, d, d.date()));
+        for (MsGoodsDoc d : free) all.add(new Want(FREE, d, d.date()));
         return new Wants(loss, enter, all, gone);
     }
 
