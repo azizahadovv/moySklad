@@ -168,7 +168,7 @@ class AdeskServiceCostServiceTest {
         supply("s1", LocalDate.of(2026, 10, 5), true, work(1, SUM));   // a
         List<AdeskPayFixService.Change> l = new ArrayList<>();
         for (long c : new long[]{11, 12, 21}) l.add(new AdeskPayFixService.Change(new AdeskClient.AdTx(c, 2, java.math.BigDecimal.TEN, LocalDate.of(2026, 10, 9), 7L, 20L, c, "", false, false, "",
-                "Зарплата", "K", 77L, "Kassa", null, true, null), link("m", c), c == 21 ? AdeskPayFixService.Group.NONE : AdeskPayFixService.Group.SERVICE, 20L, 90L, true));
+                "Зарплата", "K", 77L, "Kassa", null, true, null), link("m", c), c == 21 ? AdeskPayFixService.Group.NONE : AdeskPayFixService.Group.SERVICE, 20L, 90L, true, null));
         when(pays.scan(any(), any(), any())).thenReturn(new AdeskPayFixService.Scan(l, List.of(), List.of()));
         assertEquals(List.of(12L), svc.plan().noReceipt().stream().map(x -> x.tx().contractorId()).toList());
     }

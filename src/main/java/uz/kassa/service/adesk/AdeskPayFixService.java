@@ -22,8 +22,9 @@ import static uz.kassa.domain.AdeskLink.*;
  * NONE — xodim yoki o'z firmamiz, har qanday dividend: belgi olinadi — xarajat qoladi, debitorda turmaydi (user 2026-12-26);
  * SERVICE — qolgan hamma kontragent: statya «Xizmat haqi hisob-kitobi» (ОПиУ'da xarajat emas), belgi qoladi — to'lov faqat qarzni yopadi,
  *   qarzi MoySklad'dagidek (01.09 gacha bo'lgan eski qarz to'lovi ham shu yo'l bilan yopiladi; xarajat priyomkadan keladi).
- * Начисление sanasi boshqa, Adesk'da kiritilgan yoki statyasi qo'lda o'zgartirilgan to'lovga tegilmaydi.
- * Avvalgi holat adesk_link kind=PAYFIX da: kalit — MoySklad hujjati, adCat — eski statya, hash — bot yozgan «statya|belgi».
+ * Boshqa sanaga hisoblangan SERVICE to'lovi (user 2026-12-26): sana to'lov kuniga qaytariladi, aks holda Adesk qarzni o'zi yopadi va
+ *   priyomkadagi oylik to'lanmagandek qoladi. Boshqa guruhda bunday to'lovga, Adesk'da kiritilgan yoki statyasi qo'lda o'zgartirilganiga tegilmaydi.
+ * Avvalgi holat adesk_link kind=PAYFIX da: kalit — MoySklad hujjati, adCat — eski statya, msCat — eski начисление sanasi, hash — bot yozgan «statya|belgi».
  */
 @Service
 @RequiredArgsConstructor
@@ -41,8 +42,8 @@ public class AdeskPayFixService {
     private final AdeskLinkRepo repo;
     private final AdeskSyncService sync;
 
-    /** Bitta to'lovning yangi holati; original — eski statya (belgi doim yoqiq edi). */
-    record Change(AdTx tx, AdeskLink money, Group group, Long original, Long category, boolean flag) {}
+    /** Bitta to'lovning yangi holati; original — eski statya (belgi doim yoqiq edi); accrual — eski начисление sanasi (siljitilgan bo'lsa). */
+    record Change(AdTx tx, AdeskLink money, Group group, Long original, Long category, boolean flag, LocalDate accrual) {}
 
     /** Tegilmaydigan to'lov va sababi. */
     public record Left(AdTx tx, String why) {}
@@ -82,10 +83,20 @@ public class AdeskPayFixService {
                 if (!AdeskBalanceService.isExpense(t) || Boolean.FALSE.equals(t.commitment())) continue;
                 if (t.commitment() == null) { skipped.add(new Left(t, "Adesk belgini bermadi")); continue; }
             }
-            if (t.accrual() != null && !t.accrual().equals(t.date())) { if (!managed) shifted.add(new Left(t, "boshqa sanaga hisoblangan, balansga ta'siri yo'q")); continue; }
-            if (ml == null || FROM_AD.equals(ml.getOrigin())) { skipped.add(new Left(t, "Adesk'da kiritilgan")); continue; }
             Long original = managed ? fix.getAdCat() : t.categoryId();
             Group g = isDividend(t.categoryName()) || owner.contains(original) ? Group.NONE : groups.getOrDefault(t.contractorId(), Group.NONE);
+            LocalDate was = managed ? was(fix) : shifted(t) ? t.accrual() : null;
+            if (shifted(t)) {
+                if (managed && !(ERROR.equals(fix.getStatus()) && was != null)) {   // odam qarori ustun
+                    if (Boolean.TRUE.equals(t.commitment())) skipped.add(new Left(t, "bot tuzatgandan keyin Adesk'da boshqa sanaga hisoblangan"));
+                    continue;
+                }
+                if (!managed && (g != Group.SERVICE || ml == null || FROM_AD.equals(ml.getOrigin()))) {
+                    shifted.add(new Left(t, "boshqa sanaga hisoblangan, balansga ta'siri yo'q"));
+                    continue;
+                }
+            }
+            if (ml == null || FROM_AD.equals(ml.getOrigin())) { skipped.add(new Left(t, "Adesk'da kiritilgan")); continue; }
             if (g == Group.SERVICE && !managed && ml.getAdCat() != null && !ml.getAdCat().equals(t.categoryId())) {
                 skipped.add(new Left(t, "statyasi Adesk'da qo'lda o'zgartirilgan"));
                 continue;
@@ -94,7 +105,7 @@ public class AdeskPayFixService {
             boolean flag = g != Group.NONE;
             // javobi yo'qolgan, lekin aslida o'tgan yozuv (ERROR) — bir marta takrorlanib OK bo'ladi
             if (state(cat, flag).equals(state(t.categoryId(), t.commitment())) && !(managed && ERROR.equals(fix.getStatus()))) continue;
-            out.add(new Change(t, ml, g, original, cat, flag));
+            out.add(new Change(t, ml, g, original, cat, flag, was));
         }
         return new Scan(out, skipped, shifted);
     }
@@ -118,7 +129,7 @@ public class AdeskPayFixService {
 
     /** Yozadi va qayta o'qib tekshiradi: Adesk «ok» deb javob berib, belgini o'zgartirmagan bo'lishi mumkin. {tuzatildi, xato}. */
     int[] fix(AdeskRun r, LocalDate from, LocalDate to, Map<Long, Group> groups) {
-        List<Change> list = scan(from, to, groups).changes();
+        List<Change> list = probe(scan(from, to, groups).changes());
         if (list.isEmpty()) return new int[2];
         int[] c = write(r, list);
         if (c[0] == 0) return c;
@@ -128,14 +139,22 @@ public class AdeskPayFixService {
             AdeskLink l = repo.findByKindAndMsKey(PAYFIX, x.money().getMsKey()).orElse(null);
             if (l == null || !OK.equals(l.getStatus()) || !state(x.category(), x.flag()).equals(l.getHash())) continue;   // yozilmagan
             AdTx t = now.get(x.tx().id());
-            if (t != null && state(t.categoryId(), t.commitment()).equals(l.getHash())) continue;
+            boolean date = t == null || x.accrual() == null || !shifted(t);
+            if (t != null && date && state(t.categoryId(), t.commitment()).equals(l.getHash())) continue;
             save(r, x, ERROR, t == null ? "yozilgach Adesk ro'yxatida ko'rinmadi" : t.commitment() == null ? "Adesk belgini bermadi — tekshirib bo'lmadi"
-                    : "Adesk o'zgarishni qabul qilmadi (statya yoki belgi eskicha)");
+                    : !date ? "Adesk начисление sanasini o'zgartirmadi" : "Adesk o'zgarishni qabul qilmadi (statya yoki belgi eskicha)");
             if (t != null) moneyCat(r, x.money(), t.categoryId());
             c[0]--; c[1]++;
             r.inc("pf.error");
         }
         return c;
+    }
+
+    /** Sanasi siljitilgan to'lovlar: birinchisi Adesk'da tasdiqlanmaguncha bir yurishda faqat bittasi (eng kichigi) yoziladi. */
+    private List<Change> probe(List<Change> all) {
+        for (AdeskLink l : repo.findByKind(PAYFIX)) if (l.ok() && was(l) != null) return all;
+        Change one = all.stream().filter(x -> shifted(x.tx())).min(Comparator.comparingLong((Change x) -> -x.tx().signedTiyin()).thenComparing(x -> x.tx().id())).orElse(null);
+        return one == null ? all : all.stream().filter(x -> x == one || !shifted(x.tx())).toList();
     }
 
     /* ==================== yozish ==================== */
@@ -155,7 +174,7 @@ public class AdeskPayFixService {
         // eski holat so'rovdan OLDIN saqlanadi: javob yo'qolsa ham ortga qaytarish mumkin, keyingi o'qishda haqiqiy holat aniqlanadi
         for (Change x : chunk) save(r, x, ERROR, "to'lov tuzatilmoqda edi — tugmani qayta bosing");
         try {
-            ad.updateTransactions(chunk.stream().map(x -> node(x.tx(), x.category(), x.flag())).toList());
+            ad.updateTransactions(chunk.stream().map(x -> node(x.tx(), x.category(), x.flag(), x.accrual() != null ? x.tx().date() : null)).toList());
             for (Change x : chunk) { save(r, x, OK, null); moneyCat(r, x.money(), x.category()); c[0]++; r.inc("pf.updated"); }
         } catch (AdeskException e) {
             if (e.fatal) throw e;
@@ -204,7 +223,7 @@ public class AdeskPayFixService {
         if (!Objects.equals(was.projectId(), now.projectId())) return "proyekt o'zgarib qoldi";
         if (!Objects.equals(was.description(), now.description())) return "izoh o'zgarib qoldi";
         if (!Objects.equals(was.importedId(), now.importedId())) return "import belgisi o'zgarib qoldi";
-        if (!Objects.equals(was.accrual(), now.accrual())) return "начисление sanasi o'zgarib qoldi";
+        if (x.accrual() != null ? shifted(now) : !Objects.equals(was.accrual(), now.accrual())) return "начисление sanasi o'zgarib qoldi";
         if (!Objects.equals(x.category(), now.categoryId())) return "statya kutilgandek emas";
         if (now.commitment() == null) return "Adesk javobida belgi yo'q, tekshirib bo'lmadi";
         if (now.commitment() != x.flag()) return "belgi kutilgandek emas";
@@ -241,7 +260,7 @@ public class AdeskPayFixService {
 
     private boolean revert(AdeskRun r, AdTx t, Long category, AdeskLink fix, AdeskLink money) {
         try {
-            ad.updateTransactions(List.of(node(t, category, true)));
+            ad.updateTransactions(List.of(node(t, category, true, fix == null ? null : was(fix))));
             moneyCat(r, money, category);
             if (fix != null) close(fix);
             return true;
@@ -265,6 +284,11 @@ public class AdeskPayFixService {
         return found.get(0).id();
     }
 
+    private static boolean shifted(AdTx t) { return t.accrual() != null && !t.accrual().equals(t.date()); }
+
+    /** PAYFIX'da saqlangan eski начисление sanasi. */
+    private static LocalDate was(AdeskLink fix) { return fix.getMsCat() == null ? null : LocalDate.parse(fix.getMsCat()); }
+
     private static boolean isDividend(String category) { return category != null && category.toLowerCase().contains("дивиденд"); }
 
     private static String state(Long category, Boolean flag) { return category + "|" + (flag == null ? "?" : flag ? "1" : "0"); }
@@ -280,7 +304,7 @@ public class AdeskPayFixService {
     }
 
     /** Izoh va proyekt yuborilmaydi (yuborilmagan maydon Adesk'da saqlanadi — updNode'dagi kabi); qolgani o'qilgan qiymatida. */
-    private static ObjectNode node(AdTx t, Long category, boolean flag) {
+    private static ObjectNode node(AdTx t, Long category, boolean flag, LocalDate accrual) {
         ObjectNode n = JsonNodeFactory.instance.objectNode();
         n.put("id", t.id());
         n.put("type", "outcome");
@@ -290,6 +314,7 @@ public class AdeskPayFixService {
         n.put("categoryId", category);
         n.put("contractorId", t.contractorId());
         n.put("isCommitment", flag);
+        if (accrual != null) n.put("relatedDate", accrual.toString());
         return n;
     }
 
@@ -310,6 +335,7 @@ public class AdeskPayFixService {
         AdeskLink l = repo.findByKindAndMsKey(PAYFIX, x.money().getMsKey()).orElseGet(() -> AdeskLink.builder().kind(PAYFIX).msKey(x.money().getMsKey()).build());
         l.setAdeskId(x.tx().id());
         l.setAdCat(x.original());
+        l.setMsCat(x.accrual() == null ? null : x.accrual().toString());
         l.setHash(state(x.category(), x.flag()));
         l.setMsType(x.money().getMsType());
         l.setName(x.money().getName()); l.setDocDate(x.tx().date()); l.setSumTiyin(-x.tx().signedTiyin());

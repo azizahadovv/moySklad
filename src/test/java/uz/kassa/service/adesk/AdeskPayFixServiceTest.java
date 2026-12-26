@@ -60,7 +60,7 @@ class AdeskPayFixServiceTest {
     void update(ObjectNode n) {
         sent.add(n);
         AdTx t = adesk.get(n.path("id").asLong());
-        put(t, n.path("categoryId").asLong(), n.path("isCommitment").asBoolean(), t.accrual());
+        put(t, n.path("categoryId").asLong(), n.path("isCommitment").asBoolean(), n.has("relatedDate") ? LocalDate.parse(n.path("relatedDate").asText()) : t.accrual());
     }
 
     void put(AdTx t, long cat, Boolean flag, LocalDate accrual) {
@@ -103,6 +103,53 @@ class AdeskPayFixServiceTest {
         assertEquals(SETTLE, money.get("m1").getAdCat());   // «Adesk'da qo'lda o'zgartirilgan» deb sanalmaydi
         sent.forEach(n -> { assertFalse(n.has("description")); assertFalse(n.has("projectId")); });
         assertArrayEquals(new int[]{2, 1, 0}, svc.counts());
+    }
+
+    /** Kontragentga oylik boshqa sanaga hisoblangan: sana to'lov kuniga qaytadi, qarz yopiladi; avval bittasi sinaladi. */
+    @Test
+    void shiftedPaymentToCounterpartyIsSettledAfterOneProbe() {
+        LocalDate was = OCT.minusDays(12);
+        pay(1, OCT, 900_000, 1, WAGE, was);
+        pay(2, OCT, 300_000, 1, WAGE, was);
+        pay(3, OCT, 100_000, 3, WAGE, was);   // xodim — tegilmaydi
+        pay(4, OCT, 100_000, 1, DIV, was);    // dividend — tegilmaydi
+        assertEquals(2, scan().changes().size());
+        assertArrayEquals(new int[]{1, 0}, apply());
+        assertState(2, SETTLE, true);
+        assertEquals(OCT, adesk.get(2L).accrual());
+        assertState(1, WAGE, true);
+        assertArrayEquals(new int[]{1, 0}, apply());
+        assertState(1, SETTLE, true);
+        assertTrue(scan().changes().isEmpty());
+        assertEquals(List.of(3L, 4L), scan().shifted().stream().map(x -> x.tx().id()).toList());
+        assertArrayEquals(new int[]{2, 0, 0}, svc.removeAll(run()));
+        for (long id = 1; id <= 2; id++) { assertState(id, WAGE, true); assertEquals(was, adesk.get(id).accrual()); }
+    }
+
+    /** Adesk statyani oldi-yu, sanani qoldirdi: xato ko'rinadi, qolganlariga o'tilmaydi, ortga qaytadi. */
+    @Test
+    void ignoredAccrualDateStopsTheRest() {
+        LocalDate was = OCT.minusDays(12);
+        pay(1, OCT, 900_000, 1, WAGE, was);
+        pay(2, OCT, 300_000, 1, WAGE, was);
+        doAnswer(i -> { i.<List<ObjectNode>>getArgument(0).forEach(n -> { n.remove("relatedDate"); update(n); }); return null; }).when(ad).updateTransactions(any());
+        assertArrayEquals(new int[]{0, 1}, apply());
+        assertArrayEquals(new int[]{0, 1}, apply());
+        assertState(1, WAGE, true);
+        assertEquals(1, svc.counts()[2]);
+        svc.removeAll(run());
+        assertState(2, WAGE, true);
+        assertEquals(was, adesk.get(2L).accrual());
+    }
+
+    /** Bot tuzatgandan keyin odam sanani yana siljitsa — odam qarori ustun. */
+    @Test
+    void accrualShiftedAgainByHandIsLeft() {
+        pay(1, OCT, 500_000, 1, WAGE, OCT.minusDays(12));
+        apply();
+        put(adesk.get(1L), SETTLE, true, OCT.minusDays(5));
+        assertTrue(scan().changes().isEmpty());
+        assertEquals(1, scan().skipped().size());
     }
 
     @Test
