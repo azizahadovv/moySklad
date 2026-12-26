@@ -69,7 +69,7 @@ class AdeskStockDocServiceTest {
         enter.add(doc("enter", "E1", LocalDate.of(2026, 10, 7), 2 * SUM, pos("a", 2, SUM)));
         assertEquals(new AdeskStockDocService.Outcome(3, 0, 0, 0, 0), svc.apply(run()));
         assertEquals(Map.of("date", "2026-10-05", "legal_entity", "5", "project", "77", "products",
-                "[{\"product_id\":50,\"price\":\"1500000.00\",\"quantity\":\"2\"},{\"product_id\":51,\"price\":\"1000000.00\",\"quantity\":\"1\"}]"), expenses.get(0));
+                "[{\"product_id\":50,\"price\":\"0\",\"quantity\":\"2\"},{\"product_id\":51,\"price\":\"0\",\"quantity\":\"1\"}]"), expenses.get(0), "narx yuborilsa Adesk uni Выручка'ga ham yozadi");
         Map<String, String> back = commits.get(0), in = commits.get(1);
         assertEquals("out", back.get("type"));
         assertEquals("2026-08-31", back.get("date"));
@@ -130,6 +130,19 @@ class AdeskStockDocServiceTest {
         enter.add(doc("enter", "E11", LocalDate.of(2026, 11, 7), SUM, pos("a", 1, SUM)));
         assertEquals(List.of("L10", "E11"), svc.trial(run()).stream().map(AdeskStockDocService.Trial::number).toList());
         assertEquals(Set.of("loss:L10", "back:E11", "enter:E11"), links.keySet());
+    }
+
+    /** Eski kod narx bilan yozgan sinov yozuvi keyingi sinovda joyida to'g'rilanadi, nusxa yaratilmaydi. */
+    @Test
+    void trialFixesEarlierTrialRecordFirst() {
+        loss.add(doc("loss", "L1", LocalDate.of(2026, 11, 5), SUM, pos("a", 1, SUM)));
+        loss.add(doc("loss", "L2", LocalDate.of(2026, 11, 6), 2 * SUM, pos("a", 1, 2 * SUM)));
+        loss.add(doc("loss", "L3", LocalDate.of(2026, 11, 7), 3 * SUM, pos("a", 1, 3 * SUM)));
+        links.put("loss:L1", AdeskLink.builder().kind(AdeskLink.STOCK).msKey("loss:L1").adeskId(400L).hash("eski").status(AdeskLink.OK).build());
+        assertEquals(List.of("L2"), svc.trial(run()).stream().map(AdeskStockDocService.Trial::number).toList());
+        verify(ad).updateExpense(eq(400L), argThat(p -> p.get("products").contains("\"price\":\"0\"")));
+        assertEquals(1, expenses.size());
+        assertFalse(links.containsKey("loss:L3"));
     }
 
     @Test

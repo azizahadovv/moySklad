@@ -299,6 +299,7 @@ public class AdeskClient {
 
     /**
      * «Списать в себестоимость» (warehouse/expenses): date, legal_entity, project, products (JSON: product_id, price, quantity).
+     * price: xizmatda — xarajat summasi; tovarda — sotuv narxi (Выручка'ga tushadi), shuning uchun tovarga 0 yuboriladi, tannarx partiyadan olinadi.
      * Izoh va kontragent maydoni yo'q — nusxani keyin topib bo'lmaydi, shuning uchun yaratish qayta yuborilmaydi.
      */
     public long createExpense(Map<String, String> params) {

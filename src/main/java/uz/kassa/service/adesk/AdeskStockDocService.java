@@ -87,16 +87,19 @@ public class AdeskStockDocService {
 
     /* ==================== yozish ==================== */
 
-    /** 🧪 Har turdan bitta — yopilgan oydagi eng kichik hujjat. */
+    /** 🧪 Har turdan bitta — yopilgan oydagi eng kichik hujjat. Avvalgi sinov yozuvlari eskirgan bo'lsa, oldin o'shalar joyida to'g'rilanadi. */
     public List<Trial> trial(AdeskRun r) {
         writable();
         prepare(r);
         LocalDate month = cfg.today().withDayOfMonth(1);
         YearMonth first = YearMonth.from(cfg.start());   // birinchi oy farqi boshlang'ich kapitalga singadi — sinovga yaramaydi
         Map<String, AdeskLink> L = sync.links(r, STOCK);
+        List<MsGoodsDoc> losses = docs("loss"), enters = docs("enter");
+        List<Want> old = wants(losses, enters).stream().filter(w -> AdeskSyncService.linked(L.get(w.key()))).toList();
+        if (write(r, old, true)[2] > 0) throw new IllegalStateException("avvalgi sinov yozuvi to'g'rilanmadi — sababi 📒 Adesk → ⚠️ Xatolar'da");
         List<Trial> out = new ArrayList<>();
         for (String prefix : List.of(LOSS, ENTER)) {
-            MsGoodsDoc d = docs(prefix.equals(LOSS) ? "loss" : "enter").stream()
+            MsGoodsDoc d = (prefix.equals(LOSS) ? losses : enters).stream()
                     .filter(x -> !AdeskSyncService.linked(L.get(prefix + x.id())) && x.sumTiyin() >= TRIAL_MIN && x.date().isBefore(month) && YearMonth.from(x.date()).isAfter(first))
                     .min(Comparator.comparingLong(MsGoodsDoc::sumTiyin).thenComparing(MsGoodsDoc::id)).orElse(null);
             if (d == null) continue;
@@ -215,7 +218,8 @@ public class AdeskStockDocService {
     private Map<String, String> lossParams(AdeskRun r, MsGoodsDoc d) {
         if (r.projectId == null) throw new IllegalStateException("Adesk proyekti topilmadi");
         ArrayNode arr = JsonNodeFactory.instance.arrayNode();
-        lines(r, d).forEach((id, a) -> arr.addObject().put("product_id", id).put("price", AdeskSyncService.priceText(a[1], a[0])).put("quantity", AdeskSyncService.qty(a[0])));
+        // narx 0: tovarda Adesk «price»ni sotuv narxi deb Выручка'ga yozadi (jonli sinov 26.12), tannarxni esa kelgan partiyadan o'zi oladi
+        lines(r, d).forEach((id, a) -> arr.addObject().put("product_id", id).put("price", "0").put("quantity", AdeskSyncService.qty(a[0])));
         if (arr.isEmpty()) throw new IllegalStateException("hujjatda tovar qatori yo'q");
         Map<String, String> p = new LinkedHashMap<>();
         p.put("date", d.date().toString());
