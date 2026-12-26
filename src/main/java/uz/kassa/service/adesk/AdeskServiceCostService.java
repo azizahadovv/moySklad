@@ -138,12 +138,16 @@ public class AdeskServiceCostService {
 
     /**
      * Oluvchi guruhi: MoySklad kontragenti — to'lov qarz harakati bo'lib qoladi (MoySklad «Взаиморасчеты» dagidek);
-     * ro'yxatda yo'q (xodim, o'z firmamiz) — belgi olinadi: MoySklad ham ularni kontragentlar qarziga qo'shmaydi.
+     * NONE (xodim, o'z firmamiz; ro'yxatda yo'q ham shunday) — belgi olinadi: MoySklad ham ularni kontragentlar qarziga qo'shmaydi.
      */
     private Map<Long, Group> groups() {
         Map<Long, Group> out = new HashMap<>();
         for (AdeskLink l : repo.findByKind(CONTRACTOR)) if (AdeskSyncService.linked(l)) out.put(l.getAdeskId(), Group.SERVICE);
-        for (String kind : List.of(EMPLOYEE, ORGC)) for (AdeskLink l : repo.findByKind(kind)) if (AdeskSyncService.linked(l)) out.remove(l.getAdeskId());
+        Set<Long> suppliers = Set.copyOf(out.keySet());
+        for (String kind : List.of(EMPLOYEE, ORGC)) for (AdeskLink l : repo.findByKind(kind)) if (AdeskSyncService.linked(l)) {
+            if (suppliers.contains(l.getAdeskId())) out.remove(l.getAdeskId());   // Adesk'da kontragent bilan birlashgan — «Закупка»si haqiqiy bo'lishi mumkin
+            else out.put(l.getAdeskId(), Group.NONE);
+        }
         return out;
     }
 

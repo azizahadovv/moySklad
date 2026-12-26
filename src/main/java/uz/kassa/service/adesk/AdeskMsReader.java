@@ -285,6 +285,14 @@ public class AdeskMsReader {
         return out;
     }
 
+    /** Sana boshidagi qoldiq soni, manfiylari bilan (tovar id → son) — ➖ minuslar hisobi uchun. */
+    public Map<String, Double> stockQty(LocalDate date) {
+        Map<String, Double> out = new HashMap<>();
+        for (JsonNode r : ms.listAll("report/stock/all?limit=1000&filter=" + enc("moment=" + ms.filterTime(date.atStartOfDay())), 200))
+            if ("product".equals(r.path("meta").path("type").asText(""))) out.put(ms.idOf(r), r.path("stock").asDouble(0));
+        return out;
+    }
+
     /* ==================== hujjatlar ==================== */
 
     /**

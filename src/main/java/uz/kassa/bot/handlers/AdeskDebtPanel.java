@@ -89,6 +89,20 @@ public class AdeskDebtPanel {
                         + "Oldingi oylar foydasi ham o'zgaradi.\n\nYozilsinmi?", inline(List.of(irow(btn("✅ Ha, yozilsin", "a:addb:sty"), btn("❌ Yo'q", STOCK)))));
             }
             case "sty" -> { if (stockTried(chatId)) stockApply(u, chatId); }
+            case "stm" -> minusPlan(chatId);
+            case "stmy" -> {
+                if (!cfg.stockDocs()) { sender.send(chatId, "❗️ Avval «✅ Hammasi» ni bajaring.", stockBack()); return; }
+                cfg.setStockMinus(true);
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "minuslar=1");
+                stockApply(u, chatId);
+            }
+            case "stmo" -> sender.edit(chatId, msgId, "➖ <b>Minus tuzatishni o'chirish</b>\n\nMinusni yopgan tovarlar Adesk omboriga qaytadi va ortiqcha bo'lib turadi.\n\nO'chirilsinmi?",
+                    inline(List.of(irow(btn("✅ Ha, o'chirilsin", "a:addb:stmx"), btn("❌ Yo'q", STOCK)))));
+            case "stmx" -> {
+                cfg.setStockMinus(false);
+                audit.log(u.getId(), "ADESK_OMBOR", "settings", null, "minuslar=0");
+                if (cfg.stockDocs()) stockApply(u, chatId); else stockScreen(chatId, msgId);
+            }
             case "std" -> sender.edit(chatId, msgId, "🗑 <b>Ombor hujjatlarini Adesk'dan olib tashlash</b>\n\nBot yozgan <b>" + stock.counts()[0] + "</b> ta списание va <b>" + stock.counts()[1]
                     + "</b> ta оприходование o'chiriladi, avtomatik o'tkazish ham o'chadi. Boshqa yozuvlarga tegilmaydi.\n\nO'chirilsinmi?",
                     inline(List.of(irow(btn("✅ Ha, o'chirilsin", "a:addb:stx"), btn("❌ Yo'q", STOCK)))));
@@ -104,7 +118,7 @@ public class AdeskDebtPanel {
             case "sca" -> {
                 if (!tried(chatId)) return;
                 sender.edit(chatId, msgId, "🧰 <b>Hammasini Adesk'ka yozish</b>\n\n" + cfg.start().format(DF) + " dan beri:\n• olingan xizmatlar o'z sanasida xarajatga yoziladi\n"
-                        + "• kontragentlarga to'lovlar «hisob-kitob» statyasiga o'tadi, qarzi MoySklad'dagidek qoladi\n• xodimlar, o'z firmalarimiz va dividend to'lovidan «в обязательствах» belgisi olinadi: ular debitorda turmaydi\n\n"
+                        + "• kontragentlarga to'lovlar «hisob-kitob» statyasiga o'tadi, qarzi MoySklad'dagidek qoladi\n• xodimlar, o'z firmalarimiz va dividend to'lovidan «в обязательствах» belgisi olinadi: ular debitorda turmaydi\n• ularga «Закупка товаров» bilan berilgan pul «Прочие расходы»ga o'tadi, foyda shuncha kamayadi\n\n"
                         + "Keyingilari har sinxronda o'zi tuzatiladi. Oldingi oylar foydasi ham o'zgaradi.\n\nYozilsinmi?",
                         inline(List.of(irow(btn("✅ Ha, yozilsin", "a:addb:scy"), btn("❌ Yo'q", COST)))));
             }
@@ -258,11 +272,11 @@ public class AdeskDebtPanel {
     private void stockScreen(long chatId, int msgId) {
         int[] c = stock.counts();
         String s = "📦 <b>Ombor hujjatlari</b>\n\nMoySklad'dagi списание va оприходование Adesk'ka o'tkaziladi, ombor ikkalasida bir xil o'zgaradi.\n" + RULE
-                + "\nHolat: " + (cfg.stockDocs() ? "🟢 yoqiq" : "⚪ o'chiq") + "\nAdesk'da списание: <b>" + c[0] + "</b> ta\nAdesk'da оприходование: <b>" + c[1] + "</b> ta"
+                + "\nHolat: " + (cfg.stockDocs() ? "🟢 yoqiq" : "⚪ o'chiq") + "\nAdesk'da списание: <b>" + c[0] + "</b> ta\nAdesk'da оприходование: <b>" + c[1] + "</b> ta\nMinuslarni tuzatish: " + (cfg.stockMinus() ? "🟢 yoqiq" : "⚪ o'chiq")
                 + (c[2] > 0 ? "\n⚠️ Xato: <b>" + c[2] + "</b> ta" : "") + "\n\nAmalni tanlang:";
         List<List<InlineKeyboardButton>> kb = new ArrayList<>();
         kb.add(irow(btn("🧮 Hisoblash", "a:addb:stp"), btn("🧪 Sinov", "a:addb:st1")));
-        kb.add(irow(btn("✅ Hammasi", "a:addb:sta")));
+        kb.add(irow(btn("✅ Hammasi", "a:addb:sta"), btn("➖ Minuslar", "a:addb:stm")));
         if (c[0] + c[1] + c[2] > 0) kb.add(irow(btn("🗑 Adesk'dan o'chirish", "a:addb:std")));
         kb.add(irow(btn("⬅️ Orqaga", BACK)));
         if (msgId > 0) sender.edit(chatId, msgId, s, inline(kb)); else sender.send(chatId, s, inline(kb));
@@ -276,6 +290,29 @@ public class AdeskDebtPanel {
                     .append("</b> · оприходование <b>").append(sum(v[1])).append("</b> so'm"));
             sender.send(chatId, t.append("\n").append(RULE).append("\nСписание: <b>").append(p.losses()).append("</b> ta · оприходование: <b>").append(p.enters())
                     .append("</b> ta\nAdesk'da yozilgani: <b>").append(p.written()).append("</b> ta\n\nHech narsa o'zgartirilmadi.").toString(), stockBack());
+        });
+    }
+
+    private void minusPlan(long chatId) {
+        job(chatId, "minuslarni hisoblash", r -> {
+            var p = stock.minusPlan(r);
+            boolean on = cfg.stockMinus();
+            StringBuilder t = new StringBuilder("➖ <b>Minusni yopgan kirimlar</b>\n\nMoySklad'da qoldiq minusda bo'lsa, yangi kirim avval minusni yopadi. Adesk esa kirimni to'liq qo'shadi va tovar ortiqcha ko'rinadi.\n")
+                    .append(RULE).append("\nОприходование: <b>").append(p.enters()).append("</b> ta · <b>").append(sum(p.enterTiyin())).append("</b> so'm\n");
+            if (p.supplies() > 0) t.append("Приёмка: <b>").append(p.supplies()).append("</b> ta · <b>").append(sum(p.supplyTiyin())).append("</b> so'm\n");
+            t.append("Tovarlar: <b>").append(p.products()).append("</b> ta\n");
+            for (var i : p.items()) t.append("\n• ").append(esc(i.name())).append(" · ").append(i.qty()).append(" dona · <b>").append(sum(i.tiyin())).append("</b> so'm");
+            if (p.skipped() > 0) t.append("\n\n⚠️ Hisobi MoySklad qoldig'iga to'g'ri kelmagan, tegilmaydi: <b>").append(p.skipped()).append("</b> ta tovar");
+            if (on) {
+                sender.send(chatId, t.append("\n\n🟢 Tuzatish yoqiq, har to'liq sinxronda o'zi yangilanadi.").toString(),
+                        inline(List.of(irow(btn("⚪ O'chirish", "a:addb:stmo")), irow(btn("⬅️ Orqaga", STOCK)))));
+                return;
+            }
+            if (p.products() == 0) { sender.send(chatId, t.append("\n\n✅ Tuzatadigan minus yo'q.").toString(), stockBack()); return; }
+            t.append("\n\nTuzatilsa:\n• оприходование'dagi shu donalar Adesk omboriga qo'shilmaydi, foyda o'zgarmaydi\n");
+            if (p.supplies() > 0) t.append("• приёмка'dagisi tannarxga yoziladi, foyda shu summaga kamayadi\n");
+            t.append("• Adesk → Баланс farqi vaqtincha o'zgaradi: keyin «Собрать заново» bir marta bosiladi\n\nTuzatilsinmi?");
+            sender.send(chatId, t.toString(), inline(List.of(irow(btn("✅ Ha, tuzatilsin", "a:addb:stmy"), btn("❌ Yo'q", STOCK)))));
         });
     }
 
@@ -368,6 +405,7 @@ public class AdeskDebtPanel {
                     .append(p.written()).append("</b> ta\n\n<b>To'lovlar</b>");
             var s = p.pays();
             t.append("\n• Belgisi olinadi: <b>").append(s.count(AdeskPayFixService.Group.NONE)).append("</b> ta · <b>").append(sum(s.sum(AdeskPayFixService.Group.NONE)))
+                    .append("</b> so'm\n   shundan «Закупка»dan «Прочие расходы»ga: <b>").append(s.purchases()[0]).append("</b> ta · <b>").append(sum(s.purchases()[1]))
                     .append("</b> so'm\n• «Hisob-kitob»ga o'tadi: <b>").append(s.count(AdeskPayFixService.Group.SERVICE)).append("</b> ta · <b>").append(sum(s.sum(AdeskPayFixService.Group.SERVICE)))
                     .append("</b> so'm\n   shundan MoySklad'da priyomkasi yo'q: <b>").append(sum(AdeskPayFixService.Scan.sum(p.noReceipt())))
                     .append("</b> so'm\n• Boshqa sabab bilan tegilmaydi: <b>").append(s.skipped().size()).append("</b> ta · <b>").append(sum(AdeskPayFixService.Scan.sum(s.skipped()))).append("</b> so'm");

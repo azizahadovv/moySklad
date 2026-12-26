@@ -139,4 +139,21 @@ class AdeskDebtPanelTest {
         verify(stock).apply(any());
         verify(cfg).setStockDocs(true);
     }
+
+    @Test
+    void minusFixIsConfirmedAndNeedsStockDocsOn() {
+        when(stock.minusPlan(any())).thenReturn(new uz.kassa.service.adesk.AdeskStockDocService.MinusPlan(1, 1_200_00L, 0, 0, 1, 0,
+                List.of(new uz.kassa.service.adesk.AdeskStockDocService.MinusItem("Monoblok", "12", 1_200_00L))));
+        p.callback(u, "stm", 10L, 5);
+        verify(cfg, never()).setStockMinus(anyBoolean());
+        p.callback(u, "stmy", 10L, 5);
+        verify(cfg, never()).setStockMinus(anyBoolean());
+        when(cfg.stockDocs()).thenReturn(true);
+        when(stock.apply(any())).thenReturn(new uz.kassa.service.adesk.AdeskStockDocService.Outcome(0, 1, 0, 0, 0));
+        p.callback(u, "stmy", 10L, 5);
+        verify(cfg).setStockMinus(true);
+        verify(stock).apply(any());
+        p.callback(u, "stmo", 10L, 5);
+        verify(cfg, never()).setStockMinus(false);
+    }
 }

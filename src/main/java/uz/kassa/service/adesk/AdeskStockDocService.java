@@ -25,14 +25,16 @@ import static uz.kassa.domain.AdeskLink.*;
  * Списание — «Списать в себестоимость»: ombor va foyda kamayadi (MoySklad ham xarajat deb sanaydi).
  * Оприходование — Adesk'da ta'minotchisiz kirim yo'q: tovarli «in» hujjatning o'z tashkilotiga yoziladi, qarzini davr boshidan bir kun oldingi
  * tovarsiz «out» yopadi (user: ortiqchasi boshlang'ich qarzga) — ombor oshadi, qarz va foyda o'zgarmaydi (MoySklad ham foydaga qo'shmaydi).
- * Bog'lanish: adesk_link kind=STOCK, kalit «loss:»/«enter:»/«back:» + MoySklad id. Standart o'chiq.
+ * ➖ Minuslar (adesk.stockMinus): MoySklad'da minusni yopgan donalar оприходование'dan chiqariladi; приёмка yopgan bo'lsa o'sha sanada tannarxga
+ * chiqariladi (sotilganda Adesk tannarxni 0 olgan) — hisob {@link AdeskStockMinus}.
+ * Bog'lanish: adesk_link kind=STOCK, kalit «loss:»/«enter:»/«back:»/«minus:» + MoySklad id. Standart o'chiq.
  */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class AdeskStockDocService {
 
-    static final String LOSS = "loss:", ENTER = "enter:", BACK = "back:";
+    static final String LOSS = "loss:", ENTER = "enter:", BACK = "back:", MINUS = "minus:";
     /** Sinov uchun eng kichik summa: 100 000 so'm. */
     private static final long TRIAL_MIN = 100_000_00L;
     private static final DateTimeFormatter RU = DateTimeFormatter.ofPattern("dd.MM.yyyy");
@@ -43,13 +45,27 @@ public class AdeskStockDocService {
     private final AdeskLinkRepo repo;
     private final AdeskSyncService sync;
 
-    /** Bitta Adesk yozuvi: kalit turi (LOSS/ENTER/BACK) + hujjat. */
+    /** Minus hisobi og'ir (hamma tovar hujjatlari): kunlik to'liq yurishda yoki оприходование o'zgarganda qayta hisoblanadi. */
+    private record Fix(List<MsGoodsDoc> enters, AdeskStockMinus.Cover cover, List<MsGoodsDoc> supplies) {}
+    private volatile Fix fix;
+
+    /** Adesk'da «Списать в себестоимость» yozuvi (majburiyat emas). */
+    static boolean expense(String key) { return key.startsWith(LOSS) || key.startsWith(MINUS); }
+
+    /** Bitta Adesk yozuvi: kalit turi (LOSS/ENTER/BACK/MINUS) + hujjat. */
     private record Want(String prefix, MsGoodsDoc doc, LocalDate date) { String key() { return prefix + doc.id(); } }
 
     /** Oy → {списание, оприходование} (tiyin). */
     public record Plan(SortedMap<YearMonth, long[]> months, int losses, int enters, int written) {}
 
     public record Outcome(int created, int updated, int removed, int failed, int left) {}
+
+    /** Minuslar: оприходование'dan chiqariladigan va приёмка bo'yicha tannarxga yoziladigan qism (tiyin); items — eng kattalari. */
+    public record MinusPlan(int enters, long enterTiyin, int supplies, long supplyTiyin, int products, int skipped, List<MinusItem> items) {}
+    public record MinusItem(String name, String qty, long tiyin) {}
+
+    /** Yozilishi kerak bo'lganlar; gone — ataylab olib tashlanadigan kalitlar (chala ro'yxat himoyasi ularni ushlamaydi). */
+    private record Wants(List<MsGoodsDoc> loss, List<MsGoodsDoc> enter, List<Want> all, Set<String> gone) {}
 
     public record Trial(boolean loss, String number, LocalDate date, long tiyin) {}
 
@@ -68,13 +84,81 @@ public class AdeskStockDocService {
         int[] c = new int[3];
         for (AdeskLink l : repo.findByKind(STOCK)) {
             if (ERROR.equals(l.getStatus())) c[2]++;
-            else if (AdeskSyncService.linked(l) && !l.getMsKey().startsWith(BACK)) c[l.getMsKey().startsWith(LOSS) ? 0 : 1]++;
+            else if (AdeskSyncService.linked(l) && !l.getMsKey().startsWith(BACK) && !l.getMsKey().startsWith(MINUS)) c[l.getMsKey().startsWith(LOSS) ? 0 : 1]++;
         }
         return c;
     }
 
-    private List<MsGoodsDoc> docs(String entity) {
-        return msr.goodsDocs(entity, cfg.start(), cfg.effectiveEnd(), null).stream().filter(d -> d.applicable() && d.sumTiyin() > 0).toList();
+    private List<MsGoodsDoc> docs(String entity) { return written(raw(entity)); }
+
+    private List<MsGoodsDoc> raw(String entity) { return msr.goodsDocs(entity, cfg.start(), cfg.effectiveEnd(), null); }
+
+    private static List<MsGoodsDoc> written(List<MsGoodsDoc> l) { return l.stream().filter(d -> d.applicable() && d.sumTiyin() > 0).toList(); }
+
+    /** Hech narsa yozmaydi. */
+    public MinusPlan minusPlan(AdeskRun r) {
+        List<MsGoodsDoc> raw = raw("enter");
+        Fix f = fix(raw, true);
+        Map<String, AdeskLink> names = sync.links(r, PRODUCT);
+        Map<String, double[]> by = new LinkedHashMap<>();
+        long enter = 0, supply = 0;
+        for (MsGoodsDoc d : written(raw)) {
+            Map<String, Double> cut = f.cover().enter().get(d.id());
+            if (cut == null) continue;
+            MsGoodsDoc x = AdeskStockMinus.only(d, cut);
+            enter += x.sumTiyin();
+            add(by, x);
+        }
+        for (MsGoodsDoc d : f.supplies()) { supply += d.sumTiyin(); add(by, d); }
+        List<MinusItem> items = by.entrySet().stream().sorted(Comparator.comparingDouble(e -> -e.getValue()[1])).limit(10).map(e -> {
+            AdeskLink l = names.get(e.getKey());
+            return new MinusItem(l == null || l.getName() == null ? "nomsiz tovar" : l.getName(), AdeskSyncService.qty(e.getValue()[0]), Math.round(e.getValue()[1]));
+        }).toList();
+        return new MinusPlan(f.cover().enter().size(), enter, f.supplies().size(), supply, by.size(), f.cover().skipped().size(), items);
+    }
+
+    private static void add(Map<String, double[]> by, MsGoodsDoc d) {
+        for (MsPos p : d.positions()) {
+            double[] a = by.computeIfAbsent(p.assortmentId(), k -> new double[2]);
+            a[0] += p.quantity();
+            a[1] += p.quantity() * p.priceTiyin();
+        }
+    }
+
+    private Fix fix(List<MsGoodsDoc> enters, boolean fresh) {
+        Fix f = fix;
+        if (!fresh && f != null && f.enters().equals(enters)) return f;
+        LocalDate end = cfg.effectiveEnd(), check = end.isBefore(cfg.today()) ? end.plusDays(1) : end;
+        Map<String, Double> opening = msr.stockQty(cfg.start()), actual = msr.stockQty(check);
+        List<MsGoodsDoc> all = new ArrayList<>(enters), supplies = List.of();
+        all.addAll(raw("loss"));
+        for (String e : AdeskMsReader.goodsEntities(cfg.retail()).keySet()) {
+            List<MsGoodsDoc> l = raw(e);
+            if ("supply".equals(e)) supplies = l;
+            all.addAll(l);
+        }
+        AdeskStockMinus.Cover c = AdeskStockMinus.compute(opening, all, check, actual);
+        List<MsGoodsDoc> cut = written(supplies).stream().filter(d -> c.supply().containsKey(d.id())).map(d -> AdeskStockMinus.only(d, c.supply().get(d.id()))).toList();
+        return fix = new Fix(List.copyOf(enters), c, cut);
+    }
+
+    private Wants all(AdeskRun r, boolean fresh) {
+        List<MsGoodsDoc> loss = docs("loss"), raw = raw("enter"), enter = written(raw), supplies = List.of();
+        Set<String> gone = new HashSet<>();
+        if (cfg.stockMinus()) {
+            Fix f = fix(raw, fresh);
+            List<MsGoodsDoc> kept = new ArrayList<>();
+            for (MsGoodsDoc d : enter) {
+                Map<String, Double> cut = f.cover().enter().get(d.id());
+                MsGoodsDoc x = cut == null ? d : AdeskStockMinus.without(d, cut);
+                if (x != null) kept.add(x); else { gone.add(ENTER + d.id()); gone.add(BACK + d.id()); }
+            }
+            enter = kept;
+            supplies = f.supplies();
+        } else for (String k : sync.links(r, STOCK).keySet()) if (k.startsWith(MINUS)) gone.add(k);
+        List<Want> all = wants(loss, enter);
+        for (MsGoodsDoc d : supplies) all.add(new Want(MINUS, d, d.date()));
+        return new Wants(loss, enter, all, gone);
     }
 
     private List<Want> wants(List<MsGoodsDoc> loss, List<MsGoodsDoc> enter) {
@@ -94,8 +178,9 @@ public class AdeskStockDocService {
         LocalDate month = cfg.today().withDayOfMonth(1);
         YearMonth first = YearMonth.from(cfg.start());   // birinchi oy farqi boshlang'ich kapitalga singadi — sinovga yaramaydi
         Map<String, AdeskLink> L = sync.links(r, STOCK);
-        List<MsGoodsDoc> losses = docs("loss"), enters = docs("enter");
-        List<Want> old = wants(losses, enters).stream().filter(w -> AdeskSyncService.linked(L.get(w.key()))).toList();
+        Wants w0 = all(r, true);
+        List<MsGoodsDoc> losses = w0.loss(), enters = w0.enter();
+        List<Want> old = w0.all().stream().filter(w -> AdeskSyncService.linked(L.get(w.key()))).toList();
         if (write(r, old, true)[2] > 0) throw new IllegalStateException("avvalgi sinov yozuvi to'g'rilanmadi — sababi 📒 Adesk → ⚠️ Xatolar'da");
         List<Trial> out = new ArrayList<>();
         for (String prefix : List.of(LOSS, ENTER)) {
@@ -113,10 +198,10 @@ public class AdeskStockDocService {
     public Outcome apply(AdeskRun r) {
         writable();
         prepare(r);
-        List<Want> want = wants(docs("loss"), docs("enter"));
-        int[] c = write(r, want, true);
-        int removed = r.stopped() ? 0 : dropMissing(r, want);
-        return new Outcome(c[0], c[1], removed, c[2], want.size() - c[3]);
+        Wants w = all(r, true);
+        int[] c = write(r, w.all(), true);
+        int removed = r.stopped() ? 0 : dropMissing(r, w);
+        return new Outcome(c[0], c[1], removed, c[2], w.all().size() - c[3]);
     }
 
     /** Har sinxronda (yoqilgan bo'lsa): yangi, o'zgargan va o'chirilganlari. */
@@ -124,10 +209,10 @@ public class AdeskStockDocService {
         if (!cfg.stockDocs() || r.stopped() || r.only != null) return;
         r.stage = "ombor hujjatlari";
         try {
-            List<Want> want = wants(docs("loss"), docs("enter"));
+            Wants w = all(r, r.full);
             if (r.projectId == null) r.projectId = sync.resolveProject(r);
-            write(r, want, false);
-            if (!r.stopped()) dropMissing(r, want);
+            write(r, w.all(), false);
+            if (!r.stopped()) dropMissing(r, w);
         } catch (MsAuthException e) {
             if (!e.forbidden()) throw e;
             r.note("MoySklad ruxsat bermadi (403): списание/оприходование o'tmadi");
@@ -178,7 +263,7 @@ public class AdeskStockDocService {
             if (r.stopped()) return c;
             r.progress = (++i) + "/" + want.size();
             AdeskLink l = L.get(w.key());
-            boolean had = AdeskSyncService.linked(l), loss = w.prefix().equals(LOSS);
+            boolean had = AdeskSyncService.linked(l), loss = expense(w.key());
             if (!manual && l != null && ERROR.equals(l.getStatus()) && l.getError() != null && l.getError().startsWith(AdeskServiceCostService.UNSURE)) { c[2]++; continue; }
             Long old = had ? l.getAdeskId() : null;
             boolean sent = false;
@@ -277,13 +362,14 @@ public class AdeskStockDocService {
     }
 
     /** MoySklad'da o'chgan yoki o'tkazilmagan. Ko'p bo'lsa (chala o'qilgan ro'yxat) — hech biri o'chirilmaydi. */
-    private int dropMissing(AdeskRun r, List<Want> want) {
+    private int dropMissing(AdeskRun r, Wants wants) {
         Set<String> keep = new HashSet<>();
-        want.forEach(w -> keep.add(w.key()));
+        wants.all().forEach(w -> keep.add(w.key()));
         List<AdeskLink> all = sync.links(r, STOCK).values().stream().filter(AdeskSyncService::linked).toList();
         List<AdeskLink> rm = all.stream().filter(l -> !keep.contains(l.getMsKey())).toList();
-        if (rm.size() > 5 && rm.size() * 5L > all.size()) {
-            r.note("Ombor hujjatlarini o'chirish to'xtatildi: " + rm.size() + " / " + all.size() + " ta — ro'yxat chala o'qilgan bo'lishi mumkin");
+        long lost = rm.stream().filter(l -> !wants.gone().contains(l.getMsKey())).count();
+        if (lost > 5 && lost * 5L > all.size()) {
+            r.note("Ombor hujjatlarini o'chirish to'xtatildi: " + lost + " / " + all.size() + " ta — ro'yxat chala o'qilgan bo'lishi mumkin");
             return 0;
         }
         int n = 0;
@@ -293,7 +379,7 @@ public class AdeskStockDocService {
 
     private boolean remove(AdeskLink l) {
         boolean ok;
-        if (l.getMsKey().startsWith(LOSS)) {
+        if (expense(l.getMsKey())) {
             try { ad.removeExpense(l.getAdeskId()); ok = true; }
             catch (AdeskException e) { if (e.fatal) throw e; ok = AdeskSyncService.notFound(e.getMessage()); }
         } else ok = dropCommit(l.getAdeskId());

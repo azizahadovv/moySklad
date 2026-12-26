@@ -23,7 +23,7 @@ import static org.mockito.Mockito.*;
 /** 🧰 To'lovlar: oluvchi guruhi bo'yicha belgi yoki statya; ortga qaytarish; qo'lda o'zgartirilganiga tegmaslik. Adesk — xotiradagi soxta. */
 class AdeskPayFixServiceTest {
 
-    static final long SETTLE = 90, WAGE = 20, DIV = 21, BUY = 22;
+    static final long SETTLE = 90, WAGE = 20, DIV = 21, BUY = 22, OTHER = 23;
     static final LocalDate OCT = LocalDate.of(2026, 10, 10);
 
     AdeskConfig cfg = mock(AdeskConfig.class);
@@ -35,13 +35,14 @@ class AdeskPayFixServiceTest {
     Map<String, AdeskLink> money = new HashMap<>(), fixes = new HashMap<>();
     Map<Long, Group> groups = Map.of(1L, Group.SERVICE);
     List<ObjectNode> sent = new ArrayList<>();
-    static final Map<Long, String> NAMES = Map.of(SETTLE, "Xizmat haqi hisob-kitobi *", WAGE, "Заработная плата", DIV, "Дивиденды", BUY, "Закупка товаров");
+    static final Map<Long, String> NAMES = Map.of(SETTLE, "Xizmat haqi hisob-kitobi *", WAGE, "Заработная плата", DIV, "Дивиденды", BUY, "Закупка товаров", OTHER, "Прочие расходы");
 
     @BeforeEach
     void setUp() {
         when(cfg.start()).thenReturn(LocalDate.of(2026, 9, 1));
         when(cfg.today()).thenReturn(LocalDate.of(2026, 12, 26));
-        when(ad.categories()).thenReturn(List.of(new AdCategory(SETTLE, "Xizmat haqi hisob-kitobi *", 2, false, false), new AdCategory(WAGE, "Заработная плата", 2, false, false)));
+        when(ad.categories()).thenReturn(List.of(new AdCategory(SETTLE, "Xizmat haqi hisob-kitobi *", 2, false, false), new AdCategory(WAGE, "Заработная плата", 2, false, false),
+                new AdCategory(BUY, "Закупка товаров", 2, false, false), new AdCategory(OTHER, "Прочие расходы", 2, false, false)));
         when(ad.transactions(any(), any())).thenAnswer(i -> adesk.values().stream()
                 .filter(t -> !t.date().isBefore(i.getArgument(0)) && !t.date().isAfter(i.getArgument(1))).toList());
         when(ad.transaction(anyLong())).thenAnswer(i -> Optional.ofNullable(adesk.get(i.<Long>getArgument(0))));
@@ -149,6 +150,45 @@ class AdeskPayFixServiceTest {
         apply();
         put(adesk.get(1L), SETTLE, true, OCT.minusDays(5));
         assertTrue(scan().changes().isEmpty());
+        assertEquals(1, scan().skipped().size());
+    }
+
+    /** O'z firma yoki xodimga «Закупка» — qarz emas: «Прочие расходы», belgisiz. Egasi MoySklad'da ta'minotchiga almashsa — asliga qaytadi. */
+    @Test
+    void purchasePaidToOwnFirmOrStaffBecomesExpense() {
+        Map<Long, Group> own = new HashMap<>(Map.of(1L, Group.SERVICE, 3L, Group.NONE));
+        groups = own;
+        pay(1, OCT, 500_000, 1, BUY, null);   // ta'minotchi
+        pay(3, OCT, 500_000, 3, BUY, null);   // xodim
+        pay(4, OCT, 500_000, 4, BUY, null);   // kimligi noma'lum
+        pay(5, OCT, 500_000, 3, BUY, null);
+        money.get("m5").setAdCat(WAGE);       // statyasini odam almashtirgan
+        assertArrayEquals(new long[]{1, 500_000_00L}, scan().purchases());
+        assertArrayEquals(new int[]{1, 0}, apply());
+        assertState(3, OTHER, false);
+        assertEquals(OTHER, money.get("m3").getAdCat());
+        for (long id : List.of(1L, 4L, 5L)) assertState(id, BUY, true);
+        assertTrue(scan().changes().isEmpty());
+        own.put(3L, Group.SERVICE);
+        assertArrayEquals(new int[]{1, 0}, apply());
+        assertState(3, BUY, true);
+        assertTrue(scan().changes().isEmpty());
+        own.put(3L, Group.NONE);
+        apply();
+        assertArrayEquals(new int[]{1, 0, 0}, svc.removeAll(run()));
+        assertState(3, BUY, true);
+        assertEquals(BUY, money.get("m3").getAdCat());
+    }
+
+    /** «Прочие расходы» topilmasa yoki ikkita bo'lsa — «Закупка»ga tegilmaydi, qolgan to'lovlar tuzatilaveradi. */
+    @Test
+    void purchaseWaitsWithoutSingleOtherExpenseCategory() {
+        groups = Map.of(1L, Group.SERVICE, 3L, Group.NONE);
+        when(ad.categories()).thenReturn(List.of(new AdCategory(SETTLE, "Xizmat haqi hisob-kitobi *", 2, false, false), new AdCategory(BUY, "Закупка товаров", 2, false, false)));
+        pay(1, OCT, 500_000, 1, WAGE, null);
+        pay(3, OCT, 500_000, 3, BUY, null);
+        assertArrayEquals(new int[]{1, 0}, apply());
+        assertState(3, BUY, true);
         assertEquals(1, scan().skipped().size());
     }
 

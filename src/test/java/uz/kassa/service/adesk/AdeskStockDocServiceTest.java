@@ -145,6 +145,92 @@ class AdeskStockDocServiceTest {
         assertFalse(links.containsKey("loss:L3"));
     }
 
+    static final LocalDate SEP12 = LocalDate.of(2026, 9, 12);
+
+    /** a: 01.09 da −12, 12.09 da +12 → qoldiq 0; b: +5, minussiz. */
+    void minusOpening() {
+        when(cfg.stockMinus()).thenReturn(true);
+        when(msr.stockQty(LocalDate.of(2026, 9, 1))).thenReturn(Map.of("a", -12.0));
+        when(msr.stockQty(LocalDate.of(2026, 12, 26))).thenReturn(Map.of("b", 5.0));
+        enter.add(doc("enter", "E1", SEP12, 17 * SUM, pos("a", 12, SUM), pos("b", 5, SUM)));
+    }
+
+    @Test
+    void enterThatOnlyClosesMinusDoesNotReachAdeskStock() {
+        minusOpening();
+        svc.apply(run());
+        assertEquals(2, commits.size());
+        for (var p : commits) assertEquals("5000000.00", p.get("amount"), "ikkala yozuv bir xil kamayadi — qarz nol qoladi");
+        Map<String, String> in = commits.get(1);
+        assertEquals("51", in.get("product-0-product_id"));
+        assertEquals("5", in.get("product-0-quantity"));
+        assertFalse(in.containsKey("product-1-product_id"));
+        assertTrue(expenses.isEmpty());
+        svc.afterSync(run());
+        assertEquals(2, commits.size(), "qayta yozilmaydi");
+    }
+
+    /** Avval to'liq yozilgan hujjat: yoqilganda almashadi, butunlay minusga ketgani o'chadi, o'chirilganda qaytadi. */
+    @Test
+    void switchingOnReplacesAndSwitchingOffRestores() {
+        minusOpening();
+        when(cfg.stockMinus()).thenReturn(false);
+        enter.set(0, doc("enter", "E1", SEP12, 12 * SUM, pos("a", 12, SUM)));
+        svc.apply(run());                                            // 500 — back, 501 — enter
+        when(cfg.stockMinus()).thenReturn(true);
+        when(msr.stockQty(LocalDate.of(2026, 12, 26))).thenReturn(Map.of());
+        assertEquals(2, svc.apply(run()).removed());
+        verify(ad).removeCommitment(500L);
+        verify(ad).removeCommitment(501L);
+        when(cfg.stockMinus()).thenReturn(false);
+        assertEquals(2, svc.apply(run()).created());
+        assertEquals("12", commits.get(3).get("product-0-quantity"));
+    }
+
+    @Test
+    void supplyThatClosesMinusGoesToCost() {
+        when(cfg.stockMinus()).thenReturn(true);
+        when(msr.stockQty(any())).thenReturn(Map.of("a", 1.0));
+        when(msr.goodsDocs(eq("demand"), any(), any(), any())).thenReturn(List.of(doc("demand", "D1", LocalDate.of(2026, 10, 1), 3 * SUM, pos("a", 3, SUM))));
+        when(msr.goodsDocs(eq("supply"), any(), any(), any())).thenReturn(List.of(doc("supply", "S1", LocalDate.of(2026, 10, 5), 3 * SUM, pos("a", 3, SUM))));
+        svc.apply(run());
+        assertEquals(1, expenses.size());
+        assertEquals("2026-10-05", expenses.get(0).get("date"));
+        assertEquals("[{\"product_id\":50,\"price\":\"0\",\"quantity\":\"2\"}]", expenses.get(0).get("products"));
+        assertTrue(links.containsKey("minus:S1"));
+        assertArrayEquals(new int[]{0, 0, 0}, svc.counts(), "списание/оприходование sonini buzmaydi");
+        when(cfg.stockMinus()).thenReturn(false);
+        svc.apply(run());
+        verify(ad).removeExpense(500L);
+    }
+
+    /** Og'ir o'qish faqat to'liq yurishda yoki оприходование o'zgarganda. */
+    @Test
+    void incrementalRunReusesMinusCalculation() {
+        minusOpening();
+        svc.apply(run());
+        clearInvocations(msr);
+        AdeskRun inc = new AdeskRun(false, LocalDateTime.now(), new AtomicBoolean());
+        inc.orgLe.put("o", 5L);
+        svc.afterSync(inc);
+        verify(msr, never()).stockQty(any());
+        enter.add(doc("enter", "E2", LocalDate.of(2026, 12, 1), SUM, pos("b", 1, SUM)));
+        svc.afterSync(inc);
+        verify(msr, times(2)).stockQty(any());
+    }
+
+    @Test
+    void minusPlanWritesNothing() {
+        minusOpening();
+        when(cfg.stockMinus()).thenReturn(false);
+        when(sync.links(any(), eq(AdeskLink.PRODUCT))).thenReturn(Map.of("a", AdeskLink.builder().msKey("a").name("Monoblok").build()));
+        var p = svc.minusPlan(run());
+        assertEquals(1, p.enters());
+        assertEquals(12 * SUM, p.enterTiyin());
+        assertEquals(List.of(new AdeskStockDocService.MinusItem("Monoblok", "12", 12 * SUM)), p.items());
+        verifyNoInteractions(ad);
+    }
+
     @Test
     void offMeansNothingIsReadOrWritten() {
         when(cfg.stockDocs()).thenReturn(false);

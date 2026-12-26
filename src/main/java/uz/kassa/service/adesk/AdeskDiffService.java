@@ -299,7 +299,7 @@ public class AdeskDiffService {
         for (AdeskLink l : repo.findByKind(COMMIT)) if (linked(l)) botCommits.add(l.getAdeskId());
         Set<Long> debts = new HashSet<>();   // 💳 boshlang'ich qarz / qarz korrektirovkasi — tovar hujjati emas
         for (AdeskLink l : repo.findByKind(DEBT)) if (linked(l)) debts.add(l.getAdeskId());
-        for (AdeskLink l : repo.findByKind(STOCK)) if (linked(l) && !l.getMsKey().startsWith(AdeskStockDocService.LOSS)) debts.add(l.getAdeskId());   // 📦 оприходование
+        for (AdeskLink l : repo.findByKind(STOCK)) if (linked(l) && !AdeskStockDocService.expense(l.getMsKey())) debts.add(l.getAdeskId());   // 📦 оприходование
         for (AdCommit c : ad.commitments(from, to))
             if (debts.contains(c.id())) continue;
             else if (c.shipment() || botCommits.contains(c.id())) ads.add(new Ad(c.id(), true, c.type() == 1 || AdeskSyncService.tiyin(c.amount()) < 0,   // manfiy otgruzka — qaytarish

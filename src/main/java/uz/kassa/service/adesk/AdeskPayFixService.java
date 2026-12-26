@@ -24,6 +24,8 @@ import static uz.kassa.domain.AdeskLink.*;
  *   qarzi MoySklad'dagidek (01.09 gacha bo'lgan eski qarz to'lovi ham shu yo'l bilan yopiladi; xarajat priyomkadan keladi).
  * Boshqa sanaga hisoblangan SERVICE to'lovi (user 2026-12-26): sana to'lov kuniga qaytariladi, aks holda Adesk qarzni o'zi yopadi va
  *   priyomkadagi oylik to'lanmagandek qoladi. Boshqa guruhda bunday to'lovga, Adesk'da kiritilgan yoki statyasi qo'lda o'zgartirilganiga tegilmaydi.
+ * O'z firma yoki xodimga «Закупка товаров» (user 2026-12-26): MoySklad'da qarz emas — statya «Прочие расходы», belgi olinadi
+ *   (faqat belgisi olinsa balans buzilardi); egasi MoySklad'da ta'minotchiga almashsa asliga qaytadi.
  * Avvalgi holat adesk_link kind=PAYFIX da: kalit — MoySklad hujjati, adCat — eski statya, msCat — eski начисление sanasi, hash — bot yozgan «statya|belgi».
  */
 @Service
@@ -34,6 +36,8 @@ public class AdeskPayFixService {
 
     /** Hisob-kitob statyasi nomi (boshlanishi bo'yicha qidiriladi). */
     static final String SETTLE_NAME = "Xizmat haqi hisob-kitobi";
+    /** O'z firma va xodimga «Закупка» shu statyaga o'tadi. */
+    static final String OTHER_NAME = "Прочие расходы";
     private static final int BATCH = 50;
     private static final long TRIAL_MIN = 100_000_00L;
 
@@ -52,6 +56,12 @@ public class AdeskPayFixService {
     public record Scan(List<Change> changes, List<Left> skipped, List<Left> shifted) {
         public int count(Group g) { return (int) changes.stream().filter(c -> c.group() == g).count(); }
         public long sum(Group g) { return changes.stream().filter(c -> c.group() == g).mapToLong(c -> -c.tx().signedTiyin()).sum(); }
+        /** NONE ichidan: o'z firma yoki xodimga «Закупка» — «Прочие расходы»ga o'tadiganlar {soni, summasi}. */
+        public long[] purchases() {
+            long[] n = new long[2];
+            for (Change c : changes) if (c.group() == Group.NONE && !c.original().equals(c.category())) { n[0]++; n[1] -= c.tx().signedTiyin(); }
+            return n;
+        }
         public static long sum(List<Left> l) { return l.stream().mapToLong(x -> -x.tx().signedTiyin()).sum(); }
     }
 
@@ -66,21 +76,25 @@ public class AdeskPayFixService {
         for (AdeskLink l : repo.findByKind(PAYFIX)) if (AdeskSyncService.linked(l)) fixes.put(l.getMsKey(), l);
         List<AdCategory> cats = ad.categories();
         Long settle = settle(cats);
-        Set<Long> owner = new HashSet<>();
-        for (AdCategory c : cats) if (c.ownerTransfer()) owner.add(c.id());
+        Long other = other(cats);
+        Set<Long> owner = new HashSet<>(), goods = new HashSet<>();
+        for (AdCategory c : cats) { if (c.ownerTransfer()) owner.add(c.id()); if (isPurchase(c.name())) goods.add(c.id()); }
         List<Change> out = new ArrayList<>();
         List<Left> skipped = new ArrayList<>(), shifted = new ArrayList<>();
         for (AdTx t : ad.transactions(from, to)) {
             if (t.income() || t.transfer() || t.planned() || t.contractorId() == null || t.categoryId() == null) continue;
             AdeskLink ml = money.get(t.id());
             AdeskLink fix = ml == null ? null : fixes.get(ml.getMsKey());
-            boolean managed = fix != null && fix.getAdeskId().equals(t.id()) && ours(fix, t, settle);
+            boolean managed = fix != null && fix.getAdeskId().equals(t.id()) && ours(fix, t, settle, other);
+            // guruhi aniq NONE (xodim yoki o'z firma) — ro'yxatda yo'q kontragentning «Закупка»siga tegilmaydi
+            boolean own = groups.get(t.contractorId()) == Group.NONE;
+            boolean purchase = goods.contains(managed ? fix.getAdCat() : t.categoryId());
             if (!managed && fix != null && fix.getAdeskId().equals(t.id()) && OK.equals(fix.getStatus())) {
                 skipped.add(new Left(t, "bot tuzatgandan keyin Adesk'da qo'lda o'zgartirilgan"));   // odam qarori ustun
                 continue;
             }
             if (!managed) {
-                if (!AdeskBalanceService.isExpense(t) || Boolean.FALSE.equals(t.commitment())) continue;
+                if (!(purchase ? own : AdeskBalanceService.isExpense(t)) || Boolean.FALSE.equals(t.commitment())) continue;
                 if (t.commitment() == null) { skipped.add(new Left(t, "Adesk belgini bermadi")); continue; }
             }
             Long original = managed ? fix.getAdCat() : t.categoryId();
@@ -97,11 +111,12 @@ public class AdeskPayFixService {
                 }
             }
             if (ml == null || FROM_AD.equals(ml.getOrigin())) { skipped.add(new Left(t, "Adesk'da kiritilgan")); continue; }
-            if (g == Group.SERVICE && !managed && ml.getAdCat() != null && !ml.getAdCat().equals(t.categoryId())) {
+            if ((g == Group.SERVICE || purchase) && !managed && ml.getAdCat() != null && !ml.getAdCat().equals(t.categoryId())) {
                 skipped.add(new Left(t, "statyasi Adesk'da qo'lda o'zgartirilgan"));
                 continue;
             }
-            Long cat = g == Group.SERVICE ? settle : original;
+            if (purchase && g == Group.NONE && other == null) { skipped.add(new Left(t, "Adesk'da «" + OTHER_NAME + "» statyasi bitta emas")); continue; }
+            Long cat = purchase ? (g == Group.NONE ? other : original) : g == Group.SERVICE ? settle : original;
             boolean flag = g != Group.NONE;
             // javobi yo'qolgan, lekin aslida o'tgan yozuv (ERROR) — bir marta takrorlanib OK bo'ladi
             if (state(cat, flag).equals(state(t.categoryId(), t.commitment())) && !(managed && ERROR.equals(fix.getStatus()))) continue;
@@ -123,7 +138,7 @@ public class AdeskPayFixService {
     /** Adesk kontragentsiz (majburiyatsiz) qabul qilmasligi mumkin bo'lgan statyalar — belgisi olinadiganlar orasida. */
     public Set<String> forced(Scan s) {
         Set<String> n = new TreeSet<>();
-        for (Change x : s.changes()) if (x.group() == Group.NONE && cfg.needCtrCategories().contains(x.original())) n.add(String.valueOf(x.tx().categoryName()));
+        for (Change x : s.changes()) if (x.group() == Group.NONE && cfg.needCtrCategories().contains(x.category())) n.add(String.valueOf(x.tx().categoryName()));
         return n;
     }
 
@@ -197,7 +212,7 @@ public class AdeskPayFixService {
         List<Trial> out = new ArrayList<>();
         for (Group g : List.of(Group.NONE, Group.SERVICE)) {
             Change x = s.changes().stream().filter(y -> y.group() == g && -y.tx().signedTiyin() >= TRIAL_MIN)
-                    .min(Comparator.comparing((Change y) -> !(g == Group.NONE && cfg.needCtrCategories().contains(y.original())))   // rad etilishi mumkin bo'lgani avval sinaladi
+                    .min(Comparator.comparing((Change y) -> !(g == Group.NONE && cfg.needCtrCategories().contains(y.category())))   // rad etilishi mumkin bo'lgani avval sinaladi
                             .thenComparingLong(y -> -y.tx().signedTiyin()).thenComparing(y -> y.tx().id())).orElse(null);
             if (x == null) continue;
             int[] c = write(r, List.of(x));
@@ -238,15 +253,16 @@ public class AdeskPayFixService {
         if (fixes.isEmpty()) return c;
         Map<Long, AdeskLink> money = new HashMap<>();
         for (AdeskLink l : repo.findByKind(MONEY)) if (AdeskSyncService.linked(l)) money.put(l.getAdeskId(), l);
-        Long settle;
-        try { settle = settleCategory(); } catch (IllegalStateException e) { settle = null; }   // statya o'chirilgan bo'lsa ham qaytarish ishlaydi
+        List<AdCategory> cats = ad.categories();
+        Long settle, other = other(cats);
+        try { settle = settle(cats); } catch (IllegalStateException e) { settle = null; }   // statya o'chirilgan bo'lsa ham qaytarish ishlaydi
         LocalDate lo = fixes.values().stream().map(AdeskLink::getDocDate).min(Comparator.naturalOrder()).orElseThrow();
         Map<Long, AdTx> txs = new HashMap<>();
         for (AdTx t : ad.transactions(lo.minusDays(3), cfg.today())) txs.put(t.id(), t);
         for (AdeskLink l : fixes.values()) {
             if (r.stopped()) break;
             AdTx t = txs.get(l.getAdeskId());
-            if (t == null || !ours(l, t, settle)) {
+            if (t == null || !ours(l, t, settle, other)) {
                 boolean untouched = t != null && state(t.categoryId(), t.commitment()).equals(state(l.getAdCat(), true));   // yozilmay qolgan — allaqachon eski holatida
                 close(l);
                 if (!untouched) c[2]++;
@@ -284,6 +300,15 @@ public class AdeskPayFixService {
         return found.get(0).id();
     }
 
+    /** «Прочие расходы»; topilmasa yoki bittadan ko'p bo'lsa null — faqat «Закупка»lar kutib turadi. */
+    private static Long other(List<AdCategory> cats) {
+        String want = AdeskSyncService.norm(OTHER_NAME);
+        List<AdCategory> found = cats.stream().filter(c -> c.type() == 2 && !c.archived() && AdeskSyncService.norm(c.name()).equals(want)).toList();
+        return found.size() == 1 ? found.get(0).id() : null;
+    }
+
+    private static boolean isPurchase(String category) { return category != null && category.toLowerCase().startsWith("закуп"); }
+
     private static boolean shifted(AdTx t) { return t.accrual() != null && !t.accrual().equals(t.date()); }
 
     /** PAYFIX'da saqlangan eski начисление sanasi. */
@@ -295,12 +320,12 @@ public class AdeskPayFixService {
 
     /**
      * To'lov bot qo'ygan holatda turibdimi. Oxirgi yozish xato bo'lgan bo'lsa (rad yoki javobsiz) saqlangan iz aniq emas —
-     * bot qo'yishi mumkin bo'lgan ikkala holat ham tan olinadi, aks holda avvalgi tuzatish ortga qaytmay qolardi.
+     * bot qo'yishi mumkin bo'lgan hamma holat tan olinadi, aks holda avvalgi tuzatish ortga qaytmay qolardi.
      */
-    private static boolean ours(AdeskLink fix, AdTx t, Long settle) {
+    private static boolean ours(AdeskLink fix, AdTx t, Long settle, Long other) {
         String now = state(t.categoryId(), t.commitment());
         return now.equals(fix.getHash()) || ERROR.equals(fix.getStatus())
-                && (now.equals(state(fix.getAdCat(), false)) || settle != null && now.equals(state(settle, true)));
+                && (now.equals(state(fix.getAdCat(), false)) || settle != null && now.equals(state(settle, true)) || other != null && now.equals(state(other, false)));
     }
 
     /** Izoh va proyekt yuborilmaydi (yuborilmagan maydon Adesk'da saqlanadi — updNode'dagi kabi); qolgani o'qilgan qiymatida. */

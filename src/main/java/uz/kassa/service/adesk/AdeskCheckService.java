@@ -380,7 +380,7 @@ public class AdeskCheckService {
                     // 🧰 xizmat xarajatlari ham shu qatorga tushadi, MoySklad Себестоимость'ida esa yo'q — solishtirishdan chiqariladi
                     long svc = 0;
                     List<AdeskLink> extra = new ArrayList<>(repo.findByKind(AdeskLink.SVCCOST));
-                    for (AdeskLink l : repo.findByKind(AdeskLink.STOCK)) if (l.getMsKey().startsWith(AdeskStockDocService.LOSS)) extra.add(l);   // 📦 списание ham
+                    for (AdeskLink l : repo.findByKind(AdeskLink.STOCK)) if (AdeskStockDocService.expense(l.getMsKey())) extra.add(l);   // 📦 списание ham
                     for (AdeskLink l : extra)
                         if (AdeskSyncService.linked(l) && l.getDocDate() != null && !l.getDocDate().isBefore(from) && !l.getDocDate().isAfter(to)) {
                             adCost.merge(java.time.YearMonth.from(l.getDocDate()), -l.getSumTiyin(), Long::sum);

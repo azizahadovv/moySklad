@@ -126,6 +126,11 @@ public class AdeskConfig {
     public boolean stockDocs() { return "1".equals(settings.get(STOCK_DOCS).orElse("0").trim()); }
     public void setStockDocs(boolean on) { settings.set(STOCK_DOCS, on ? "1" : "0"); }
 
+    /** 2026-12-26 «➖ Minuslar»: MoySklad'da minusni yopgan kirim Adesk omborini oshirmaydi (1) — standart o'chiq. */
+    public static final String STOCK_MINUS = "adesk.stockMinus";
+    public boolean stockMinus() { return "1".equals(settings.get(STOCK_MINUS).orElse("0").trim()); }
+    public void setStockMinus(boolean on) { settings.set(STOCK_MINUS, on ? "1" : "0"); }
+
     /** 2026-12-26 «👤 To'lov egalari»: MoySklad'da egasi almashgan to'lov Adesk'da ham almashadi (1) — standart o'chiq, faqat ro'yxat. */
     public static final String PAY_AGENTS = "adesk.payAgents";
     public boolean payAgents() { return "1".equals(settings.get(PAY_AGENTS).orElse("0").trim()); }

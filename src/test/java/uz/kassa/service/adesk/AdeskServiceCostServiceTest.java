@@ -158,7 +158,8 @@ class AdeskServiceCostServiceTest {
         when(repo.findByKind(AdeskLink.ORGC)).thenReturn(List.of(link("o", 31)));
         supply("s1", LocalDate.of(2026, 10, 5), true, work(1, SUM));
         svc.apply(run(true), false);
-        verify(pays).fix(any(), any(), any(), eq(Map.of(11L, AdeskPayFixService.Group.SERVICE, 12L, AdeskPayFixService.Group.SERVICE)));
+        verify(pays).fix(any(), any(), any(), eq(Map.of(11L, AdeskPayFixService.Group.SERVICE, 12L, AdeskPayFixService.Group.SERVICE,
+                21L, AdeskPayFixService.Group.NONE, 31L, AdeskPayFixService.Group.NONE)));
     }
 
     /** Priyomkasi yo'q kontragentga to'lov ro'yxatda ko'rsatiladi: xarajati foydaga tushmaydi. */
