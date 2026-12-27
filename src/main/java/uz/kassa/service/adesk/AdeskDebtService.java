@@ -130,6 +130,7 @@ public class AdeskDebtService {
     /**
      * Har sinxronda (yoqilgan bo'lsa): «Корректировка взаиморасчетов» — yangi, o'zgargan va o'chirilganlari.
      * Sana — davr boshidan bir kun oldin: qarshi tomoni yo'q yozuv o'z sanasida tursa Adesk'da o'sha oydan boshlab Активы ≠ Пассивы.
+     * 🟰 Tenglik yoqilgan bo'lsa yangisi o'z sanasida: qarshi tomonini {@link AdeskLevelService} yozadi.
      * Xodim va o'z firmamizniki o'tmaydi: MoySklad ularni kontragentlar qarziga qo'shmaydi.
      */
     public void corrections(AdeskRun r) {
@@ -148,9 +149,10 @@ public class AdeskDebtService {
         }
         List<Want> want = new ArrayList<>();
         LocalDate day = cfg.start().minusDays(1);
+        Map<String, AdeskLink> L = sync.links(r, DEBT);
         for (MsMoneyDoc d : docs)
             if (d.applicable() && d.sumTiyin() != 0 && "counterparty".equals(d.agentType()) && !d.agentId().isBlank())
-                want.add(new Want(ADJ + d.id(), d.agentType(), d.agentId(), d.orgId(), day, d.number(), d.sumTiyin(),
+                want.add(new Want(ADJ + d.id(), d.agentType(), d.agentId(), d.orgId(), AdeskLevelService.ownDate(cfg, L.get(ADJ + d.id())) ? d.date() : day, d.number(), d.sumTiyin(),
                         "MS Корректировка взаиморасчетов №" + d.number() + " · " + d.date().format(RU) + (d.description().isBlank() ? "" : " · " + d.description().replaceAll("\\s+", " "))));
         write(r, want);
         if (!r.stopped()) dropMissing(r, ADJ, want);
@@ -197,7 +199,7 @@ public class AdeskDebtService {
     }
 
     /** Kontragent qarzi firma kesimida emas — asosiy (001) yuridik shaxs. */
-    private static Long legalEntity(AdeskRun r, String orgId) {
+    static Long legalEntity(AdeskRun r, String orgId) {
         Long le = r.orgLe.get(orgId);
         if (le != null) return le;
         for (var o : r.orgs) if (o.name().startsWith("001") && r.orgLe.containsKey(o.id())) return r.orgLe.get(o.id());
@@ -240,7 +242,7 @@ public class AdeskDebtService {
                 if (id <= 0) throw new IllegalStateException("Adesk javobida id yo'q");
                 long was = had && l.getSumTiyin() != null ? l.getSumTiyin() : 0;
                 l = save(r, w, id, hash, OK, null);
-                r.capital("Qarz yozuvi №" + w.number(), was - w.signed());   // «out» (signed < 0) aktivni oshiradi
+                if (w.date().isBefore(cfg.start())) r.capital("Qarz yozuvi №" + w.number(), was - w.signed());   // «out» (signed < 0) aktivni oshiradi
                 if (old != null && old != id && !drop(old))
                     r.note("Adesk'da eski qarz yozuvi #" + old + " o'chirilmadi (" + w.number() + ") — qo'lda o'chiring");
                 c[old == null ? 0 : 1]++;
@@ -281,7 +283,7 @@ public class AdeskDebtService {
 
     private boolean remove(AdeskRun r, AdeskLink l) {
         boolean ok = drop(l.getAdeskId());
-        if (ok && l.getSumTiyin() != null) r.capital("Qarz yozuvi №" + l.getName() + " olib tashlandi", l.getSumTiyin());
+        if (ok && l.getSumTiyin() != null && (l.getDocDate() == null || l.getDocDate().isBefore(cfg.start()))) r.capital("Qarz yozuvi №" + l.getName() + " olib tashlandi", l.getSumTiyin());
         l.setStatus(ok ? DELETED : ERROR);
         l.setError(ok ? null : "Adesk'dan qarz yozuvi o'chirilmadi");
         l.setUpdatedAt(Instant.now());
@@ -324,7 +326,7 @@ public class AdeskDebtService {
         if (l == null) l = AdeskLink.builder().kind(DEBT).msKey(w.key()).build();
         l.setAdeskId(id); l.setHash(hash); l.setStatus(status); l.setError(error);
         l.setName(AdeskClient.cut(w.number(), 300)); l.setMsType(w.key().startsWith(OPEN) ? "opening" : "counterpartyadjustment");
-        l.setDocDate(w.date()); l.setSumTiyin(w.signed()); l.setUpdatedAt(Instant.now());
+        l.setDocDate(w.date()); l.setMsCat(w.date().isBefore(cfg.start()) ? null : AdeskLevelService.OWN); l.setSumTiyin(w.signed()); l.setUpdatedAt(Instant.now());
         l = repo.save(l);
         L.put(w.key(), l);
         return l;

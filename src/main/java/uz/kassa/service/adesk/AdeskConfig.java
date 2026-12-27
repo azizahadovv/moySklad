@@ -141,6 +141,25 @@ public class AdeskConfig {
     public boolean stockBatches() { return "1".equals(settings.get(STOCK_BATCHES).orElse("0").trim()); }
     public void setStockBatches(boolean on) { settings.set(STOCK_BATCHES, on ? "1" : "0"); }
 
+    /**
+     * 2026-12-27 «🟰 Tenglik»: yangi оприходование, qarz korrektirovkasi va yaxlitlash farqining foyda tomoni o'zi yoziladi (1) — standart o'chiq.
+     * LEVEL_FROM — shu sanadan boshlab hisoblanadi: undan oldingi farqlar Adesk'da qo'lda yozilgan, ikki marta yozilmasin.
+     */
+    public static final String LEVEL = "adesk.level", LEVEL_ROUND = "adesk.levelRound", LEVEL_FROM = "adesk.levelFrom", LEVEL_PRODUCT = "adesk.levelProduct";
+    public boolean level() { return "1".equals(settings.get(LEVEL).orElse("0").trim()); }
+    public void setLevel(boolean on) { settings.set(LEVEL, on ? "1" : "0"); }
+    /** Tiyinlar farqi (oyiga bitta yozuv) — alohida: avval 🧮 hisobi qo'lda yozilgan summalar bilan solishtiriladi. */
+    public boolean levelRound() { return level() && "1".equals(settings.get(LEVEL_ROUND).orElse("0").trim()); }
+    public void setLevelRound(boolean on) { settings.set(LEVEL_ROUND, on ? "1" : "0"); }
+    public LocalDate levelFrom() {
+        LocalDate d = LocalDate.of(2026, 12, 27);
+        try { d = settings.get(LEVEL_FROM).filter(s -> !s.isBlank()).map(s -> LocalDate.parse(s.trim())).orElse(d); }
+        catch (java.time.DateTimeException ignore) { /* noto'g'ri yozilgan — standart sana */ }
+        return d.isBefore(start()) ? start() : d;
+    }
+    /** Yozuv shu nomli Adesk xizmati bilan yoziladi. */
+    public String levelProduct() { return settings.get(LEVEL_PRODUCT).filter(s -> !s.isBlank()).orElse("Kurs farqi").trim(); }
+
     /** 2026-12-26 «👤 To'lov egalari»: MoySklad'da egasi almashgan to'lov Adesk'da ham almashadi (1) — standart o'chiq, faqat ro'yxat. */
     public static final String PAY_AGENTS = "adesk.payAgents";
     public boolean payAgents() { return "1".equals(settings.get(PAY_AGENTS).orElse("0").trim()); }

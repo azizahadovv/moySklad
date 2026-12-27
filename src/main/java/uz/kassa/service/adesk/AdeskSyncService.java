@@ -1416,7 +1416,7 @@ public class AdeskSyncService {
                 m.put("with_initial_batch", "true");
                 m.put("initial_batch_date", cfg.openingDate().toString());
                 m.put("initial_batch_quantity", qty(st.qty()));
-                m.put("initial_batch_price", som(st.costTiyin()).toPlainString());
+                m.put("initial_batch_price", batchPrice(st.costTiyin()));
                 m.put("initial_batch_currency", cfg.currency());
                 m.put("initial_batch_legal_entity", String.valueOf(r.stockLe));
                 r.inc("pr.batch");
@@ -2886,6 +2886,9 @@ public class AdeskSyncService {
     /* ==================== yordamchilar ==================== */
 
     static BigDecimal som(long tiyin) { return BigDecimal.valueOf(tiyin, 2); }
+
+    /** Boshlang'ich partiya narxi: Adesk 0 ni «Обязательное поле» deb rad etadi — tannarxi yo'q tovarga 1 tiyin. */
+    static String batchPrice(long tiyin) { return som(Math.max(1, tiyin)).toPlainString(); }
 
     public static long tiyin(BigDecimal som) {
         return som == null ? 0 : som.movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).longValue();

@@ -38,7 +38,7 @@ import static uz.kassa.bot.TextUtil.fmtTiyin;
 @Slf4j
 public class AdeskDebtPanel {
 
-    private static final String BACK = "a:addb", COST = "a:addb:sc", STOCK = "a:addb:st";
+    private static final String BACK = "a:addb", COST = "a:addb:sc", STOCK = "a:addb:st", LEVEL = "a:addb:lv";
     private static final String RULE = "━━━━━━━━━━━━━━━━━━━━";
     private static final DateTimeFormatter DF = DateTimeFormatter.ofPattern("dd.MM.yyyy");
 
@@ -52,6 +52,7 @@ public class AdeskDebtPanel {
     private final uz.kassa.service.adesk.AdeskSyncService sync;
     private final uz.kassa.service.adesk.AdeskStockDocService stock;
     private final uz.kassa.service.adesk.AdeskBatchService batches;
+    private final uz.kassa.service.adesk.AdeskLevelService level;
     private final AuditService audit;
     private final ExcelReportService excel;
 
@@ -80,6 +81,41 @@ public class AdeskDebtPanel {
                 cfg.setPayAgents(false);
                 audit.log(u.getId(), "ADESK_EGASI", "settings", null, "to'lov egalari=0");
                 agentScreen(chatId, msgId);
+            }
+            case "lv" -> levelScreen(chatId, msgId);
+            case "lvp" -> levelPlan(chatId);
+            case "lv1" -> job(chatId, "tenglik sinovi", r -> {
+                Boolean seen = level.trial(r);
+                if (seen == null) { sender.send(chatId, "ℹ️ Sinov yozuvi Adesk'da turibdi. Avval balansni tekshiring.", levelTrialKb()); return; }
+                audit.log(u.getId(), "ADESK_TENGLIK", "settings", null, "sinov yozildi");
+                sender.send(chatId, "🧪 <b>Sinov yozuvi Adesk'ka yozildi</b>\n\nSana: " + cfg.today().format(DF) + " · summa: <b>−1</b> so'm\n" + (seen ? "Adesk minusni saqladi." : "Adesk javobida summa ko'rinmadi.") + "\n\nAdesk → Баланс da shu oyning Пассивы summasi 1 so'mga oshishi, qolgan qatorlar o'zgarmasligi kerak. Tekshirgach sinovni olib tashlang.", levelTrialKb());
+            });
+            case "lvd" -> job(chatId, "tenglik sinovini olib tashlash", r -> {
+                boolean ok = level.removeTrial(r);
+                audit.log(u.getId(), "ADESK_TENGLIK", "settings", null, "sinov olib tashlandi: " + ok);
+                sender.send(chatId, ok ? "✅ Sinov yozuvi olib tashlandi." : "⚠️ Sinov yozuvi o'chmadi, qayta bosing.", levelBack());
+            });
+            case "lva" -> {
+                if (!levelTried(chatId)) return;
+                sender.edit(chatId, msgId, "🟰 <b>Tenglikni avtomatik saqlash</b>\n\n" + cfg.levelFrom().format(DF) + " dan boshlab yangi оприходование va qarz korrektirovkasi Adesk'ka o'z sanasida yoziladi. Shu summaga Adesk'dagi foyda ham o'zgaradi. MoySklad'da bunday foyda yo'q, ikkala foyda shuncha farq qiladi.\n\n"
+                        + "MoySklad, tovar narxlari va sotuv summalari o'zgarmaydi. Avval yozilgan eski hujjat o'zgartirilsa, «Собрать заново» baribir kerak bo'ladi.\n\nYoqilsinmi?", inline(List.of(irow(btn("✅ Ha, yoqilsin", "a:addb:lvy"), btn("❌ Yo'q", LEVEL)))));
+            }
+            case "lvy" -> {
+                if (!levelTried(chatId)) return;
+                cfg.setLevel(true);
+                audit.log(u.getId(), "ADESK_TENGLIK", "settings", null, "tenglik=1");
+                levelScreen(chatId, msgId);
+            }
+            case "lvr" -> {
+                if (!cfg.level()) { sender.send(chatId, "❗️ Avval «🟢 Yoqish» ni bajaring.", levelBack()); return; }
+                cfg.setLevelRound(!cfg.levelRound());
+                audit.log(u.getId(), "ADESK_TENGLIK", "settings", null, "tiyinlar=" + (cfg.levelRound() ? 1 : 0));
+                levelScreen(chatId, msgId);
+            }
+            case "lvx" -> {
+                cfg.setLevel(false);
+                audit.log(u.getId(), "ADESK_TENGLIK", "settings", null, "tenglik=0");
+                levelScreen(chatId, msgId);
             }
             case "st" -> stockScreen(chatId, msgId);
             case "stp" -> stockPlan(chatId);
@@ -326,6 +362,48 @@ public class AdeskDebtPanel {
             t.append("\n\nAdesk → Баланс dagi farqning oylik o'sishi bilan solishtiring: qancha yaqin bo'lsa, sabablar shuncha to'liq. Hech narsa o'zgartirilmadi.");
             sender.send(chatId, t.toString(), back());
         });
+    }
+
+    /* ---------- 🟰 Tenglik ---------- */
+
+    private void levelScreen(long chatId, int msgId) {
+        int[] c = level.counts();
+        String s = "🟰 <b>Tenglik</b>\n\nYangi hujjatlar Adesk'da Активы va Пассивы tengligini buzmasligi uchun farqni bot o'zi yopadi.\n" + RULE
+                + "\nHolat: " + onOff(cfg.level()) + "\nTiyinlar farqi: " + onOff(cfg.levelRound()) + "\nHisob boshlanishi: <b>" + cfg.levelFrom().format(DF) + "</b>\nAdesk'da yozuvlar: <b>" + c[0] + "</b> ta"
+                + (c[1] > 0 ? "\n⚠️ Xato: <b>" + c[1] + "</b> ta" : "") + "\n\nAmalni tanlang:";
+        List<List<InlineKeyboardButton>> kb = new ArrayList<>();
+        kb.add(irow(btn("🧮 Hisoblash", "a:addb:lvp"), btn("🧪 Sinov", "a:addb:lv1")));
+        if (level.trialState() == 1) kb.add(irow(btn("🗑 Sinovni o'chirish", "a:addb:lvd")));
+        kb.add(irow(cfg.level() ? btn("⚪ O'chirish", "a:addb:lvx") : btn("🟢 Yoqish", "a:addb:lva")));
+        if (cfg.level()) kb.add(irow(btn("🔢 Tiyinlar: " + (cfg.levelRound() ? "o'chirish" : "yoqish"), "a:addb:lvr")));
+        kb.add(irow(btn("⬅️ Orqaga", BACK)));
+        if (msgId > 0) sender.edit(chatId, msgId, s, inline(kb)); else sender.send(chatId, s, inline(kb));
+    }
+
+    private boolean levelTried(long chatId) {
+        int t = level.trialState();
+        if (t == 2) return true;
+        sender.send(chatId, t == 1 ? "❗️ Avval balansni tekshirib, sinovni o'chiring." : "❗️ Avval «🧪 Sinov» ni bajaring.", t == 1 ? levelTrialKb() : levelBack());
+        return false;
+    }
+
+    private void levelPlan(long chatId) {
+        job(chatId, "tenglikni hisoblash", r -> {
+            var p = level.plan();
+            StringBuilder t = new StringBuilder("🟰 <b>Tenglik hisobi</b>\n\nYaxlitlash farqi oylar bo'yicha:\n").append(RULE);
+            p.rounding().forEach((m, v) -> t.append("\n• ").append(m.format(DateTimeFormatter.ofPattern("MM.yyyy"))).append(": <b>").append(sum(v)).append("</b> so'm"));
+            t.append("\n\nTa'minotchiga boshqa narxda qaytarilgan: <b>").append(p.returns().size()).append("</b> ta");
+            for (var g : p.returns().subList(0, Math.min(10, p.returns().size()))) t.append("\n• №").append(esc(g.number())).append(" · ").append(g.date().format(DF)).append(" · ")
+                    .append(g.diff() == null ? "olingan narxi topilmadi" : "<b>" + sum(g.diff()) + "</b> so'm");
+            if (!p.kinds()) t.append("\n\n⚠️ Adesk statya turini bermadi: foydaga tushmaydigan to'lovlar faqat statya nomidan aniqlanadi.");
+            sender.send(chatId, t.append("\n\n").append(cfg.levelFrom().format(DF)).append(" gacha bo'lgani Adesk'da qo'lda yozilgan, bot uni yozmaydi.\nHech narsa o'zgartirilmadi.").toString(), levelBack());
+        });
+    }
+
+    private static org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup levelBack() { return inline(List.of(irow(btn("⬅️ Orqaga", LEVEL)))); }
+
+    private static org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup levelTrialKb() {
+        return inline(List.of(irow(btn("🗑 Sinovni o'chirish", "a:addb:lvd")), irow(btn("⬅️ Orqaga", LEVEL))));
     }
 
     /* ---------- 📦 Ombor hujjatlari ---------- */
@@ -621,17 +699,19 @@ public class AdeskDebtPanel {
         if (c[0] + c[1] > 0) kb.add(irow(btn("🗑 Adesk'dan o'chirish", "a:addb:del")));
         kb.add(irow(btn("👤 To'lov egalari", "a:addb:pa"), btn("📦 Ombor hujjatlari", STOCK)));
         kb.add(irow(btn("⚖️ Balans farqi", "a:addb:bal"), btn("🧰 Xizmat xarajatlari", COST)));
+        kb.add(irow(btn("🟰 Tenglik", LEVEL)));
         kb.add(irow(btn("⬅️ Orqaga", "a:adt")));
         if (msgId > 0) sender.edit(chatId, msgId, s, inline(kb)); else sender.send(chatId, s, inline(kb));
     }
 
     private void job(long chatId, String stage, Consumer<AdeskRun> body) {
         boolean started = runner.requestJob(stage, r -> {
-            try { body.accept(r); }
+            try { body.accept(r); level.follow(r); }
             catch (Exception e) {
                 log.warn("Adesk qarz ({}): {}", stage, e.toString());
                 sender.send(chatId, "⚠️ Bajarilmadi — " + esc(String.valueOf(e.getMessage())), back());
             }
+            if (!r.levelWarnings.isEmpty()) sender.send(chatId, AdeskRunner.levelText(r.levelWarnings));
             if (r.capital() != 0) sender.send(chatId, "⚖️ <b>Adesk balansi</b>" + AdeskRunner.capitalText(r, cfg.start()));   // xatoda ham: bir qismi yozilgan bo'lishi mumkin
         });
         sender.send(chatId, started ? "⏳ Bajarilmoqda (1–10 daqiqa). Natija shu yerga keladi." : "⏳ Sinxron yurmoqda — tugagach qayta bosing.");

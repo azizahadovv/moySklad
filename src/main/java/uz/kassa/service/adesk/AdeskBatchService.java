@@ -20,7 +20,7 @@ import static uz.kassa.domain.AdeskLink.*;
  * 2026-12-26 «🏁 Boshlang'ich son»: tovarning davr boshidagi soni Adesk'da MoySklad'dagidan farq qilsa (01.09 dan oldingi hujjat keyin o'zgargan
  * yoki tovar Adesk'da partiyasiz turgan), Adesk'dagi boshlang'ich partiya to'g'rilanadi. MoySklad'da minusda bo'lgani 0 hisoblanadi (➖ Minuslar).
  * Faqat SONI farq qilgani o'zgaradi. Bog'lanish: adesk_link kind=BATCH, kalit — MoySklad tovar id, msCat — bot tegmasdan oldingi «son|narx»,
- * hash — bot yozgani. Standart o'chiq.
+ * hash — bot yozgani. Standart o'chiq. «Собрать заново» kerak emas: Adesk «Вложения учредителей»ni o'zi shu summaga siljitadi (jonli tekshirildi, 26.12).
  */
 @Service
 @RequiredArgsConstructor
@@ -163,7 +163,6 @@ public class AdeskBatchService {
             l.setHash(state(d.want(), d.wantPrice()));
             l.setSumTiyin(d.delta());
             r.inc("bt.fixed");
-            r.capital("«" + d.name() + "» boshlang'ich soni: " + AdeskSyncService.qty(d.have()) + " → " + AdeskSyncService.qty(d.want()), d.delta());
         } else r.inc("bt.error");
         l.setStatus(err == null ? OK : ERROR); l.setError(err); l.setUpdatedAt(Instant.now());
         L.put(d.msId(), repo.save(l));
@@ -183,7 +182,7 @@ public class AdeskBatchService {
         p.put("with_initial_batch", "true");
         p.put("initial_batch_date", (old == null || old.date() == null ? cfg.openingDate() : old.date()).toString());
         p.put("initial_batch_quantity", AdeskSyncService.qty(qty));
-        p.put("initial_batch_price", AdeskSyncService.som(price).toPlainString());
+        p.put("initial_batch_price", AdeskSyncService.batchPrice(price));
         p.put("initial_batch_currency", cfg.currency());
         p.put("initial_batch_legal_entity", String.valueOf(old != null && old.legalEntity() != null ? old.legalEntity() : legal(r)));
         try { return ad.updateBatch(id, p); }
@@ -218,7 +217,7 @@ public class AdeskBatchService {
         for (AdeskLink l : new ArrayList<>(sync.links(r, BATCH).values())) {
             if (r.stopped()) break;
             if (!AdeskSyncService.linked(l) || l.getMsCat() == null) continue;
-            String[] s = l.getMsCat().split("\\|"), w = l.getHash().split("\\|");
+            String[] s = l.getMsCat().split("\\|");
             double qty = Double.parseDouble(s[0]);
             long price = Long.parseLong(s[1]);
             String err = null;
@@ -229,7 +228,6 @@ public class AdeskBatchService {
                 if (e.fatal) throw e;
                 err = e.getMessage();
             }
-            if (err == null) r.capital("«" + l.getName() + "» boshlang'ich soni qaytarildi", Math.round(qty * price - Double.parseDouble(w[0]) * Long.parseLong(w[1])));
             l.setStatus(err == null ? DELETED : ERROR); l.setError(err); l.setUpdatedAt(Instant.now());
             repo.save(l);
             c[err == null ? 0 : 1]++;

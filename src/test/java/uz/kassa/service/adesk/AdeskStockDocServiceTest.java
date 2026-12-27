@@ -89,6 +89,29 @@ class AdeskStockDocServiceTest {
         assertArrayEquals(new int[]{1, 1, 0}, svc.counts());
     }
 
+    /** 🟰 Tenglik yoqilgach yangisi o'z sanasida va boshlang'ich kapitalni siljitmaydi; 31.08 ga yozilgani joyida qoladi. */
+    @Test
+    void levelKeepsOldRecordsAndDatesNewOnesThemselves() {
+        enter.add(doc("enter", "E1", LocalDate.of(2026, 10, 7), SUM, pos("a", 1, SUM)));
+        svc.apply(run());
+        when(cfg.level()).thenReturn(true);
+        enter.add(doc("enter", "E2", LocalDate.of(2026, 12, 20), 2 * SUM, pos("a", 2, SUM)));
+        assertNull(links.get("back:E1").getMsCat());
+        AdeskRun r = run();
+        assertEquals(2, svc.apply(r).created());
+        assertEquals(AdeskLevelService.OWN, links.get("back:E2").getMsCat());
+        assertEquals("2026-12-20", commits.get(2).get("date"));
+        assertEquals("out", commits.get(2).get("type"));
+        assertEquals(LocalDate.of(2026, 8, 31), links.get("back:E1").getDocDate());
+        assertEquals(0, r.capital());
+        when(cfg.level()).thenReturn(false);   // o'chirilsa ham ko'chirilmaydi
+        assertEquals(0, svc.apply(run()).updated());
+        enter.remove(1);
+        r = run();
+        svc.apply(r);
+        assertEquals(0, r.capital(), "o'z sanasidagisi olib tashlansa ham sentabr siljimaydi");
+    }
+
     @Test
     void changedIsReplacedAndMissingIsRemoved() {
         loss.add(doc("loss", "L1", LocalDate.of(2026, 10, 5), SUM, pos("a", 1, SUM)));

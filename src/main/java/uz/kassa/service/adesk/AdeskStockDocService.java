@@ -25,6 +25,7 @@ import static uz.kassa.domain.AdeskLink.*;
  * Списание — «Списать в себестоимость»: ombor va foyda kamayadi (MoySklad ham xarajat deb sanaydi).
  * Оприходование — Adesk'da ta'minotchisiz kirim yo'q: tovarli «in» hujjatning o'z tashkilotiga yoziladi, qarzini davr boshidan bir kun oldingi
  * tovarsiz «out» yopadi (user: ortiqchasi boshlang'ich qarzga) — ombor oshadi, qarz va foyda o'zgarmaydi (MoySklad ham foydaga qo'shmaydi).
+ * 🟰 Tenglik yoqilgan bo'lsa yangisining «out»i o'z sanasida, foyda tomonini {@link AdeskLevelService} yozadi: boshlang'ich kapital siljimaydi.
  * ➖ Minuslar (adesk.stockMinus): MoySklad'da minusni yopgan donalar оприходование'dan chiqariladi; приёмка yopgan bo'lsa o'sha sanada tannarxga
  * chiqariladi (sotilganda Adesk tannarxni 0 olgan) — hisob {@link AdeskStockMinus}.
  * ↩️ Qaytgan tovar (adesk.stockReturns): tannarxi bilan tovarli «in» o'z tashkilotiga, qarzini shu kundagi tovarsiz, PROYEKTLI «out» yopadi —
@@ -203,7 +204,7 @@ public class AdeskStockDocService {
             supplies = f.supplies();
             free = f.free();
         } else for (String k : sync.links(r, STOCK).keySet()) if (k.startsWith(MINUS) || k.startsWith(FREE)) gone.add(k);
-        List<Want> all = wants(loss, enter);
+        List<Want> all = wants(r, loss, enter);
         if (cfg.stockReturns() && !returnsOn()) r.note("Qaytgan tovar yozilmadi: «↩️ Возврат → Выручка» sozlamasi «faqat summa» emas");
         if (returnsOn()) { for (MsGoodsDoc d : fix(raw, fresh && !cfg.stockMinus()).returns()) all.addAll(returnWants(d)); }
         for (MsGoodsDoc d : supplies) all.add(new Want(MINUS, d, d.date()));
@@ -215,10 +216,11 @@ public class AdeskStockDocService {
 
     private static boolean isReturn(String key) { return key.startsWith(RETIN) || key.startsWith(RETOUT); }
 
-    private List<Want> wants(List<MsGoodsDoc> loss, List<MsGoodsDoc> enter) {
+    private List<Want> wants(AdeskRun r, List<MsGoodsDoc> loss, List<MsGoodsDoc> enter) {
         List<Want> out = new ArrayList<>();
+        Map<String, AdeskLink> L = sync.links(r, STOCK);
         // avval kirim: keyingi списание'ga tovar yetsin (yetmasa Adesk tannarxni 0 deb oladi)
-        for (MsGoodsDoc d : enter) { out.add(new Want(BACK, d, cfg.start().minusDays(1))); out.add(new Want(ENTER, d, d.date())); }
+        for (MsGoodsDoc d : enter) { out.add(new Want(BACK, d, AdeskLevelService.ownDate(cfg, L.get(BACK + d.id())) ? d.date() : cfg.start().minusDays(1))); out.add(new Want(ENTER, d, d.date())); }
         for (MsGoodsDoc d : loss) out.add(new Want(LOSS, d, d.date()));
         return out;
     }
@@ -242,7 +244,7 @@ public class AdeskStockDocService {
                     .filter(x -> !AdeskSyncService.linked(L.get(prefix + x.id())) && x.sumTiyin() >= TRIAL_MIN && x.date().isBefore(month) && YearMonth.from(x.date()).isAfter(first))
                     .min(Comparator.comparingLong(MsGoodsDoc::sumTiyin).thenComparing(MsGoodsDoc::id)).orElse(null);
             if (d == null) continue;
-            int[] c = write(r, prefix.equals(LOSS) ? wants(List.of(d), List.of()) : wants(List.of(), List.of(d)), true);
+            int[] c = write(r, prefix.equals(LOSS) ? wants(r, List.of(d), List.of()) : wants(r, List.of(), List.of(d)), true);
             if (c[2] > 0) throw new IllegalStateException("sinov hujjati o'tmadi (№" + d.number() + ") — sababi 📒 Adesk → ⚠️ Xatolar'da");
             out.add(new Trial(prefix.equals(LOSS), d.number(), d.date(), d.sumTiyin()));
         }
@@ -368,7 +370,7 @@ public class AdeskStockDocService {
                 else id = loss ? ad.createExpense(p) : ad.createCommitment(p);   // majburiyat: avval yangisi, keyin eskisi o'chiriladi
                 if (id <= 0) throw new AdeskException(0, 0, "javobda id yo'q", false);
                 save(L, w, id, hash, OK, null);
-                if (w.prefix().equals(BACK)) r.capital("Оприходование №" + w.doc().number(), w.doc().sumTiyin() - was);
+                if (w.prefix().equals(BACK) && w.date().isBefore(cfg.start())) r.capital("Оприходование №" + w.doc().number(), w.doc().sumTiyin() - was);
                 if (!loss && old != null && old != id && !dropCommit(old))
                     r.note("Adesk'da eski yozuv #" + old + " o'chirilmadi (Оприходование №" + w.doc().number() + ") — qo'lda o'chiring");
                 c[had ? 1 : 0]++;
@@ -482,7 +484,7 @@ public class AdeskStockDocService {
         } else ok = dropCommit(l.getAdeskId());
         l.setStatus(ok ? DELETED : ERROR);
         l.setError(ok ? null : "Adesk'dan o'chirilmadi");
-        if (ok && l.getMsKey().startsWith(BACK) && l.getSumTiyin() != null) r.capital("Оприходование №" + l.getName() + " olib tashlandi", -l.getSumTiyin());
+        if (ok && l.getMsKey().startsWith(BACK) && l.getSumTiyin() != null && (l.getDocDate() == null || l.getDocDate().isBefore(cfg.start()))) r.capital("Оприходование №" + l.getName() + " olib tashlandi", -l.getSumTiyin());
         l.setUpdatedAt(Instant.now());
         repo.save(l);
         return ok;
@@ -503,7 +505,7 @@ public class AdeskStockDocService {
         if (l == null) l = AdeskLink.builder().kind(STOCK).msKey(w.key()).build();
         l.setAdeskId(id); l.setHash(hash); l.setStatus(status); l.setError(error);
         l.setName(AdeskClient.cut(w.doc().number(), 300)); l.setMsType(w.doc().entity());
-        l.setDocDate(w.date()); l.setSumTiyin(w.doc().sumTiyin()); l.setUpdatedAt(Instant.now());
+        l.setDocDate(w.date()); if (w.prefix().equals(BACK)) l.setMsCat(w.date().isBefore(cfg.start()) ? null : AdeskLevelService.OWN); l.setSumTiyin(w.doc().sumTiyin()); l.setUpdatedAt(Instant.now());
         L.put(w.key(), repo.save(l));
     }
 }

@@ -143,7 +143,7 @@ public class AdeskBalanceService {
         return new Result(m.entrySet().stream().map(e -> new Month(e.getKey(), e.getValue()[0], e.getValue()[1], plain.getOrDefault(e.getKey(), 0L))).toList(), payees, items, expense, other, forced, unknown, unread);
     }
 
-    private static boolean isOwnTransfer(AdTx t) { return t.categoryName() != null && t.categoryName().toLowerCase().contains("перемещени"); }
+    static boolean isOwnTransfer(AdTx t) { return t.categoryName() != null && t.categoryName().toLowerCase().contains("перемещени"); }
 
     static boolean isExpense(AdTx t) {
         if (t.categoryId() == null) return false;

@@ -387,6 +387,7 @@ public class AdeskCheckService {
                     // 🧰 xizmat xarajatlari ham shu qatorga tushadi, MoySklad Себестоимость'ida esa yo'q — solishtirishdan chiqariladi
                     long svc = 0;
                     List<AdeskLink> extra = new ArrayList<>(repo.findByKind(AdeskLink.SVCCOST));
+                    extra.addAll(repo.findByKind(AdeskLink.LEVEL));   // 🟰 tenglik yozuvlari ham MoySklad'da yo'q
                     for (AdeskLink l : repo.findByKind(AdeskLink.STOCK)) if (AdeskStockDocService.expense(l.getMsKey()) || l.getMsKey().startsWith(AdeskStockDocService.RETOUT)) extra.add(l);   // 📦 списание va ↩️ qaytgan tovar ham
                     for (AdeskLink l : extra)
                         if (AdeskSyncService.linked(l) && l.getDocDate() != null && !l.getDocDate().isBefore(from) && !l.getDocDate().isAfter(to)) {

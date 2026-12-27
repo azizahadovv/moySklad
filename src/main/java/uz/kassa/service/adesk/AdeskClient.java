@@ -227,6 +227,23 @@ public class AdeskClient {
         return out;
     }
 
+    /** Statya id → faoliyat turi (1 — operatsion, 2 — investitsion, 3 — moliyaviy). Adesk bu maydonni bermasa — bo'sh. */
+    public Map<Long, Integer> categoryKinds() {
+        Map<Long, Integer> out = new HashMap<>();
+        JsonNode first = null;
+        for (JsonNode c : http.get("transactions/categories", Map.of()).path("categories")) {
+            if (first == null) first = c;
+            int k = c.path("kind").asInt(0);
+            if (k > 0) out.put(c.path("id").asLong(), k);
+        }
+        if (out.isEmpty() && first != null) {
+            List<String> names = new ArrayList<>();
+            first.fieldNames().forEachRemaining(names::add);
+            log.info("Adesk statyalarida faoliyat turi (kind) yo'q, maydonlar: {}", names);
+        }
+        return out;
+    }
+
     /** type: 1 — kirim, 2 — chiqim; kind: 1 — operatsion, 2 — investitsion, 3 — moliyaviy. */
     public AdCategory createCategory(String name, int type, int kind, boolean ownerTransfer) {
         Map<String, String> p = new LinkedHashMap<>();
@@ -324,9 +341,10 @@ public class AdeskClient {
      * price: xizmatda — xarajat summasi; tovarda — sotuv narxi (Выручка'ga tushadi), shuning uchun tovarga 0 yuboriladi, tannarx partiyadan olinadi.
      * Izoh va kontragent maydoni yo'q — nusxani keyin topib bo'lmaydi, shuning uchun yaratish qayta yuborilmaydi.
      */
-    public long createExpense(Map<String, String> params) {
-        return http.postForm("warehouse/expenses", params, false).path("shipment").path("id").asLong();
-    }
+    public long createExpense(Map<String, String> params) { return createExpenseNode(params).path("id").asLong(); }
+
+    /** Javobdagi yozuvning o'zi — 🟰 sinovi Adesk summani qanday saqlaganini shundan ko'radi. */
+    public JsonNode createExpenseNode(Map<String, String> params) { return http.postForm("warehouse/expenses", params, false).path("shipment"); }
 
     public void updateExpense(long id, Map<String, String> params) { http.postForm("warehouse/expenses/" + id, params); }
 

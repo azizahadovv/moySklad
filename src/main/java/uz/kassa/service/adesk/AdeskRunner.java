@@ -68,6 +68,11 @@ public class AdeskRunner {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setBatches(AdeskBatchService s) { this.batches = s; }
 
+    /** 🟰 Tenglik — hammasidan keyin: qarz va ombor yozuvlarining foyda tomoni. */
+    private AdeskLevelService level;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setLevel(AdeskLevelService s) { this.level = s; }
+
     private final ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "adesk");
         t.setDaemon(true);
@@ -328,6 +333,7 @@ public class AdeskRunner {
                 if (serviceCosts != null) serviceCosts.afterSync(r);
                 if (batches != null) batches.afterSync(r);
                 if (stockDocs != null) stockDocs.afterSync(r);
+                if (level != null) level.afterSync(r);
             } catch (AdeskException e) {
                 r.fatal = e.getMessage();
                 if (e.fatal && !e.hostGuard()) notifyFatal(e.getMessage());
@@ -350,6 +356,7 @@ public class AdeskRunner {
             queueStaffEvents(r);
             if (!r.adjustmentsWritten.isEmpty()) notifyAdjustments(r.adjustmentsWritten);
             if (r.capital() != 0) notifyCapital(r);
+            if (!r.levelWarnings.isEmpty()) notifyLevel(r.levelWarnings);
             String summary = summary(r);
             cfg.set(AdeskConfig.LAST_RUN, summary);
             if (chatId != null) sender.send(chatId, summary);
@@ -583,6 +590,20 @@ public class AdeskRunner {
         String text = "⚖️ <b>Adesk balansi</b>" + capitalText(r, cfg.start());
         for (AppUser u : userRepo.findByRoleAndActiveTrue(Role.SUPERADMIN))
             if (u.getTelegramId() != null && sw.allow(NotifySwitches.ADESK_XATO, u)) sender.send(u.getTelegramId(), text);
+    }
+
+    private void notifyLevel(List<String> l) {
+        if (!sw.on(NotifySwitches.ADESK_XATO)) return;
+        String text = levelText(l);
+        for (AppUser u : userRepo.findByRoleAndActiveTrue(Role.SUPERADMIN))
+            if (u.getTelegramId() != null && sw.allow(NotifySwitches.ADESK_XATO, u)) sender.send(u.getTelegramId(), text);
+    }
+
+    public static String levelText(List<String> l) {
+        StringBuilder sb = new StringBuilder("⚠️ <b>Adesk balansi teng chiqmasligi mumkin</b>\n\n");
+        for (String w : l.subList(0, Math.min(10, l.size()))) sb.append("• ").append(esc(w)).append("\n");
+        if (l.size() > 10) sb.append("• yana ").append(l.size() - 10).append(" ta\n");
+        return sb.append("\nBot bularni o'zi tuzata olmadi, tekshirib chiqing.").toString();
     }
 
     /** Davr boshidagi yozuv o'zgargan bo'lsa — nega va nima qilish kerakligi; o'zgarmagan bo'lsa bo'sh. */

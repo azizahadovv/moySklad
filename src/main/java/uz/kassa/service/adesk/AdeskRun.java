@@ -103,6 +103,9 @@ public class AdeskRun {
     public synchronized long capital() { return capital; }
     public synchronized List<String> capitalWhy() { return List.copyOf(capitalWhy); }
 
+    /** 🟰 Balansni buzadigan, bot o'zi tuzatmaydigan holatlar — SuperAdmin'ga bir marta aytiladi. */
+    public final List<String> levelWarnings = Collections.synchronizedList(new ArrayList<>());
+
     public void note(String s) { if (notes.size() < 40) notes.add(s); }
 
     public Map<String, AdeskLink> links(String kind) { return links.get(kind); }

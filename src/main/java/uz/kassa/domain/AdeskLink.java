@@ -28,7 +28,9 @@ public class AdeskLink {
             /** 2026-12-26: списание («loss:»), оприходование («enter:») va uning qarzini yopuvchi yozuv («back:»), ➖ «minus:», ↩️ «retin:»/«retout:» + MoySklad id. */
             STOCK = "STOCK",
             /** 2026-12-26: MoySklad tovar id ↔ boshlang'ich partiyasi tuzatilgan Adesk tovari (msCat — avvalgi «son|narx»). */
-            BATCH = "BATCH";
+            BATCH = "BATCH",
+            /** 2026-12-27 «🟰 Tenglik»: «enter:»/«adj:» + MoySklad id, «round:<oy>» ↔ Adesk xarajat yozuvi; «ret:»/«cat:» — aytilgan ogohlantirish. */
+            LEVEL = "LEVEL";
     public static final String OK = "OK", ERROR = "ERROR", DELETED = "DELETED", SKIP = "SKIP";
     public static final String FROM_MS = "MS", FROM_AD = "AD";
 

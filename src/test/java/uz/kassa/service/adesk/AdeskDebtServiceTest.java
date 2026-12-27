@@ -193,6 +193,18 @@ class AdeskDebtServiceTest {
         assertEquals(AdeskLink.DELETED, link("adj:k1").getStatus());
     }
 
+    @Test
+    void levelDatesNewCorrectionsThemselvesAndKeepsOldOnes() {
+        svc.corrections(run());
+        when(cfg.level()).thenReturn(true);
+        when(msr.debtCorrections(any(), any(), any())).thenReturn(List.of(money("k1", "counterpartyadjustment", "c", -MLN, true), money("k2", "counterpartyadjustment", "a", MLN, true)));
+        AdeskRun r = run();
+        svc.corrections(r);
+        assertEquals(2, sent.size(), "eskisi qayta yozilmaydi");
+        assertEquals("2026-10-05", sent.get(1).get("date"));
+        assertEquals(0, r.capital());
+    }
+
     /** Xodim va o'z firmamiz Adesk debitorida turmaydi (user qarori, 2026-12-26). */
     @Test
     void correctionsOfEmployeesAndOwnFirmsAreSkipped() {

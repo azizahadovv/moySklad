@@ -33,7 +33,8 @@ class AdeskDebtPanelTest {
     final uz.kassa.service.adesk.AdeskStockDocService stock = mock(uz.kassa.service.adesk.AdeskStockDocService.class);
     final uz.kassa.service.adesk.AdeskSyncService sync = mock(uz.kassa.service.adesk.AdeskSyncService.class);
     final uz.kassa.service.adesk.AdeskBatchService batches = mock(uz.kassa.service.adesk.AdeskBatchService.class);
-    AdeskDebtPanel p = new AdeskDebtPanel(sender, cfg, runner, debts, balance, costs, pays, sync, stock, batches, mock(AuditService.class), mock(ExcelReportService.class));
+    final AdeskLevelService level = mock(AdeskLevelService.class);
+    AdeskDebtPanel p = new AdeskDebtPanel(sender, cfg, runner, debts, balance, costs, pays, sync, stock, batches, level, mock(AuditService.class), mock(ExcelReportService.class));
     AppUser u = AppUser.builder().id(1L).role(Role.SUPERADMIN).build();
 
     @BeforeEach
@@ -73,6 +74,24 @@ class AdeskDebtPanelTest {
         assertTrue(t.getValue().contains("&lt;b&gt;"), t.getValue());
         verify(debts, never()).applyOpenings(any(), anyLong(), anyBoolean());
         verify(cfg, never()).set(anyString(), anyString());
+    }
+
+    /** 🟰 Sinov o'tib, olib tashlanmaguncha yoqilmaydi. */
+    @Test
+    void levelNeedsCheckedTrial() {
+        when(cfg.levelFrom()).thenReturn(LocalDate.of(2026, 12, 27));
+        when(level.counts()).thenReturn(new int[2]);
+        for (int s : new int[]{0, 1}) {
+            when(level.trialState()).thenReturn(s);
+            p.callback(u, "lva", 10L, 5);
+            p.callback(u, "lvy", 10L, 5);
+        }
+        verify(cfg, never()).setLevel(true);
+        when(level.trialState()).thenReturn(2);
+        p.callback(u, "lvr", 10L, 5);
+        verify(cfg, never()).setLevelRound(anyBoolean());   // tiyinlar alohida, tenglikdan keyin
+        p.callback(u, "lvy", 10L, 5);
+        verify(cfg).setLevel(true);
     }
 
     /** 🧰 To'lov qismi tayyor bo'lmaguncha ommaviy yozish yopiq — sinovdan keyin ham. */

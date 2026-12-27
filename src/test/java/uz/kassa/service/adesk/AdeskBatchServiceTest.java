@@ -51,6 +51,7 @@ class AdeskBatchServiceTest {
         when(ad.updateBatch(anyLong(), any())).thenAnswer(i -> {
             Map<String, String> p = i.getArgument(1);
             sent.add(p);
+            if ("true".equals(p.get("with_initial_batch")) && new BigDecimal(p.get("initial_batch_price")).signum() == 0) throw new AdeskException(400, 1, "__all__: initial_batch_price: Обязательное поле.", false);   // jonli javob, 26.12
             if ("false".equals(p.get("with_initial_batch"))) { adesk.remove(i.<Long>getArgument(0)); return null; }
             AdBatch b = new AdBatch(LocalDate.parse(p.get("initial_batch_date")), new BigDecimal(p.get("initial_batch_quantity")), new BigDecimal(p.get("initial_batch_price")), Long.valueOf(p.get("initial_batch_legal_entity")));
             adesk.put(i.getArgument(0), b);
@@ -73,7 +74,7 @@ class AdeskBatchServiceTest {
     void onlyDifferentQuantitiesAreChangedAndUndoRestoresThem() {
         AdeskRun r = run(true);
         assertEquals(new AdeskBatchService.Outcome(2, 0, 0, 600_00 - 380_00), svc.apply(r));
-        assertEquals(220_00, r.capital());
+        assertEquals(0, r.capital(), "Adesk «Вложения учредителей»ni o'zi siljitadi: balans farqi o'zgarmaydi");
         assertEquals(new BigDecimal("3.0"), adesk.get(1L).quantity(), "faqat narxi farq qilganiga tegilmaydi");
         assertEquals("1", adesk.get(2L).quantity().toPlainString());
         assertEquals(7L, adesk.get(2L).legalEntity(), "partiyaning firmasi o'zgarmaydi");
@@ -83,7 +84,7 @@ class AdeskBatchServiceTest {
         assertArrayEquals(new int[]{2, 0}, svc.removeAll(back));
         assertEquals("5", adesk.get(2L).quantity().toPlainString());
         assertEquals("0", adesk.get(3L).quantity().toPlainString());
-        assertEquals(-220_00, back.capital());
+        assertEquals(0, back.capital());
         verify(cfg).setStockBatches(false);
     }
 
@@ -93,6 +94,18 @@ class AdeskBatchServiceTest {
         doThrow(new AdeskException(400, 1, "quantity", false)).when(ad).updateBatch(eq(4L), argThat(p -> p != null && "0".equals(p.get("initial_batch_quantity"))));
         assertEquals(3, svc.apply(run(true)).done());
         assertFalse(adesk.containsKey(4L));
+    }
+
+    /** Adesk narxi 0 partiyani rad etadi: eng kichik narx bilan yoziladi, qolgan tovarlar to'xtab qolmaydi. */
+    @Test
+    void zeroCostGoodsAreWrittenWithTheSmallestPrice() {
+        List<MsStock> ms = new ArrayList<>(msr.stockAt(DAY, null));
+        for (int i = 0; i < 4; i++) { product("free" + i, 10 + i, null, 0); ms.add(new MsStock("free" + i, 2, 0)); }
+        when(msr.stockAt(DAY, null)).thenReturn(ms);
+        assertEquals(new AdeskBatchService.Outcome(6, 0, 0, 220_00), svc.apply(run(true)));
+        assertEquals("2", adesk.get(10L).quantity().toPlainString());
+        assertEquals(new BigDecimal("0.01"), adesk.get(10L).price());
+        assertTrue(svc.scan(run(true)).diffs().isEmpty(), "keyingi sinxronda qayta yozilmaydi");
     }
 
     @Test
